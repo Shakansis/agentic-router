@@ -319,9 +319,10 @@ public sealed class LocalActionPlanner : ILocalActionPlanner
       messages.Select(message => (message.Role, message.Content)),
       hasExecutionPlan: !planRequired
     );
-    // Auxiliary document authority comes from the Host grant, not objective text.
-    if (grantedTools.Contains(AgenticRouter.Api.Chat.ToolWindowTurn.ToolName, StringComparer.Ordinal))
-      scope = scope with { AvailableTools = scope.AvailableTools.Append(AgenticRouter.Api.Chat.ToolWindowTurn.ToolName).ToArray() };
+    // Auxiliary tool authority comes from the Host grant, not objective text.
+    foreach (var tool in new[] { AgenticRouter.Api.Chat.ToolWindowTurn.ToolName, AgenticRouter.Api.Browser.AgentBrowserService.ToolName })
+      if (grantedTools.Contains(tool, StringComparer.Ordinal))
+        scope = scope with { AvailableTools = scope.AvailableTools.Append(tool).ToArray() };
     var catalogTools = ToolDefinitions.Where(
       tool => scope.Allows(tool.Name)
     ).ToArray();
@@ -797,6 +798,7 @@ public sealed class LocalActionPlanner : ILocalActionPlanner
       DiagnosticTraceCapability.ToolDefinition,
       WebSearchCapability.ToolDefinition,
       AgenticRouter.Api.Chat.ToolWindowTurn.Definition,
+      AgenticRouter.Api.Browser.AgentBrowserService.Definition,
       Tool(
         "create_file",
         "Create a new UTF-8 text file.",

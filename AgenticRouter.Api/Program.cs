@@ -473,6 +473,7 @@ builder.Services.AddScoped<ExecutionCompletionReportService>();
 builder.Services.AddSingleton<CompletionCheckStore>();
 builder.Services.AddScoped<CompletionCheckService>();
 builder.Services.AddScoped<ChatStreamService>();
+builder.Services.AddSingleton<AgenticRouter.Api.Browser.AgentBrowserService>();
 builder.Services.AddScoped<IChatStreamService>(
   services => services.GetRequiredService<ChatStreamService>()
 );

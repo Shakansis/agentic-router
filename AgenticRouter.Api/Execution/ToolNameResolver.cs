@@ -78,6 +78,7 @@ public sealed class ToolNameResolver : IToolNameResolver
     DiagnosticTraceCapability.ToolName,
     WebSearchCapability.ToolName,
     AgenticRouter.Api.Chat.ToolWindowTurn.ToolName,
+    AgenticRouter.Api.Browser.AgentBrowserService.ToolName,
     "create_file",
     "create_files",
     "download_file",
@@ -104,6 +105,7 @@ public sealed class ToolNameResolver : IToolNameResolver
 
   private static readonly string[] GuidanceTools =
   [
+    AgenticRouter.Api.Browser.AgentBrowserService.ToolName,
     "list_files",
     "read_file",
     "read_files",
@@ -453,6 +455,7 @@ public sealed class ToolNameResolver : IToolNameResolver
     {
       "create_execution_plan" or "revise_execution_plan" or "get_execution_plan" => "plan-state",
       "request_toolset" => "capability-query",
+      "browser_action" => "browser-interaction",
       "list_files" or "get_file_info" => "workspace-inspection",
       "read_file" or "read_files" => "file-read",
       "search_text" => "file-search",
@@ -480,6 +483,7 @@ public sealed class ToolNameResolver : IToolNameResolver
     return canonical switch
     {
       "run_process" => "process-policy",
+      "browser_action" => "browser-session-and-approval-policy",
       var value when value is "create_file" or "create_files" or "write_file" or "replace_text"
         or "download_file" or "download_files"
         or "apply_patch" or "delete_paths" or "rename_path" or "create_directory"

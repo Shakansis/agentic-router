@@ -970,6 +970,13 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
   }
   if (text.Contains("host bridge qwen code", StringComparison.Ordinal))
   {
+    if (text.Contains("browser host bridge qwen code", StringComparison.Ordinal))
+    {
+      var browserSnapshot = await InvokeHostToolAsync("browser_action", new { action = "snapshot" });
+      await WriteMarkerAsync("fake-qwen-browser.json", new { succeeded = browserSnapshot.Succeeded, output = browserSnapshot.Output });
+      await CompleteAsync(session, promptId);
+      return Results.Empty;
+    }
     if (text.Contains("global user input host bridge qwen code", StringComparison.Ordinal))
     {
       var answers = await InvokeHostToolAsync(

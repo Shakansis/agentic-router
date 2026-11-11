@@ -1113,7 +1113,8 @@ public sealed record ChatTurnSummary(
   int SearchCount,
   int ToolFailureCount,
   long ElapsedMilliseconds,
-  ExecutionInferenceMetrics? InferenceMetrics
+  ExecutionInferenceMetrics? InferenceMetrics,
+  int BrowserActionCount = 0
 );
 
 public sealed record InferenceRunMetadataView(

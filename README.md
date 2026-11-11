@@ -26,6 +26,14 @@ models, and optional harnesses can be installed from the onboarding experience
 or Settings > Local resources. The initial setup screen appears before new
 conversations by default and can be disabled or reopened from Local resources.
 
+### In development after 0.17.0
+
+The source branch adds [Agent Browser](docs/agent-browser.md): Host Playwright
+DOM inspection and interactions in an auxiliary tab, the shared composer and
+Chat activity, respecting Ask/Auto in Chat and Execute. The + caret opens it
+or selects RPG storytelling and opens the editor. These changes are not in
+the published 0.17.0 packages.
+
 ### Known issues
 
 - **Qwen Code 0.25.0: incomplete inference metrics.** When a native request is

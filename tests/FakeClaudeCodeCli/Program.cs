@@ -673,6 +673,12 @@ else if (prompt.Contains("claude active slow watchdog", StringComparison.Ordinal
   }
   finalText = "Claude completed after sustained meaningful activity.";
 }
+else if (prompt.Contains("browser host bridge claude code", StringComparison.OrdinalIgnoreCase))
+{
+  var result = await InvokeHostToolAsync("browser_action", new { action = "snapshot" });
+  await WriteMarkerAsync("fake-claude-browser.json", new { succeeded = true, output = result });
+  finalText = "Claude observed the attached Host browser.";
+}
 else if (prompt.Contains("web host bridge claude code", StringComparison.OrdinalIgnoreCase))
 {
   var web = await InvokeHostToolAsync(

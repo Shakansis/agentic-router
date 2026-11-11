@@ -3,7 +3,9 @@
 The conversation has one permanent Chat pane and an auxiliary pane containing
 tool tabs. The auxiliary pane starts closed and opens only when the user starts
 a tool. Closing the last tool restores the full-width chat. Opening the
-Storytelling Editor retains its existing fixed RPG specialist requirement.
+Storytelling Editor through the new-conversation caret selects the existing fixed
+RPG storytelling specialist. Agent Browser opens an isolated Host browser; both
+tools may remain open, with one selected auxiliary tab.
 
 On wide layouts, both panes remain visible. Drag the separator, use its Left/Right
 keys (Home/End for the bounds), or double-click to restore the initial split.
@@ -25,8 +27,10 @@ an active turn's tool context; its control explains that limitation.
 `ChatRequest.toolWindow` carries the active tool identifier, draft revision,
 document, selection and optional revision instructions (up to 2,000 characters).
 These instructions also apply to the shared composer unless the current message
-overrides them. Currently only `story-editor` is supported. The Host
-validates the identifier, bounds and size before inference. This is an in-memory
+overrides them. `story-editor` carries the draft; `agent-browser` instead carries
+a browser session identifier and revision. The Host supplies its authoritative
+DOM observation after validating window ownership. The Host validates the
+identifier, bounds and size before inference. This is an in-memory
 document capability, not a filesystem path or a workspace mutation permission.
 The selected model, interaction mode, harness and approval policy remain unchanged.
 
@@ -36,7 +40,8 @@ selection exists. The prompt discloses truncation and the full draft's character
 count. This context participates in normal context fitting; it is not an
 unaccounted append after fitting. Source text is quoted as untrusted data.
 
-`set_response_target` lets the same specialist declare `chat` or `story-editor`
+`set_response_target` lets the same specialist declare `chat` or the attached
+tool (`story-editor` / `agent-browser`)
 and a bounded reason to the Host. Explicit web research, file analysis or
 conversation-context requests may change the destination; this is interpretation
 by the active model, not a second routing inference or a keyword classifier.
@@ -74,6 +79,7 @@ full-screen behavior remain available. Direct revision, Apply and Undo actions a
 outcome in the visible Chat activity; these local UI notices do not persist the
 draft or introduce an inference call.
 
-Browser access/usage is outside this increment. The auxiliary tab container is
-the intended place for that tool's future surface; no browser automation
-capability or new approval rule is enabled here.
+See [Agent Browser](agent-browser.md) for Host Playwright interactions,
+DOM observations, cancellation and the approved Chat/Execute Ask/Auto behavior.
+The browser implementation follows the published 0.17.0 release and is not
+included in those packages.

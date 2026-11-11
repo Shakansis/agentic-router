@@ -516,7 +516,7 @@ async function consumeEventStream(stream, assistant, options = {}) {
         );
       }
     } else if (streamEvent.type === "chat.model-progress"
-      || ["tool-window.target-selected", "tool-window.proposal", "tool-window.target-rejected"].includes(streamEvent.type)) {
+      || ["tool-window.target-selected", "tool-window.proposal", "tool-window.target-rejected", "browser.action-rejected"].includes(streamEvent.type)) {
       closeAssistantContent(assistant);
       assistant.workActivity.hidden = false;
       const message = document.createElement("p");
@@ -1242,6 +1242,7 @@ function updateChatSummary(assistant, summary) {
   counts.textContent = [
     Number.isInteger(summary.readCount) ? `${summary.readCount} ${summary.readCount === 1 ? "read" : "reads"}` : null,
     Number.isInteger(summary.searchCount) ? `${summary.searchCount} ${summary.searchCount === 1 ? "search" : "searches"}` : null,
+    summary.browserActionCount > 0 ? `${summary.browserActionCount} browser ${summary.browserActionCount === 1 ? "action" : "actions"}` : null,
     Number.isInteger(summary.toolFailureCount) ? `${summary.toolFailureCount} tool failures` : null,
     formatElapsed(summary.elapsedMilliseconds)
   ].filter(Boolean).join(" · ");

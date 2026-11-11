@@ -1312,6 +1312,15 @@ async Task RunTurnAsync(
       }
     }
 
+    if (currentRequest.Contains("browser host bridge codex", StringComparison.OrdinalIgnoreCase))
+    {
+      var result = await CallDynamicToolAsync(threadId, turnId, "browser_action", new { action = "snapshot" },
+        60_000L + int.Parse(turnId["fake-turn-".Length..], System.Globalization.CultureInfo.InvariantCulture), cancellationToken);
+      if (!string.IsNullOrWhiteSpace(codexHome))
+        await File.WriteAllTextAsync(Path.Combine(codexHome, "fake-codex-browser.json"),
+          JsonSerializer.Serialize(new { succeeded = result.Success, output = result.Text }), cancellationToken);
+    }
+
     if (currentRequest.Contains("web host bridge codex", StringComparison.OrdinalIgnoreCase))
     {
       var result = await CallDynamicToolAsync(

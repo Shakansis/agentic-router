@@ -128,7 +128,7 @@ function updateInteractionControls() {
   elements.approvalPolicy.disabled =
     disabled
     || onboardingBlocked
-    || state.interactionMode !== "execute"
+    || (state.interactionMode !== "execute" && toolWorkspace.active !== "agent-browser")
     || autonomous;
   elements.approvalPolicy.title = autonomous
     ? "Autonomous supervision approves every action the user could permit; hard Host boundaries remain enforced."
@@ -140,6 +140,7 @@ function updateInteractionControls() {
     || state.readOnlyConversation;
   elements.sendButton.disabled =
     Boolean(storyEditor.controller)
+    || (toolWorkspace.active === "agent-browser" && !agentBrowser.view)
     || state.conversationTransitioning
     || state.historyOperationActive
     || onboardingBlocked
@@ -482,6 +483,7 @@ function clearConversationUi() {
   state.specialist = null;
   state.activeSpecialist = null;
   closeStoryEditor();
+  closeAgentBrowser();
   state.modelCapability = null;
   state.contextUsage = null;
   state.messageQueue = [];
@@ -2195,6 +2197,7 @@ async function handleComposerSubmit(event) {
       state.requestController = null;
       state.activeAssistant = null;
       setStreamingState(false);
+      await refreshAgentBrowserAvailability();
       await refreshRuntimeStatus();
       scheduleRuntimeRefresh();
       await refreshSessions();

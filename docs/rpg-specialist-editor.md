@@ -2,6 +2,8 @@
 
 The editor now uses the [shared composer and auxiliary tool tabs](tool-workspace.md).
 That contract supersedes the original split/overlay layout described below.
+The new-conversation caret offers Storytelling Editor and selects the existing
+RPG storytelling specialist when opening it; the primary + still starts a chat.
 
 The conversation header exposes a compact specialist selector beside Local session,
 independently of model and harness selection. Its Automatic option shows the last

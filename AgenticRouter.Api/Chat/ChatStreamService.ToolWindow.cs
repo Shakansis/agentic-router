@@ -35,14 +35,24 @@ public sealed partial class ChatStreamService
     [EnumeratorCancellation] CancellationToken cancellationToken)
   {
     ToolWindowTurn.Validate(request.ToolWindow);
-    _toolWindow = request.ToolWindow is null ? null : new ToolWindowTurn(request.ToolWindow, invocation.Role == ExecutionContextRole.Supervisor);
+    AgenticRouter.Api.Browser.AgentBrowserView? browser = null;
+    try
+    {
+      if (request.ToolWindow?.ToolId == "agent-browser")
+        browser = await _agentBrowser.ReadAsync(request.ToolWindow.BrowserId!, request.BrowserSessionId ?? "", cancellationToken);
+    }
+    catch (LocalActionException exception)
+    {
+      throw new ChatStageException(exception.Stage, exception.Message, exception.Message, request.Model, null, 409, true, exception);
+    }
+    _toolWindow = request.ToolWindow is null ? null : new ToolWindowTurn(request.ToolWindow, invocation.Role == ExecutionContextRole.Supervisor, browser);
     var content = new StringBuilder();
     if (_toolWindow is not null)
       yield return new ChatStreamEvent(requestId, "tool-window.target-selected", DateTimeOffset.UtcNow,
-        "Response target: story-editor (active auxiliary tab).", null, null, null, null, null, null);
+        $"Response target: {_toolWindow.Target} (active auxiliary tab).", null, null, null, null, null, null);
     await foreach (var item in StreamUnroutedCoreAsync(request, requestId, invocation, cancellationToken))
     {
-      if (invocation.Role != ExecutionContextRole.Direct || _toolWindow?.Target != "story-editor") { yield return item; continue; }
+      if (invocation.Role != ExecutionContextRole.Direct || _toolWindow is null || _toolWindow.Target == "chat") { yield return item; continue; }
       if (item.Type == "response.delta")
       {
         content.Append(item.Delta);
@@ -72,7 +82,7 @@ public sealed partial class ChatStreamService
           ToolWindow = new ToolWindowOutput(_toolWindow.Target, _toolWindow.Reason, _toolWindow.Context.Revision,
             RenderedHtml: _markdownRenderer.Render(content.ToString()))
         };
-        const string delivered = "Response delivered to Storytelling Editor. Proposed changes require review and Apply.";
+        var delivered = _toolWindow.DeliveryReceipt;
         yield return item with
         {
           Delta = null,

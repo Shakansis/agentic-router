@@ -1,5 +1,5 @@
 // The chat is permanent. Auxiliary tabs share its composer and execution state.
-const toolWorkspace = { active: "chat", split: 44 };
+const toolWorkspace = { active: "chat", secondary: null, open: new Set(), split: 44 };
 
 function initializeToolWorkspace() {
   const view = document.getElementById("conversation-view");
@@ -16,7 +16,8 @@ function initializeToolWorkspace() {
       aria-orientation="vertical" aria-valuemin="25" aria-valuemax="70" aria-valuenow="44" hidden></div>
     <section id="tool-pane" aria-label="Auxiliary tools" hidden>
       <div class="workspace-pane-heading" role="tablist" aria-label="Tools">
-        <button id="story-tool-tab" type="button" role="tab" aria-selected="false" aria-controls="story-editor">Storytelling Editor</button>
+        <button id="browser-tool-tab" type="button" role="tab" aria-selected="false" aria-controls="agent-browser" hidden>Agent Browser</button>
+        <button id="story-tool-tab" hidden type="button" role="tab" aria-selected="false" aria-controls="story-editor">Storytelling Editor</button>
       </div>
       <div id="tool-content"></div>
     </section>`;
@@ -91,40 +92,65 @@ function initializeToolWorkspace() {
   });
   divider.addEventListener("dblclick", () => setSplit(44));
   setSplit(44);
+  initializeAgentBrowser();
+  initializeToolMenu();
   renderToolWorkspace();
 }
 
-function reportToolActivity(message) {
+function reportToolActivity(message, tool = "Storytelling Editor") {
   elements.emptyState?.remove();
   const entry = document.createElement("p");
   entry.className = "tool-workspace-activity";
   entry.setAttribute("role", "status");
-  entry.textContent = `Storytelling Editor · ${message}`;
+  entry.textContent = `${tool} · ${message}`;
   elements.messages.append(entry);
   if (state.autoFollow) requestAnimationFrame(scrollToBottom);
 }
 
-function selectToolWorkspaceTab(id) {
-  toolWorkspace.active = id;
+function openToolWorkspaceTab(id) {
+  toolWorkspace.open.add(id);
+  selectToolWorkspaceTab(id);
+}
+
+function closeToolWorkspaceTab(id) {
+  toolWorkspace.open.delete(id);
+  if (toolWorkspace.active === id) toolWorkspace.active = "chat";
   renderToolWorkspace();
+}
+
+function selectToolWorkspaceTab(id) {
+  if (id !== "chat" && !toolWorkspace.open.has(id)) return;
+  toolWorkspace.active = id;
+  if (id !== "chat") toolWorkspace.secondary = id;
+  renderToolWorkspace();
+  updateInteractionControls();
 }
 
 function renderToolWorkspace() {
   const workspace = document.getElementById("tool-workspace");
   if (!workspace) return;
-  const open = !document.getElementById("story-editor").hidden;
+  const open = toolWorkspace.open.size > 0;
   if (!open) toolWorkspace.active = "chat";
+  if (!toolWorkspace.open.has(toolWorkspace.secondary)) toolWorkspace.secondary = [...toolWorkspace.open].at(-1) ?? null;
   workspace.classList.toggle("has-tool", open);
   workspace.dataset.active = toolWorkspace.active;
   document.getElementById("tool-pane").hidden = !open;
   document.getElementById("tool-divider").hidden = !open;
   document.getElementById("chat-tab").setAttribute("aria-selected", String(toolWorkspace.active === "chat"));
-  document.getElementById("story-tool-tab").setAttribute("aria-selected", String(toolWorkspace.active === "story-editor"));
-  document.getElementById("composer-target-label").textContent = toolWorkspace.active === "story-editor" ? "Send to Storytelling Editor" : "Send to Chat";
-  document.getElementById("composer-target-hint").textContent = toolWorkspace.active === "story-editor" ? "Actions appear in Chat · Explicit requests can change the destination" : "One composer for chat and tools";
+  for (const [id, tab, panel] of [["story-editor", "story-tool-tab", "story-editor"], ["agent-browser", "browser-tool-tab", "agent-browser"]]) {
+    document.getElementById(tab).hidden = !toolWorkspace.open.has(id);
+    document.getElementById(tab).setAttribute("aria-selected", String(toolWorkspace.active === id));
+    const toolPanel = document.getElementById(panel);
+    if (toolPanel) toolPanel.hidden = !toolWorkspace.open.has(id) || toolWorkspace.secondary !== id;
+  }
+  const label = toolWorkspace.active === "story-editor" ? "Storytelling Editor" : toolWorkspace.active === "agent-browser" ? "Agent Browser" : "Chat";
+  document.getElementById("composer-target-label").textContent = `Send to ${label}`;
+  document.getElementById("composer-target-hint").textContent = toolWorkspace.active === "chat" ? "One composer for chat and tools" : "Actions appear in Chat · Explicit requests can change the destination";
 }
 
 function captureToolWindowContext() {
+  if (toolWorkspace.active === "agent-browser" && agentBrowser.view)
+    return { toolId: "agent-browser", browserId: agentBrowser.view.id, revision: agentBrowser.view.revision };
   if (toolWorkspace.active !== "story-editor" || document.getElementById("story-editor").hidden) return null;
   const draft = storyEditor.elements["story-document"];
   const selection = currentStorySelection();
@@ -134,7 +160,7 @@ function captureToolWindowContext() {
 
 function toolWindowContextMatches(left, right) {
   if (!left || !right) return !left && !right;
-  return left.toolId === right.toolId && left.revision === right.revision
+  return left.toolId === right.toolId && left.browserId === right.browserId && left.revision === right.revision
     && left.selectionStart === right.selectionStart && left.selectionEnd === right.selectionEnd
     && (left.instruction ?? "") === (right.instruction ?? "")
     && left.document === right.document;
@@ -143,7 +169,8 @@ function toolWindowContextMatches(left, right) {
 function receiveToolWindowEvent(event, historical) {
   const output = event.toolWindow;
   if (!output || historical) return;
-  const panel = document.getElementById("story-tool-output");
+  if (output.browser) { receiveAgentBrowserView(output.browser); return; }
+  const panel = document.getElementById(output.target === "agent-browser" ? "browser-tool-output" : "story-tool-output");
   if (event.type === "tool-window.delta") {
     panel.hidden = false;
     const body = panel.querySelector(".story-tool-output-body");

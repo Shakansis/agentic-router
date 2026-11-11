@@ -1,0 +1,55 @@
+using System.Net;
+using System.Text.Json;
+
+namespace AgenticRouter.EndToEndTests;
+
+internal sealed partial class FakeOllamaServer
+{
+  private static async Task RespondToAgentBrowserAsync(HttpListenerResponse response, string model,
+    IReadOnlyList<RecordedMessage> messages, IReadOnlyList<string> tools, CancellationToken token)
+  {
+    var source = messages.First(message => message.Role == "system" && message.Content.Contains("AR_TOOL_WINDOW_V1", StringComparison.Ordinal)).Content;
+    using var document = JsonDocument.Parse(source.Split('\n').First(line => line.StartsWith("{\"Id\":", StringComparison.Ordinal)));
+    var view = document.RootElement;
+    var reference = view.GetProperty("Elements").EnumerateArray().First(item => item.GetProperty("Name").GetString() == "Increment").GetProperty("Ref").GetString();
+    var prior = messages.Any(message => message.ToolCalls.Any(call => call.Name == "browser_action")
+      || message.Role == "user" && (message.Content.Contains("BROWSER_OBSERVED", StringComparison.Ordinal)
+        || message.Content.Contains("browser-approval-rejected", StringComparison.Ordinal)
+        || message.Content.Contains("browser-snapshot-stale", StringComparison.Ordinal)
+        || message.Content.Contains("browser-reference-stale", StringComparison.Ordinal)));
+    var structured = messages.Any(message => message.Role == "system" && message.Content.StartsWith("EXPERT_EXECUTION_GUIDANCE_V1", StringComparison.Ordinal));
+    var arguments = new { action = "click", revision = view.GetProperty("Revision").GetInt32(), @ref = reference };
+    if (structured)
+    {
+      var guidance = JsonSerializer.Serialize(new
+      {
+        objective = prior ? "Agent browser fixture finished from Host evidence." : "Interact with the observed page.",
+        actionRequired = !prior,
+        actions = prior ? Array.Empty<object>() : new object[] { new { title = "Click observed Increment", tool = "browser_action", arguments } },
+        completionCriteria = new[] { "The browser observation records the interaction outcome." }
+      });
+      await WriteJsonAsync(response, HttpStatusCode.OK, new { model, message = new { role = "assistant", content = guidance }, done = true }, token);
+      return;
+    }
+    if (!prior && !tools.Contains("browser_action") && tools.Contains("request_toolset"))
+    {
+      await WriteStreamingToolResponseAsync(response, model, "Request the browser capability.", null,
+        new[] { new { id = "browser-schema", function = new { name = "request_toolset", arguments = new { tools = new[] { "browser_action" }, reason = "Interact with the attached browser." } } } }, 0, token);
+      return;
+    }
+    if (messages.Any(message => message.Role == "user" && message.Content.Contains("chat target", StringComparison.Ordinal))
+      && !messages.Any(message => message.ToolCalls.Any(call => call.Name == "set_response_target")))
+    {
+      await WriteStreamingToolResponseAsync(response, model, "Select the requested output.", null,
+        new[] { new { id = "browser-target", function = new { name = "set_response_target", arguments = new { target = "chat", reason = "The user requested Chat output." } } } }, 0, token);
+      return;
+    }
+    if (!prior && tools.Contains("browser_action"))
+    {
+      await WriteStreamingToolResponseAsync(response, model, "I will click the observed Increment button.", null,
+        new[] { new { id = "browser-click", function = new { name = "browser_action", arguments } } }, 0, token);
+      return;
+    }
+    await WriteStreamingToolResponseAsync(response, model, "Agent browser fixture finished from Host evidence.", null, null, 0, token);
+  }
+}

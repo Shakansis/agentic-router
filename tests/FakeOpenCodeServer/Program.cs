@@ -637,6 +637,15 @@ app.MapPost("/session/{sessionId}/prompt_async", async (string sessionId, HttpCo
   if (text.Contains("host bridge opencode", StringComparison.Ordinal))
   {
     var directory = context.Request.Query["directory"].ToString();
+    if (text.Contains("browser host bridge opencode", StringComparison.Ordinal))
+    {
+      var browserSnapshot = await InvokeHostToolAsync("browser_action", new { action = "snapshot" });
+      if (runtime is not null)
+        await File.WriteAllTextAsync(Path.Combine(runtime, "fake-opencode-browser.json"),
+          JsonSerializer.Serialize(new { succeeded = browserSnapshot.Succeeded, output = browserSnapshot.Output }));
+      await CompleteAsync(sessionId);
+      return;
+    }
     if (text.Contains("web host bridge opencode", StringComparison.Ordinal))
     {
       var web = await InvokeHostToolAsync(

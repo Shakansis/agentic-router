@@ -1,0 +1,208 @@
+const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null };
+
+function initializeToolMenu() {
+  const primary = document.getElementById("new-conversation");
+  const group = document.createElement("div");
+  group.className = "new-conversation-control";
+  primary.before(group);
+  group.append(primary);
+  const caret = document.createElement("button");
+  caret.id = "new-conversation-tools";
+  caret.className = "secondary-button";
+  caret.type = "button";
+  caret.textContent = "▾";
+  caret.setAttribute("aria-label", "Open auxiliary tool");
+  caret.setAttribute("aria-haspopup", "menu");
+  caret.setAttribute("aria-expanded", "false");
+  caret.setAttribute("aria-controls", "new-conversation-tool-menu");
+  const menu = document.createElement("div");
+  menu.id = "new-conversation-tool-menu";
+  menu.className = "new-conversation-tool-menu";
+  menu.setAttribute("role", "menu");
+  menu.hidden = true;
+  menu.innerHTML = `<button id="open-agent-browser" type="button" role="menuitem">Agent Browser</button><button id="open-story-tool" type="button" role="menuitem">Storytelling Editor</button>`;
+  group.append(caret, menu);
+  const close = () => { menu.hidden = true; caret.setAttribute("aria-expanded", "false"); };
+  const open = () => {
+    menu.querySelector("#open-story-tool").disabled = document.getElementById("specialist-selector").disabled;
+    menu.querySelector("#open-agent-browser").disabled = state.conversationTransitioning || state.readOnlyConversation;
+    menu.hidden = false;
+    caret.setAttribute("aria-expanded", "true");
+    menu.querySelector("button:not(:disabled)")?.focus();
+  };
+  caret.addEventListener("click", () => menu.hidden ? open() : close());
+  caret.addEventListener("keydown", event => {
+    if (event.key === "ArrowDown") { event.preventDefault(); open(); }
+  });
+  menu.addEventListener("keydown", event => {
+    if (event.key === "Escape") { event.preventDefault(); close(); caret.focus(); }
+    if (event.key === "Tab") close();
+    if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const buttons = [...menu.querySelectorAll("button:not(:disabled)")];
+      const index = buttons.indexOf(document.activeElement);
+      buttons[event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+        : (index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+    }
+  });
+  document.addEventListener("pointerdown", event => { if (!group.contains(event.target)) close(); });
+  menu.querySelector("#open-agent-browser").addEventListener("click", () => { close(); openAgentBrowser(); });
+  menu.querySelector("#open-story-tool").addEventListener("click", () => {
+    close();
+    const specialist = document.getElementById("specialist-selector");
+    specialist.value = "rpg-storytelling";
+    specialist.dispatchEvent(new Event("change", { bubbles: true }));
+    document.getElementById("open-story-editor").click();
+  });
+}
+
+function initializeAgentBrowser() {
+  const panel = document.createElement("section");
+  panel.id = "agent-browser";
+  panel.className = "agent-browser";
+  panel.setAttribute("role", "tabpanel");
+  panel.setAttribute("aria-labelledby", "browser-tool-tab");
+  panel.hidden = true;
+  panel.innerHTML = `
+    <div class="browser-toolbar"><strong>Agent Browser</strong><button id="browser-retry" type="button" class="secondary-button">Open browser</button><button id="close-agent-browser" type="button" class="icon-button" aria-label="Close Agent Browser">×</button></div>
+    <form id="browser-navigation" class="browser-navigation"><button type="button" data-browser-action="back" aria-label="Back">←</button><button type="button" data-browser-action="forward" aria-label="Forward">→</button><button type="button" data-browser-action="reload" aria-label="Reload page">↻</button><input id="browser-address" type="url" aria-label="Browser address" placeholder="https://example.com" required><button type="submit">Go</button></form>
+    <div class="browser-controls"><select id="browser-pages" aria-label="Browser page"></select><button id="browser-refresh" type="button">Inspect DOM</button></div>
+    <p id="browser-status" class="runtime-note" role="status">Start Agent Browser to navigate.</p>
+    <section id="browser-dialog" class="browser-dialog" hidden><p></p><button id="browser-dialog-accept" type="button">Accept dialog</button><button id="browser-dialog-dismiss" type="button">Dismiss dialog</button></section>
+    <div class="browser-reading-area"><img id="browser-screen" tabindex="0" alt="Host browser viewport. Click to interact; use the field controls to enter text." hidden>
+    <div class="browser-input-controls"><select id="browser-element" aria-label="DOM element"></select><input id="browser-text" aria-label="Browser field text" placeholder="Field value"><button id="browser-fill" type="button">Fill</button><button id="browser-select" type="button">Select</button><button id="browser-enter" type="button">Enter</button></div>
+    <details><summary>DOM observation</summary><pre id="browser-dom"></pre></details>
+    <section id="browser-tool-output" class="story-tool-output" aria-label="Tool response" hidden><div class="story-tool-output-heading"><strong>Assistant</strong><button type="button" class="icon-button" aria-label="Close tool response">×</button></div><div class="story-tool-output-body benchmark-markdown"></div></section></div>`;
+  document.getElementById("tool-content").append(panel);
+  document.getElementById("browser-tool-tab").addEventListener("click", () => selectToolWorkspaceTab("agent-browser"));
+  document.getElementById("close-agent-browser").addEventListener("click", () => { closeAgentBrowser(); document.getElementById("new-conversation-tools").focus(); });
+  document.getElementById("browser-retry").addEventListener("click", openAgentBrowser);
+  document.getElementById("browser-navigation").addEventListener("submit", event => {
+    event.preventDefault(); browserUserAction({ action: "navigate", url: document.getElementById("browser-address").value });
+  });
+  panel.querySelectorAll("[data-browser-action]").forEach(button => button.addEventListener("click", () => browserUserAction({ action: button.dataset.browserAction })));
+  document.getElementById("browser-refresh").addEventListener("click", () => browserUserAction({ action: "snapshot" }));
+  document.getElementById("browser-pages").addEventListener("change", event => browserUserAction({ action: "page", page: Number(event.target.value) }));
+  document.getElementById("browser-element").addEventListener("change", () => {
+    const selected = agentBrowser.view?.elements.find(item => item.ref === document.getElementById("browser-element").value);
+    document.getElementById("browser-text").type = selected?.type === "password" ? "password" : "text";
+  });
+  for (const action of ["fill", "select"]) document.getElementById(`browser-${action}`).addEventListener("click", () => browserUserAction({ action, ref: document.getElementById("browser-element").value, text: document.getElementById("browser-text").value }));
+  document.getElementById("browser-enter").addEventListener("click", () => browserUserAction({ action: "press", key: "Enter" }));
+  for (const accept of [true, false]) document.getElementById(`browser-dialog-${accept ? "accept" : "dismiss"}`).addEventListener("click", () => browserUserAction({ action: "dialog", accept, text: document.getElementById("browser-text").value || undefined }));
+  const screen = document.getElementById("browser-screen");
+  screen.addEventListener("click", event => {
+    const rect = screen.getBoundingClientRect();
+    browserUserAction({ action: "click", x: (event.clientX - rect.left) / rect.width * 1280, y: (event.clientY - rect.top) / rect.height * 800 });
+  });
+  screen.addEventListener("keydown", event => {
+    if (event.key === "Tab" || event.key === "Escape" || event.metaKey) return;
+    event.preventDefault();
+    browserUserAction({ action: "press", key: `${event.ctrlKey ? "Control+" : ""}${event.shiftKey ? "Shift+" : ""}${event.key === " " ? "Space" : event.key}` });
+  });
+  screen.addEventListener("wheel", event => { event.preventDefault(); if (!agentBrowser.busy) browserUserAction({ action: "scroll", deltaY: event.deltaY }); }, { passive: false });
+  document.querySelector("#browser-tool-output button").addEventListener("click", () => { document.getElementById("browser-tool-output").hidden = true; });
+  window.addEventListener("pagehide", () => {
+    if (agentBrowser.view) fetch(browserApiUrl(), { method: "DELETE", keepalive: true }).catch(() => {});
+  });
+}
+
+function browserApiUrl(suffix = "") {
+  return `/api/agent-browser/${encodeURIComponent(agentBrowser.view.id)}${suffix}?browserSessionId=${encodeURIComponent(agentBrowser.owner)}`;
+}
+
+async function openAgentBrowser() {
+  if (agentBrowser.busy) return;
+  openToolWorkspaceTab("agent-browser");
+  if (agentBrowser.view) return;
+  agentBrowser.busy = true;
+  const generation = ++agentBrowser.generation;
+  const owner = state.browserSessionId;
+  agentBrowser.owner = owner;
+  agentBrowser.controller = new AbortController();
+  document.getElementById("browser-status").textContent = "Starting isolated browser…";
+  try {
+    const view = await fetchJson("/api/agent-browser", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ browserSessionId: owner }), signal: agentBrowser.controller.signal });
+    if (generation !== agentBrowser.generation) {
+      fetch(`/api/agent-browser/${view.id}?browserSessionId=${encodeURIComponent(owner)}`, { method: "DELETE", keepalive: true }).catch(() => {});
+      return;
+    }
+    agentBrowser.view = view;
+    receiveAgentBrowserView(view);
+    reportToolActivity("Isolated browser opened.", "Agent Browser");
+  } catch (error) { if (generation === agentBrowser.generation) document.getElementById("browser-status").textContent = error.message; }
+  finally { if (generation === agentBrowser.generation) { agentBrowser.busy = false; agentBrowser.controller = null; updateInteractionControls(); } }
+}
+
+function closeAgentBrowser() {
+  agentBrowser.generation++;
+  agentBrowser.controller?.abort();
+  if (agentBrowser.view) fetch(browserApiUrl(), { method: "DELETE", keepalive: true }).catch(() => {});
+  agentBrowser.view = null;
+  agentBrowser.busy = false;
+  const screen = document.getElementById("browser-screen");
+  if (screen) { screen.hidden = true; screen.removeAttribute("src"); }
+  closeToolWorkspaceTab("agent-browser");
+  updateInteractionControls();
+}
+
+function markAgentBrowserUnavailable(message) {
+  agentBrowser.view = null;
+  document.getElementById("browser-retry").hidden = false;
+  document.getElementById("browser-status").textContent = message;
+  const screen = document.getElementById("browser-screen");
+  screen.hidden = true;
+  screen.removeAttribute("src");
+  document.getElementById("browser-dialog").hidden = true;
+  updateInteractionControls();
+}
+
+async function refreshAgentBrowserAvailability() {
+  if (!agentBrowser.view) return;
+  const generation = agentBrowser.generation;
+  try { await fetchJson(browserApiUrl()); }
+  catch (error) {
+    if (generation === agentBrowser.generation && error.status === 404) markAgentBrowserUnavailable(error.message);
+  }
+}
+
+async function browserUserAction(command) {
+  if (!agentBrowser.view || agentBrowser.busy) return;
+  agentBrowser.busy = true;
+  const generation = agentBrowser.generation;
+  try {
+    const result = await fetchJson(browserApiUrl("/actions"), { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ browserSessionId: agentBrowser.owner, command: { revision: agentBrowser.view.revision, ...command } }) });
+    if (generation !== agentBrowser.generation) return;
+    receiveAgentBrowserView(result.view);
+    reportToolActivity(`${command.action} · ${result.evidence}`, "Agent Browser");
+    if (command.action === "fill") document.getElementById("browser-text").value = "";
+  } catch (error) {
+    if (generation !== agentBrowser.generation) return;
+    document.getElementById("browser-status").textContent = error.message;
+    await refreshAgentBrowserAvailability();
+  } finally { if (generation === agentBrowser.generation) agentBrowser.busy = false; }
+}
+
+function receiveAgentBrowserView(view) {
+  if (!agentBrowser.view || view.id !== agentBrowser.view.id || view.revision < agentBrowser.view.revision) return;
+  agentBrowser.view = view;
+  document.getElementById("browser-retry").hidden = true;
+  document.getElementById("browser-address").value = view.url === "about:blank" ? "" : view.url;
+  document.getElementById("browser-status").textContent = view.notice || `${view.title || "Ready"} · Snapshot ${view.revision}`;
+  document.getElementById("browser-dom").textContent = view.elements.map(item => `[${item.ref}] ${item.tag}${item.role ? ` (${item.role})` : ""} ${item.name}`).join("\n") + "\n\n" + view.dom;
+  const selector = document.getElementById("browser-element");
+  const previous = selector.value;
+  selector.replaceChildren(...view.elements.map(item => new Option(`${item.ref} · ${item.name || item.tag}`, item.ref)));
+  if (view.elements.some(item => item.ref === previous)) selector.value = previous;
+  document.getElementById("browser-text").type = view.elements.find(item => item.ref === selector.value)?.type === "password" ? "password" : "text";
+  const pages = document.getElementById("browser-pages");
+  pages.replaceChildren(...view.pages.map(item => new Option(`${item.id + 1} · ${item.url}`, item.id)));
+  pages.value = String(view.activePage);
+  const dialog = document.getElementById("browser-dialog");
+  dialog.hidden = !view.dialog;
+  dialog.querySelector("p").textContent = view.dialog ? `${view.dialog.type}: ${view.dialog.message}` : "";
+  const screen = document.getElementById("browser-screen");
+  screen.hidden = Boolean(view.dialog);
+  if (!view.dialog) screen.src = `${browserApiUrl("/screenshot")}&revision=${view.revision}`;
+}

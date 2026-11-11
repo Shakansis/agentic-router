@@ -1,0 +1,403 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json.Nodes;
+using Microsoft.Playwright;
+
+namespace AgenticRouter.EndToEndTests;
+
+[TestClass]
+public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowserEndToEndTests>
+{
+  private JsonObject? _view;
+  private string? _owner;
+
+  [TestCleanup]
+  public async Task CloseOwnedBrowserAsync()
+  {
+    if (_view is not null && _owner is not null)
+    {
+      using var closed = await _environment.HttpClient.DeleteAsync($"api/agent-browser/{_view["id"]}?browserSessionId={_owner}");
+    }
+    if (TestContext.CurrentTestOutcome == UnitTestOutcome.Failed)
+    {
+      TestContext.WriteLine(await Page.Locator("#browser-status").TextContentAsync());
+      if (await Page.Locator(".activity-list").CountAsync() > 0)
+        TestContext.WriteLine(await Page.Locator(".activity-list").Last.TextContentAsync(new() { Timeout = 1000 }));
+    }
+  }
+
+  [TestMethod]
+  public async Task CaretOpensToolsWithoutResetAndStorytellingSelectsItsSpecialist()
+  {
+    await Page.GotoAsync("/");
+    await Expect(Page.Locator("#tool-pane")).ToBeHiddenAsync();
+    await Page.Locator("#message-input").FillAsync("Keep this shared draft.");
+    await Page.Locator("#new-conversation-tools").FocusAsync();
+    await Page.Keyboard.PressAsync("ArrowDown");
+    await Expect(Page.Locator("#open-agent-browser")).ToBeFocusedAsync();
+    await Expect(Page.Locator("#tool-pane")).ToBeHiddenAsync();
+    await Page.Keyboard.PressAsync("ArrowDown");
+    await Page.Keyboard.PressAsync("Enter");
+    await Expect(Page.Locator("#specialist-selector")).ToHaveValueAsync("rpg-storytelling");
+    await Expect(Page.Locator("#story-editor")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#message-input")).ToHaveTextAsync("Keep this shared draft.");
+    await Page.Locator("#story-document").FillAsync("Retained story draft.");
+    await OpenBrowserAsync(false);
+    await Expect(Page.Locator("#browser-tool-tab")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#story-tool-tab")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#story-editor")).ToBeHiddenAsync();
+    await Page.Locator("#story-tool-tab").ClickAsync();
+    await Expect(Page.Locator("#story-document")).ToHaveValueAsync("Retained story draft.");
+    await Page.SetViewportSizeAsync(390, 844);
+    await Page.Locator("#browser-tool-tab").ClickAsync();
+    await Expect(Page.Locator("#agent-browser")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#composer-shell")).ToBeVisibleAsync();
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("document.documentElement.scrollWidth <= innerWidth"));
+    await Page.Locator("#close-agent-browser").ClickAsync();
+    await Expect(Page.Locator("#tool-pane")).ToBeVisibleAsync();
+    await Page.Locator("#story-tool-tab").ClickAsync();
+    await Page.Locator("#close-story-editor").ClickAsync();
+    await Expect(Page.Locator("#tool-pane")).ToBeHiddenAsync();
+  }
+
+  [TestMethod]
+  public async Task HostControlsRealPageDomFieldsFramesAndScreenshotWithoutEmbeddingIt()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
+    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').naturalWidth === 1280");
+    Assert.AreEqual(0, await Page.Locator("#agent-browser iframe").CountAsync());
+    var screen = Page.Locator("#browser-screen");
+    var bounds = (await screen.BoundingBoxAsync())!;
+    await screen.ClickAsync(new() { Position = new() { X = 30 * bounds.Width / 1280, Y = 90 * bounds.Height / 800 } });
+    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+    StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Counter: 1");
+    const string value = "synthetic private field value";
+    var result = await ActAsync(new { action = "fill", revision = Revision(), @ref = Ref("Note"), text = value });
+    Assert.IsTrue(result["effectVerified"]!.GetValue<bool>());
+    Assert.IsFalse(_view!.ToJsonString().Contains(value, StringComparison.Ordinal));
+    result = await ActAsync(new { action = "select", revision = Revision(), @ref = Ref("Choice"), text = "two" });
+    Assert.IsTrue(result["effectVerified"]!.GetValue<bool>());
+    await ActAsync(new { action = "press", revision = Revision(), @ref = Ref("Note"), key = "Enter" });
+    StringAssert.Contains(_view!["dom"]!.GetValue<string>(), value);
+    var frameRef = _view["elements"]!.AsArray().First(item => item!["name"]!.GetValue<string>() == "Frame increment")!["ref"]!.GetValue<string>();
+    await ActAsync(new { action = "click", revision = Revision(), @ref = frameRef });
+    StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Frame counter: 1");
+    await ActAsync(new { action = "navigate", revision = Revision(), url = site.Url + "second" });
+    await ActAsync(new { action = "back", revision = Revision() });
+    StringAssert.Contains(_view!["title"]!.GetValue<string>(), "Browser fixture");
+    await ActAsync(new { action = "forward", revision = Revision() });
+    StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Second page");
+    await ActAsync(new { action = "reload", revision = Revision() });
+    await CaptureAsync("browser-desktop");
+  }
+
+  [TestMethod]
+  public async Task HostRejectsOtherOwnersStaleSnapshotsAndFileNavigation()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    using var denied = await _environment.HttpClient.GetAsync($"api/agent-browser/{_view!["id"]}?browserSessionId=another-window");
+    Assert.AreEqual(HttpStatusCode.NotFound, denied.StatusCode);
+    var revision = Revision();
+    var reference = Ref("Increment");
+    await ActAsync(new { action = "snapshot" });
+    using var stale = await _environment.HttpClient.PostAsJsonAsync($"api/agent-browser/{_view["id"]}/actions",
+      new { browserSessionId = _owner, command = new { action = "click", revision, @ref = reference } });
+    Assert.AreEqual(HttpStatusCode.Conflict, stale.StatusCode);
+    StringAssert.Contains(await stale.Content.ReadAsStringAsync(), "browser-snapshot-stale");
+    using var file = await _environment.HttpClient.PostAsJsonAsync($"api/agent-browser/{_view["id"]}/actions",
+      new { browserSessionId = _owner, command = new { action = "navigate", revision = Revision(), url = "file:///C:/Windows/win.ini" } });
+    Assert.AreEqual(HttpStatusCode.Conflict, file.StatusCode);
+    StringAssert.Contains(await file.Content.ReadAsStringAsync(), "browser-url-invalid");
+    Assert.AreEqual(0, site.Effects);
+  }
+
+  [TestMethod]
+  [DataRow("chat", "qwen3-coder:30b")]
+  [DataRow("execute", "qwen3-coder:30b")]
+  [DataRow("execute", "alpha:latest")]
+  public async Task SharedComposerUsesHostBrowserAndKeepsPagePayloadOutOfChatHistory(string mode, string model)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync(model);
+    if (mode == "execute") await SetExecuteModeAsync("auto");
+    await SendMessageAsync("agent browser fixture");
+    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
+    await Expect(Page.Locator("#browser-tool-output")).ToContainTextAsync("Agent browser fixture finished");
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Response delivered to Agent Browser");
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'browser.updated')"));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.every(e => !e.toolWindow)"));
+  }
+
+  [TestMethod]
+  [DataRow(true, false, "chat")]
+  [DataRow(false, false, "chat")]
+  [DataRow(true, true, "chat")]
+  [DataRow(true, false, "execute")]
+  [DataRow(false, false, "execute")]
+  [DataRow(true, true, "execute")]
+  public async Task BrowserAskWaitsAndRechecksSnapshotAfterDecision(bool approve, bool change, string mode)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    if (mode == "execute") await SetExecuteModeAsync("ask");
+    await Page.Locator("#approval-policy").SelectOptionAsync("ask");
+    await StartMessageAsync("agent browser fixture");
+    var approval = Page.Locator(".action-approval");
+    await Expect(approval).ToBeVisibleAsync();
+    Assert.AreEqual(0, site.Effects);
+    if (change)
+    {
+      var before = await Page.EvaluateAsync<int>("agentBrowser.view.revision");
+      await Page.Locator("#browser-refresh").ClickAsync();
+      await Page.WaitForFunctionAsync("revision => agentBrowser.view.revision > revision", before);
+    }
+    await approval.GetByRole(AriaRole.Button, new() { Name = approve ? "Approve" : "Reject", Exact = true }).ClickAsync();
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync(approve && !change ? "Counter: 1" : "Counter: 0");
+    if (mode == "chat")
+    {
+      Assert.AreEqual(approve && !change ? 1 : 0, await Page.EvaluateAsync<int>("state.history.at(-1).timeline.findLast(e => e.chatSummary).chatSummary.browserActionCount"));
+      Assert.AreEqual(approve && !change ? 0 : 1, await Page.EvaluateAsync<int>("state.history.at(-1).timeline.findLast(e => e.chatSummary).chatSummary.toolFailureCount"));
+    }
+    if (change) Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.code === 'browser-snapshot-stale')"));
+  }
+
+  [TestMethod]
+  [DataRow("codex", "browser host bridge codex")]
+  [DataRow("claude-code", "browser host bridge claude code")]
+  [DataRow("opencode", "browser host bridge opencode")]
+  [DataRow("qwen-code", "browser host bridge qwen code")]
+  public async Task ExternalHarnessesInspectThroughTheCommonHostBrowser(string harness, string prompt)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
+    {
+      message = prompt,
+      model = "qwen3.8:27b-gpu0",
+      history = Array.Empty<object>(),
+      interactionMode = "execute",
+      executionStrategy = "direct",
+      harness,
+      approvalPolicy = "auto",
+      browserSessionId = _owner,
+      toolWindow = new { toolId = "agent-browser", browserId = _view!["id"]!.GetValue<string>(), revision = Revision() }
+    });
+    var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+    Assert.IsEmpty(events.Where(item => item["type"]!.GetValue<string>() == "error"), string.Join("\n", events.Select(item => item.ToJsonString())));
+    Assert.IsTrue(events.Any(item => item["localAction"]?["tool"]?.GetValue<string>() == "browser_action"
+      && item["localAction"]?["state"]?.GetValue<string>() == "completed"), string.Join("\n", events.Select(item => item.ToJsonString())));
+    Assert.IsTrue(events.Any(item => item["toolWindow"]?["browser"]?["dom"]?.GetValue<string>().Contains("Counter: 0", StringComparison.Ordinal) == true));
+    Assert.HasCount(1, events.Where(item => item["type"]!.GetValue<string>() == "response.completed"));
+  }
+
+  [TestMethod]
+  public async Task ExplicitChatTargetSurvivesBrowserObservationEvents()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync("agent browser fixture chat target");
+    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+    await Expect(Page.Locator("#browser-tool-output")).ToBeHiddenAsync();
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'tool-window.target-selected' && e.message.includes('chat'))"));
+  }
+
+  [TestMethod]
+  public async Task SupervisedTurnRetainsLiveBrowserContextAndToolDestination()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("/supervisor supervision first pass success");
+    await Expect(Page.Locator("#browser-tool-output")).ToBeVisibleAsync();
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Response delivered to Agent Browser");
+    foreach (var marker in new[] { "AR_TOOL_WINDOW_CONTEXT_V1", "AR_TOOL_WINDOW_V1" })
+      Assert.IsTrue(_environment.FakeOllama.Requests.Any(request => request.Messages.Any(message => message.Role == "system"
+        && message.Content.Contains(marker, StringComparison.Ordinal) && message.Content.Contains("Browser fixture", StringComparison.Ordinal))));
+  }
+
+  [TestMethod]
+  public async Task CancellationStopsPendingNavigationAndAllowsReopening()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    var id = _view!["id"]!.GetValue<string>();
+    using var cancellation = new CancellationTokenSource();
+    var pending = _environment.HttpClient.PostAsJsonAsync($"api/agent-browser/{id}/actions",
+      new { browserSessionId = _owner, command = new { action = "navigate", revision = Revision(), url = site.Url + "slow" } }, cancellation.Token);
+    await site.SlowRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    cancellation.Cancel();
+    await Assert.ThrowsExactlyAsync<TaskCanceledException>(async () => { using var response = await pending; });
+    await Page.WaitForFunctionAsync("async url => (await fetch(url)).status === 404", $"/api/agent-browser/{id}?browserSessionId={_owner}");
+    await Page.EvaluateAsync("refreshAgentBrowserAvailability()");
+    await Expect(Page.Locator("#browser-screen")).ToBeHiddenAsync();
+    await Page.Locator("#browser-retry").ClickAsync();
+    await Expect(Page.Locator("#browser-status")).ToContainTextAsync("Snapshot");
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+    Assert.AreNotEqual(id, _view["id"]!.GetValue<string>());
+  }
+
+  [TestMethod]
+  public async Task ReplacedDomElementIsRejectedAfterApprovalEvenWithoutANewSnapshot()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await Page.Locator("#approval-policy").SelectOptionAsync("ask");
+    await StartMessageAsync("agent browser fixture");
+    var approval = Page.Locator(".action-approval");
+    await Expect(approval).ToBeVisibleAsync();
+    using var changed = await _environment.HttpClient.PostAsync(site.Url + "replace", null);
+    await site.DomChanged.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    await approval.GetByRole(AriaRole.Button, new() { Name = "Approve", Exact = true }).ClickAsync();
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    Assert.AreEqual(0, site.Effects);
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.code === 'browser-reference-stale')"));
+  }
+
+  [TestMethod]
+  public async Task ForeignBrowserContextIsRejectedBeforeModelInference()
+  {
+    await OpenBrowserAsync();
+    var before = _environment.FakeOllama.Requests.Count;
+    using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
+    {
+      message = "Inspect this browser",
+      model = "qwen3-coder:30b",
+      browserSessionId = "another-window",
+      toolWindow = new { toolId = "agent-browser", browserId = _view!["id"]!.GetValue<string>(), revision = Revision() }
+    });
+    StringAssert.Contains(await response.Content.ReadAsStringAsync(), "browser-session-unavailable");
+    Assert.HasCount(before, _environment.FakeOllama.Requests);
+  }
+
+  [TestMethod]
+  public async Task RemoteDialogIsObservedAndHandledExplicitly()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await ActAsync(new { action = "click", revision = Revision(), @ref = Ref("Show dialog") });
+    Assert.AreEqual("confirm", _view!["dialog"]!["type"]!.GetValue<string>());
+    await ActAsync(new { action = "dialog", revision = Revision(), accept = false });
+    StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Dialog rejected");
+  }
+
+  private async Task OpenBrowserAsync(bool navigate = true)
+  {
+    if (navigate) await Page.GotoAsync("/");
+    await Page.Locator("#new-conversation-tools").ClickAsync();
+    await Page.Locator("#open-agent-browser").ClickAsync();
+    await Expect(Page.Locator("#browser-status")).ToContainTextAsync("Snapshot", new() { Timeout = 30_000 });
+    _owner = await Page.EvaluateAsync<string>("state.browserSessionId");
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+  }
+  private async Task NavigateAsync(string url)
+  {
+    await Page.Locator("#browser-address").FillAsync(url);
+    await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
+    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Increment");
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+  }
+  private int Revision() => _view!["revision"]!.GetValue<int>();
+  private string Ref(string name) => _view!["elements"]!.AsArray().First(item => item!["name"]!.GetValue<string>() == name)!["ref"]!.GetValue<string>();
+  private async Task<JsonObject> ActAsync(object command)
+  {
+    using var response = await _environment.HttpClient.PostAsJsonAsync($"api/agent-browser/{_view!["id"]}/actions", new { browserSessionId = _owner, command });
+    var body = await response.Content.ReadAsStringAsync();
+    Assert.IsTrue(response.IsSuccessStatusCode, body);
+    var result = JsonNode.Parse(body)!.AsObject();
+    _view = result["view"]!.AsObject();
+    await Page.EvaluateAsync("raw => receiveAgentBrowserView(JSON.parse(raw))", _view.ToJsonString());
+    return result;
+  }
+  private async Task CaptureAsync(string name)
+  {
+    var directory = Path.Combine(_environment.RepositoryRoot, ".artifacts", "agent-browser");
+    Directory.CreateDirectory(directory);
+    await Page.ScreenshotAsync(new() { Path = Path.Combine(directory, name + ".png") });
+  }
+}
+
+internal sealed class BrowserFixtureSite : IAsyncDisposable
+{
+  private readonly HttpListener _listener = new();
+  private readonly CancellationTokenSource _lifetime = new();
+  private readonly Task _server;
+  private int _effects;
+  public string Url { get; }
+  public int Effects => Volatile.Read(ref _effects);
+  public TaskCompletionSource SlowRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  public TaskCompletionSource DomChanged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  private bool _replaceRequested;
+  private HttpListenerResponse? _slowResponse;
+  public BrowserFixtureSite()
+  {
+    static int Port() { var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); var port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop(); return port; }
+    Url = $"http://127.0.0.1:{Port()}/";
+    var frameUrl = $"http://127.0.0.1:{Port()}/";
+    _listener.Prefixes.Add(Url);
+    _listener.Prefixes.Add(frameUrl);
+    _listener.Start();
+    _server = RunAsync(frameUrl);
+  }
+  private async Task RunAsync(string frameUrl)
+  {
+    try
+    {
+      while (!_lifetime.IsCancellationRequested)
+      {
+        var context = await _listener.GetContextAsync().WaitAsync(_lifetime.Token);
+        var path = context.Request.Url!.AbsolutePath;
+        if (path == "/slow") { _slowResponse = context.Response; SlowRequested.TrySetResult(); continue; }
+        if (path == "/replace") _replaceRequested = true;
+        if (path == "/changed") DomChanged.TrySetResult();
+        if (path == "/effect") Interlocked.Increment(ref _effects);
+        var html = path == "/frame" ? "<button onclick=\"document.querySelector('p').textContent='Frame counter: 1'\">Frame increment</button><p>Frame counter: 0</p>"
+          : path == "/state" ? (_replaceRequested ? "replace" : "wait")
+          : path == "/second" ? "<title>Second page</title><h1>Second page</h1>"
+          : $$"""
+            <!doctype html><title>Browser fixture</title><h1>Real browser fixture</h1>
+            <button onclick="document.querySelector('#counter').textContent='Counter: 1';fetch('/effect',{method:'POST'})">Increment</button><p id="counter">Counter: 0</p>
+            <form onsubmit="event.preventDefault();document.querySelector('#note-result').textContent=document.querySelector('#note').value"><label>Note<input id="note" aria-label="Note"></label><label>Choice<select aria-label="Choice"><option value="one">One</option><option value="two">Two</option></select></label><button>Submit</button></form><p id="note-result"></p>
+            <button onclick="document.querySelector('#dialog-result').textContent=confirm('Choose explicitly')?'Dialog accepted':'Dialog rejected'">Show dialog</button><p id="dialog-result"></p>
+            <iframe src="{{frameUrl}}frame" title="Cross-origin fixture"></iframe>
+            <script>const timer=setInterval(async()=>{if(await(await fetch('/state')).text()==='replace'){clearInterval(timer);const e=document.querySelector('button');e.replaceWith(e.cloneNode(true));await fetch('/changed')} },100)</script>
+            """;
+        context.Response.ContentType = "text/html; charset=utf-8";
+        if (path == "/") { context.Response.Headers["X-Frame-Options"] = "DENY"; context.Response.Headers["Content-Security-Policy"] = "frame-ancestors 'none'"; }
+        await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes(html), _lifetime.Token);
+        context.Response.Close();
+      }
+    }
+    catch (OperationCanceledException) { }
+    catch (HttpListenerException) when (_lifetime.IsCancellationRequested) { }
+  }
+  public async ValueTask DisposeAsync()
+  {
+    _lifetime.Cancel();
+    _slowResponse?.Abort();
+    _listener.Close();
+    await _server;
+    _lifetime.Dispose();
+  }
+}

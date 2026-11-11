@@ -747,6 +747,7 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
       "web_search",
       "get_trace_diagnostic",
       "set_response_target",
+      "browser_action",
       "create_file",
       "create_files",
       "download_file",

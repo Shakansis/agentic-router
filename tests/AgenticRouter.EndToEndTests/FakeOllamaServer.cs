@@ -945,6 +945,13 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       await beforeResponse(recorded).WaitAsync(cancellationToken);
 
     if (messages.Any(message => message.Role == "system" && message.Content.Contains("AR_TOOL_WINDOW_V1", StringComparison.Ordinal))
+      && messages.Any(message => message.Role == "user" && message.Content.Contains("agent browser fixture", StringComparison.Ordinal)))
+    {
+      await RespondToAgentBrowserAsync(context.Response, model, messages, availableTools, cancellationToken);
+      return;
+    }
+
+    if (messages.Any(message => message.Role == "system" && message.Content.Contains("AR_TOOL_WINDOW_V1", StringComparison.Ordinal))
       && messages.Any(message => message.Role == "user" && message.Content.Contains("tool window fixture", StringComparison.Ordinal)))
     {
       await RespondToToolWindowAsync(context.Response, model, messages, availableTools, cancellationToken);

@@ -1397,7 +1397,8 @@ public sealed class ChatController : ControllerBase
         ? liveView
         : startedView;
       latestContextUsage = progressEvent.ContextUsage ?? latestContextUsage;
-      responseTarget = progressEvent.ToolWindow?.Target ?? responseTarget;
+      if (progressEvent.Type.StartsWith("tool-window.", StringComparison.Ordinal))
+        responseTarget = progressEvent.ToolWindow?.Target ?? responseTarget;
       var isReasoning = progressEvent.Type == SupervisionEventTypeIds.TurnReasoning;
       yield return new ChatStreamEvent(
         requestId,
@@ -1464,13 +1465,14 @@ public sealed class ChatController : ControllerBase
             false
           );
         }
-        if (responseTarget == "story-editor" && toolWindow is not null)
+        if (responseTarget is "story-editor" or "agent-browser" && toolWindow is not null)
         {
           yield return new ChatStreamEvent(requestId, "tool-window.response", DateTimeOffset.UtcNow,
-            "Supervised response delivered to Storytelling Editor.", null, view.Route.Model, null,
+            $"Supervised response delivered to {ToolWindowTurn.DisplayName(responseTarget)}.", null, view.Route.Model, null,
             stopwatch.ElapsedMilliseconds, null, null, ToolWindow: new ToolWindowOutput(responseTarget,
               "Active auxiliary tool destination.", toolWindow.Revision, RenderedHtml: _markdown.Render(finalAnswer)));
-          finalAnswer = "Response delivered to Storytelling Editor. Proposed changes require review and Apply.";
+          finalAnswer = responseTarget == "agent-browser" ? "Response delivered to Agent Browser. Actions and observations are recorded in Chat."
+            : "Response delivered to Storytelling Editor. Proposed changes require review and Apply.";
         }
         yield return new ChatStreamEvent(
           requestId,

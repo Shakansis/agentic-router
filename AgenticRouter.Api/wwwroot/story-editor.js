@@ -42,7 +42,7 @@ function renderSpecialistControl() {
   selector.title = document.getElementById("active-specialist").textContent;
   document.getElementById("open-story-editor").disabled = selector.disabled;
   document.getElementById("open-story-editor").hidden = state.specialist !== "rpg-storytelling";
-  if (state.specialist !== "rpg-storytelling" && !document.getElementById("story-editor").hidden) closeStoryEditor();
+  if (state.specialist !== "rpg-storytelling" && toolWorkspace.open.has("story-editor")) closeStoryEditor();
   updateActiveAgentLabel();
 }
 
@@ -78,7 +78,7 @@ function initializeStoryEditor() {
     storyEditor.elements["story-editor"].hidden = false;
     document.getElementById("conversation-view").classList.add("story-editor-open");
     document.getElementById("open-story-editor").setAttribute("aria-expanded", "true");
-    selectToolWorkspaceTab("story-editor");
+    openToolWorkspaceTab("story-editor");
     storyEditor.elements[storyEditor.mode === "raw" ? "story-document" : "story-preview"].focus();
   });
   document.getElementById("close-story-editor").addEventListener("click", () => {
@@ -177,7 +177,7 @@ function closeStoryEditor() {
   document.getElementById("story-editor").hidden = true;
   document.getElementById("conversation-view").classList.remove("story-editor-open");
   document.getElementById("open-story-editor").setAttribute("aria-expanded", "false");
-  renderToolWorkspace();
+  closeToolWorkspaceTab("story-editor");
 }
 
 function setStoryFullscreen(expanded) {

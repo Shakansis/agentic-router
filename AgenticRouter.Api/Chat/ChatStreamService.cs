@@ -52,7 +52,8 @@ public sealed partial class ChatStreamService
       "get_file_info",
       "search_text",
       "get_execution_plan",
-      ToolWindowTurn.ToolName
+      ToolWindowTurn.ToolName,
+      AgenticRouter.Api.Browser.AgentBrowserService.ToolName
     ],
     StringComparer.OrdinalIgnoreCase
   );
@@ -165,7 +166,8 @@ public sealed partial class ChatStreamService
     ILogger<ChatStreamService> logger,
     CompletionCheckStore completionReports,
     HostFileReadPolicy fileReads,
-    AgenticRouter.Api.Sessions.ConversationHistoryFiles historyFiles
+    AgenticRouter.Api.Sessions.ConversationHistoryFiles historyFiles,
+    AgenticRouter.Api.Browser.AgentBrowserService agentBrowser
   )
   {
     _settingsStore = settingsStore;
@@ -212,6 +214,7 @@ public sealed partial class ChatStreamService
     _completionReports = completionReports;
     _fileReads = fileReads;
     _historyFiles = historyFiles;
+    _agentBrowser = agentBrowser;
   }
 
   public async IAsyncEnumerable<ChatStreamEvent> StreamAsync(
@@ -227,13 +230,14 @@ public sealed partial class ChatStreamService
     var readCount = 0;
     var searchCount = 0;
     var toolFailures = 0;
+    var browserActions = 0;
     string? chatModel = null;
     CurrentChatSummary = null;
     if (isChat) _chatInferenceObserver = metrics =>
     {
       chatMetrics = ExecutionInferenceMetrics.Combine(chatMetrics, metrics);
       CurrentChatSummary = new ChatTurnSummary("running", chatModel,
-        readCount, searchCount, toolFailures, chatClock.ElapsedMilliseconds, chatMetrics);
+        readCount, searchCount, toolFailures, chatClock.ElapsedMilliseconds, chatMetrics, browserActions);
     };
     await foreach (var item in StreamCoreAsync(request, requestId,
       ExecutionSpecialistTurnInvocation.Direct, cancellationToken))
@@ -256,9 +260,15 @@ public sealed partial class ChatStreamService
         if (item.Type == "chat.workspace-read-completed") readCount++;
         if (item.Type == "web.search-completed") searchCount++;
         if (item.Type is "chat.workspace-read-failed" or "chat.workspace-read-rejected" or "web.search-failed") toolFailures++;
+        if (item.Type == "browser.action-rejected") toolFailures++;
+        if (item.LocalAction?.Tool == AgenticRouter.Api.Browser.AgentBrowserService.ToolName)
+        {
+          if (item.Type == "action.completed") browserActions++;
+          if (item.Type is "action.failed" or "action.rejected") toolFailures++;
+        }
         CurrentChatSummary = new ChatTurnSummary(
           item.Type == "response.completed" ? "completed" : "running", chatModel,
-          readCount, searchCount, toolFailures, chatClock.ElapsedMilliseconds, chatMetrics);
+          readCount, searchCount, toolFailures, chatClock.ElapsedMilliseconds, chatMetrics, browserActions);
         yield return item with
         {
           ChatSummary = CurrentChatSummary
@@ -1150,6 +1160,7 @@ public sealed partial class ChatStreamService
                 : []
             )
             .Concat(_toolWindow is null || invocation.Role == ExecutionContextRole.Supervisor ? [] : new[] { ToolWindowTurn.ToolName })
+            .Concat(!HasBrowserTool || invocation.Role == ExecutionContextRole.Supervisor ? [] : new[] { AgenticRouter.Api.Browser.AgentBrowserService.ToolName })
             .ToArray()
         };
         var hostCapabilities = HostCapabilityProfile.Create(
@@ -1442,6 +1453,7 @@ public sealed partial class ChatStreamService
         )
         : useHostReadOnlyTools
         ? StreamChatWithWorkspaceReadsAsync(
+          request,
           baseUri,
           selectedModel,
           messages,
@@ -1568,6 +1580,7 @@ public sealed partial class ChatStreamService
               )
               : fallbackUsesHostReadOnlyTools
               ? StreamChatWithWorkspaceReadsAsync(
+                request,
                 baseUri,
                 selectedModel,
                 messages,
@@ -3614,6 +3627,18 @@ public sealed partial class ChatStreamService
         harnessEvent.Message ?? "Dynamic tool request omitted its call id, tool, or arguments.",
         false
       );
+    }
+
+    if (harnessEvent.Tool == AgenticRouter.Api.Browser.AgentBrowserService.ToolName)
+    {
+      var browserResult = new BrowserToolResult();
+      await foreach (var item in StreamBrowserActionAsync(request, arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
+        yield return item;
+      await harness.ResolveToolCallAsync(harnessEvent.ToolCallId, browserResult.Succeeded,
+        CreateHostActionResult(harnessEvent.Tool, browserResult.Succeeded ? "completed" : "rejected", browserResult.Output,
+          code: browserResult.Failure?.Stage ?? "BROWSER_OBSERVED", effectVerified: browserResult.Result?.EffectVerified == true,
+          retryUnchanged: false, evidenceId: harnessEvent.ToolCallId).Serialize(), cancellationToken);
+      yield break;
     }
 
     if (harnessEvent.Tool == ToolWindowTurn.ToolName)
@@ -6213,6 +6238,24 @@ public sealed partial class ChatStreamService
           continue;
         }
 
+        if (proposal.Tool == AgenticRouter.Api.Browser.AgentBrowserService.ToolName)
+        {
+          var browserResult = new BrowserToolResult();
+          await foreach (var item in StreamBrowserActionAsync(request, proposal.Arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
+            yield return item;
+          _executionSession?.RecordNativeToolCall(progress.ActiveBatchId, progress.ActiveToolCallId,
+            browserResult.Succeeded ? "completed" : "rejected", code: browserResult.Failure?.Stage);
+          progress.ToolMessages.Add(NativeToolResultMessage(progress, proposal.Tool,
+            browserResult.Succeeded ? "completed" : "rejected", browserResult.Output,
+            browserResult.Result?.EffectVerified == true));
+          var browserControl = CreateHostActionResult(proposal.Tool, browserResult.Succeeded ? "completed" : "rejected", browserResult.Output,
+            code: browserResult.Failure?.Stage ?? "BROWSER_OBSERVED", effectVerified: browserResult.Result?.EffectVerified == true, retryUnchanged: false);
+          progress.Messages.Add(new ChatMessage("user", HostActionResultAdapter.LegacyCompatibleMessage(
+            proposal.Tool, browserResult.Succeeded ? "completed" : "rejected", browserControl)));
+          if (browserResult.Succeeded) planningFailures = 0;
+          continue;
+        }
+
         if (proposal.Tool == ToolWindowTurn.ToolName)
         {
           var target = SelectToolWindowTarget(proposal.Arguments, requestId, model, intention);
@@ -8426,6 +8469,7 @@ public sealed partial class ChatStreamService
   }
 
   private async IAsyncEnumerable<ChatStreamEvent> StreamChatWithWorkspaceReadsAsync(
+    ChatRequest request,
     Uri baseUri,
     string model,
     IReadOnlyList<ChatMessage> messages,
@@ -8483,6 +8527,7 @@ public sealed partial class ChatStreamService
           : []
       )
       .Concat(_toolWindow is null ? [] : new[] { ToolWindowTurn.ToolName })
+      .Concat(HasBrowserTool ? new[] { AgenticRouter.Api.Browser.AgentBrowserService.ToolName } : [])
       .ToArray();
     var selectedReference = ProviderModelReference.Parse(
       model
@@ -8529,7 +8574,8 @@ public sealed partial class ChatStreamService
     var readOutputReserve = Math.Max(readSettings.Context.ReservedResponseTokens,
       readRuntime?.OutputTokenLimit ?? options.EffectiveGenerationProfile.MaximumOutputTokens ?? 0);
     var chatReadInstructions = ChatReadOnlyWorkspaceMarker + "\n" + HostFileReadPolicy.Guidance + "\n"
-      + "Only the read-only tools supplied in this request are available. "
+      + (HasBrowserTool ? "Only the supplied Host tools are available. Attached browser interactions follow the selected approval policy. "
+        : "Only the read-only tools supplied in this request are available. ")
       + (workspaceReadsAvailable
         ? "Workspace tools use paths relative to the trusted root; never request a mutation, process, shell, or external path. "
         : string.Empty)
@@ -8581,7 +8627,8 @@ public sealed partial class ChatStreamService
     yield return Event(
       requestId,
       "chat.read-only-tools-enabled",
-      $"Chat read-only Host tools available without mutation approval: {string.Join(", ", availableTools)}.",
+      HasBrowserTool ? $"Chat Host tools available; browser interactions follow {request.ApprovalPolicy}: {string.Join(", ", availableTools)}."
+        : $"Chat read-only Host tools available without mutation approval: {string.Join(", ", availableTools)}.",
       stopwatch,
       model,
       intention
@@ -8932,6 +8979,25 @@ public sealed partial class ChatStreamService
           turn
         )
       );
+
+      if (call.Name == AgenticRouter.Api.Browser.AgentBrowserService.ToolName && HasBrowserTool)
+      {
+        var browserResult = new BrowserToolResult();
+        if (attempt > MaximumChatReadToolCalls)
+        {
+          browserResult.Failure = new LocalActionException("browser-turn-budget", "The Chat tool budget was reached. Complete from observed evidence or state the remaining work.");
+          completionRequired = true;
+        }
+        else
+        {
+          await foreach (var item in StreamBrowserActionAsync(request, call.Arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
+            yield return item;
+        }
+        toolMessages.Add(_toolingProtocol.CreateToolResultMessage(toolingProfile,
+          new CanonicalToolResult(call.CallId, call.Name, browserResult.Succeeded ? "completed" : "rejected",
+            browserResult.Output, browserResult.Succeeded, browserResult.Result?.EffectVerified == true)));
+        continue;
+      }
 
       if (call.Name == ToolWindowTurn.ToolName && _toolWindow is not null)
       {
