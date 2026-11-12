@@ -19,6 +19,13 @@ request; Host shutdown closes remaining contexts. An abrupt client crash can lea
 a context in memory until the Host stops. Cookies, DOM observations
 and screenshots are not saved in Host conversation history or checkpoints.
 
+Browser ownership remains tied to the window identity captured when the context
+opened. Editing/rewinding a Chat message rotates the conversation identity without
+closing or transferring that browser context. Live `toolWindow.browserOwnerId`
+carries the original window identity; older API clients that omit it use
+`ChatRequest.browserSessionId`. The Host validates that identity on inspection,
+preparation and execution. Approvals still bind to the current Chat identity.
+
 ## Host capability
 
 `browser_action` is offered only when a live Agent Browser is attached to the
@@ -58,7 +65,13 @@ There is no arbitrary JavaScript-evaluation capability.
 Cancellation closes a browser context if necessary to stop its pending operation;
 already delivered remote effects cannot be undone. Inspection has a bounded
 timeout; an unresponsive context is closed. The UI detects an unavailable context
-after a turn and exposes reopening. The user can reopen the tool.
+after a turn and exposes reopening, clearing its stale screenshot and pending
+input. Selecting Agent Browser from the caret also checks an already open tab
+against the Host and opens a fresh context when the old one is unavailable.
+Closing and immediately reopening waits for the earlier close request. Reopening
+does not replay pending interactions or recover cookies from a closed context.
+If only the selected page closed, the Host selects another remaining page in the
+same context instead of discarding the other pages and their session state.
 Browser failures are typed, preserve their logged cause, and return to the active
 specialist for recovery within the existing turn budget. An unchanged deterministic
 failure is not evidence of a successful action.
@@ -82,6 +95,8 @@ subsequent work, not implemented by this presentation change. See the
 
 The browser increment is separate from the published `v0.17.0_alpha` packages.
 See [validation evidence](validation/agent-browser.md) for its acceptance scope.
+See [session lifecycle validation](validation/agent-browser-session-lifecycle.md)
+for ownership across rollback and unavailable-context recovery.
 
 Playwright references: [Page](https://playwright.dev/dotnet/docs/api/class-page),
 [isolated contexts](https://playwright.dev/dotnet/docs/api/class-browsercontext).

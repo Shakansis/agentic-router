@@ -152,7 +152,7 @@ function renderToolWorkspace() {
 
 function captureToolWindowContext() {
   if (toolWorkspace.active === "agent-browser" && agentBrowser.view)
-    return { toolId: "agent-browser", browserId: agentBrowser.view.id, revision: agentBrowser.view.revision };
+    return { toolId: "agent-browser", browserId: agentBrowser.view.id, browserOwnerId: agentBrowser.owner, revision: agentBrowser.view.revision };
   if (toolWorkspace.active !== "story-editor" || document.getElementById("story-editor").hidden) return null;
   const draft = storyEditor.elements["story-document"];
   const selection = currentStorySelection();
@@ -162,7 +162,7 @@ function captureToolWindowContext() {
 
 function toolWindowContextMatches(left, right) {
   if (!left || !right) return !left && !right;
-  return left.toolId === right.toolId && left.browserId === right.browserId && left.revision === right.revision
+  return left.toolId === right.toolId && left.browserId === right.browserId && left.browserOwnerId === right.browserOwnerId && left.revision === right.revision
     && left.selectionStart === right.selectionStart && left.selectionEnd === right.selectionEnd
     && (left.instruction ?? "") === (right.instruction ?? "")
     && left.document === right.document;

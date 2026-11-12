@@ -124,6 +124,89 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   [DataRow("chat", "qwen3-coder:30b")]
   [DataRow("execute", "qwen3-coder:30b")]
   [DataRow("execute", "alpha:latest")]
+  public async Task RewindKeepsTheLiveBrowserAndUsesTheNewChatIdentityForApproval(string mode, string model)
+  {
+    var workspace = await ActiveWorkspaceIdAsync();
+    using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true });
+    history.EnsureSuccessStatusCode();
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    var browserId = _view!["id"]!.GetValue<string>();
+    await Page.Locator("#model-selector").SelectOptionAsync(model);
+    if (mode == "execute") await SetExecuteModeAsync("auto");
+    await SendMessageAsync("agent browser fixture");
+    await Page.Locator(".message.user .edit-message").First.ClickAsync();
+    await Expect(Page.Locator(".message.user")).ToHaveCountAsync(0);
+    await Expect(Page.Locator("#message-input")).ToHaveJSPropertyAsync("value", "agent browser fixture");
+    Assert.AreNotEqual(_owner, await Page.EvaluateAsync<string>("state.browserSessionId"));
+    Assert.AreEqual(_owner, await Page.EvaluateAsync<string>("agentBrowser.owner"));
+    Assert.AreEqual(browserId, await Page.EvaluateAsync<string>("agentBrowser.view.id"));
+    await Page.Locator("#approval-policy").SelectOptionAsync("ask");
+    await StartMessageAsync("agent browser fixture");
+    var approval = Page.Locator(".action-approval");
+    await Expect(approval).ToBeVisibleAsync();
+    Assert.AreEqual(1, site.Effects);
+    await approval.GetByRole(AriaRole.Button, new() { Name = "Approve", Exact = true }).ClickAsync();
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+    Assert.AreEqual(2, site.Effects);
+    Assert.AreEqual(browserId, await Page.EvaluateAsync<string>("agentBrowser.view.id"));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.every(e => e.type !== 'error')"));
+  }
+
+  [TestMethod]
+  public async Task SelectingTheOpenBrowserRevalidatesAndRecreatesAClosedHostContext()
+  {
+    await OpenBrowserAsync();
+    var before = _view!["id"]!.GetValue<string>();
+    using var closed = await _environment.HttpClient.DeleteAsync($"api/agent-browser/{before}?browserSessionId={_owner}");
+    closed.EnsureSuccessStatusCode();
+    await Page.Locator("#new-conversation-tools").ClickAsync();
+    await Page.Locator("#open-agent-browser").ClickAsync();
+    await Page.WaitForFunctionAsync("previous => agentBrowser.view && agentBrowser.view.id !== previous", before);
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+    await Expect(Page.Locator("#browser-retry")).ToBeHiddenAsync();
+    await Expect(Page.Locator("#send-button")).ToBeEnabledAsync();
+  }
+
+  [TestMethod]
+  public async Task MissingContextDuringATurnOffersReopeningWithoutKeepingAStaleScreenshot()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    var before = _view!["id"]!.GetValue<string>();
+    using var closed = await _environment.HttpClient.DeleteAsync($"api/agent-browser/{before}?browserSessionId={_owner}");
+    closed.EnsureSuccessStatusCode();
+    var calls = _environment.FakeOllama.Requests.Count;
+    await SendMessageAsync("agent browser fixture");
+    await Expect(Page.Locator("#browser-retry")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#browser-screen")).ToBeHiddenAsync();
+    await Expect(Page.Locator("#send-button")).ToBeDisabledAsync();
+    Assert.HasCount(calls, _environment.FakeOllama.Requests);
+    await Page.Locator("#browser-retry").ClickAsync();
+    await Page.WaitForFunctionAsync("previous => agentBrowser.view && agentBrowser.view.id !== previous", before);
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+    await Expect(Page.Locator("#send-button")).ToBeEnabledAsync();
+  }
+
+  [TestMethod]
+  public async Task ClosingAndImmediatelyReopeningDoesNotReuseTheContextBeingClosed()
+  {
+    await OpenBrowserAsync();
+    var before = _view!["id"]!.GetValue<string>();
+    await Page.Locator("#close-agent-browser").ClickAsync();
+    await OpenBrowserAsync(false);
+    Assert.AreNotEqual(before, _view!["id"]!.GetValue<string>());
+    using var live = await _environment.HttpClient.GetAsync($"api/agent-browser/{_view["id"]}?browserSessionId={_owner}");
+    live.EnsureSuccessStatusCode();
+  }
+
+  [TestMethod]
+  [DataRow("chat", "qwen3-coder:30b")]
+  [DataRow("execute", "qwen3-coder:30b")]
+  [DataRow("execute", "alpha:latest")]
   public async Task SharedComposerUsesHostBrowserAndKeepsPagePayloadOutOfChatHistory(string mode, string model)
   {
     await using var site = new BrowserFixtureSite();
@@ -194,8 +277,8 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
       executionStrategy = "direct",
       harness,
       approvalPolicy = "auto",
-      browserSessionId = _owner,
-      toolWindow = new { toolId = "agent-browser", browserId = _view!["id"]!.GetValue<string>(), revision = Revision() }
+      browserSessionId = Guid.NewGuid().ToString("N"),
+      toolWindow = new { toolId = "agent-browser", browserId = _view!["id"]!.GetValue<string>(), browserOwnerId = _owner, revision = Revision() }
     });
     var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
     Assert.IsEmpty(events.Where(item => item["type"]!.GetValue<string>() == "error"), string.Join("\n", events.Select(item => item.ToJsonString())));
@@ -268,6 +351,10 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await OpenBrowserAsync();
     await NavigateAsync(site.Url);
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync("agent browser fixture");
+    await Page.Locator(".message.user .edit-message").First.ClickAsync();
+    await Expect(Page.Locator(".message.user")).ToHaveCountAsync(0);
+    Assert.AreNotEqual(_owner, await Page.EvaluateAsync<string>("state.browserSessionId"));
     await SetExecuteModeAsync("auto");
     await SendMessageAsync("/supervisor supervision first pass success");
     Assert.IsFalse(string.IsNullOrWhiteSpace(await Page.Locator(".message.assistant .assistant-answer").Last.TextContentAsync()));
@@ -319,7 +406,9 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
-  public async Task ForeignBrowserContextIsRejectedBeforeModelInference()
+  [DataRow(false)]
+  [DataRow(true)]
+  public async Task ForeignBrowserContextIsRejectedBeforeModelInference(bool explicitOwner)
   {
     await OpenBrowserAsync();
     var before = _environment.FakeOllama.Requests.Count;
@@ -327,8 +416,8 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     {
       message = "Inspect this browser",
       model = "qwen3-coder:30b",
-      browserSessionId = "another-window",
-      toolWindow = new { toolId = "agent-browser", browserId = _view!["id"]!.GetValue<string>(), revision = Revision() }
+      browserSessionId = explicitOwner ? _owner : "another-window",
+      toolWindow = new { toolId = "agent-browser", browserId = _view!["id"]!.GetValue<string>(), browserOwnerId = explicitOwner ? "another-window" : null, revision = Revision() }
     });
     StringAssert.Contains(await response.Content.ReadAsStringAsync(), "browser-session-unavailable");
     Assert.HasCount(before, _environment.FakeOllama.Requests);

@@ -338,6 +338,9 @@ async function consumeEventStream(stream, assistant, options = {}) {
         !assistant.executionSession?.reviewAvailable;
       clearSlowRequestAlert(assistant);
     } else if (streamEvent.type === "error") {
+      if (!historical && streamEvent.error.stage === "browser-session-unavailable"
+        && assistant.toolWindow?.browserId === agentBrowser.view?.id)
+        markAgentBrowserUnavailable(streamEvent.error.message);
       terminalState = "failed";
       diagnostic = streamEvent.diagnostic ?? {
         traceId: streamEvent.error.traceId,

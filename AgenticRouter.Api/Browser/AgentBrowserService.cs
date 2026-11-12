@@ -59,7 +59,12 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
     try
     {
       var existing = _sessions.Values.FirstOrDefault(item => item.Owner == owner);
-      if (existing is not null) return await ReadAsync(existing.Id, owner, cancellationToken);
+      if (existing is not null)
+      {
+        try { return await ReadAsync(existing.Id, owner, cancellationToken); }
+        catch (LocalActionException exception) when (exception.Stage == "browser-session-unavailable")
+        { logger.LogDebug(exception, "Opening a fresh browser context after the earlier one closed."); }
+      }
       _playwright ??= await Playwright.CreateAsync();
       if (_browser?.IsConnected != true)
       {
@@ -117,7 +122,25 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
   {
     var session = Require(id, owner);
     await session.Gate.WaitAsync(cancellationToken);
-    try { return session.View ?? await ObserveAsync(session, cancellationToken); }
+    try
+    {
+      _ = Require(id, owner);
+      var pageChanged = false;
+      if (session.Page?.IsClosed == true && session.Context.Pages.LastOrDefault(page => !page.IsClosed) is { } remaining)
+      {
+        session.Page = remaining;
+        session.Notice = "The active page closed; another open page is selected.";
+        pageChanged = true;
+      }
+      if (session.Page?.IsClosed != false || _browser?.IsConnected != true)
+      {
+        _sessions.TryRemove(id, out _);
+        try { await session.Context.CloseAsync(); }
+        catch (PlaywrightException exception) { logger.LogDebug(exception, "An unavailable browser context was already closed."); }
+        throw Failure("browser-session-unavailable", "The browser context has closed. Reopen Agent Browser to start a new session.");
+      }
+      return session.View is not null && !pageChanged ? session.View : await ObserveAsync(session, cancellationToken);
+    }
     finally { session.Gate.Release(); }
   }
 

@@ -39,7 +39,7 @@ public sealed partial class ChatStreamService
     try
     {
       if (request.ToolWindow?.ToolId == "agent-browser")
-        browser = await _agentBrowser.ReadAsync(request.ToolWindow.BrowserId!, request.BrowserSessionId ?? "", cancellationToken);
+        browser = await _agentBrowser.ReadAsync(request.ToolWindow.BrowserId!, ToolWindowTurn.BrowserOwner(request.ToolWindow, request), cancellationToken);
     }
     catch (LocalActionException exception)
     {

@@ -30,7 +30,12 @@ an active turn's tool context; its control explains that limitation.
 document, selection and optional revision instructions (up to 2,000 characters).
 These instructions also apply to the shared composer unless the current message
 overrides them. `story-editor` carries the draft; `agent-browser` instead carries
-a browser session identifier and revision. The Host supplies its authoritative
+a browser session identifier, revision and optional `browserOwnerId` captured when
+that browser opened. Browser ownership survives Chat rollback, which rotates
+`ChatRequest.browserSessionId`; approvals use the current Chat identity. For older
+API clients without `browserOwnerId`, ownership falls back to that request field.
+An explicit invalid owner never falls back to another identity.
+The Host supplies its authoritative
 DOM observation after validating window ownership. The Host validates the
 identifier, bounds and size before inference. This is an in-memory
 document capability, not a filesystem path or a workspace mutation permission.

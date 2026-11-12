@@ -1,4 +1,4 @@
-const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null, inputQueue: Promise.resolve(), text: "", textTimer: null, scroll: 0, scrollTimer: null, lastInput: null };
+const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null, inputQueue: Promise.resolve(), text: "", textTimer: null, scroll: 0, scrollTimer: null, lastInput: null, closing: Promise.resolve() };
 
 function initializeToolMenu() {
   const primary = document.getElementById("new-conversation");
@@ -127,14 +127,26 @@ function browserApiUrl(suffix = "") {
 async function openAgentBrowser() {
   if (agentBrowser.busy) return;
   openToolWorkspaceTab("agent-browser");
-  if (agentBrowser.view) return;
   agentBrowser.busy = true;
   const generation = ++agentBrowser.generation;
   const owner = state.browserSessionId;
-  agentBrowser.owner = owner;
   agentBrowser.controller = new AbortController();
   document.getElementById("browser-status").textContent = "Starting isolated browser…";
   try {
+    await agentBrowser.closing;
+    if (generation !== agentBrowser.generation) return;
+    if (agentBrowser.view) {
+      try {
+        const existing = await fetchJson(browserApiUrl(), { signal: agentBrowser.controller.signal });
+        if (generation === agentBrowser.generation) receiveAgentBrowserView(existing);
+        return;
+      } catch (error) {
+        if (generation !== agentBrowser.generation) return;
+        if (error.status !== 404) throw error;
+        markAgentBrowserUnavailable(error.message);
+      }
+    }
+    agentBrowser.owner = owner;
     const view = await fetchJson("/api/agent-browser", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ browserSessionId: owner }), signal: agentBrowser.controller.signal });
     if (generation !== agentBrowser.generation) {
       fetch(`/api/agent-browser/${view.id}?browserSessionId=${encodeURIComponent(owner)}`, { method: "DELETE", keepalive: true }).catch(() => {});
@@ -148,6 +160,21 @@ async function openAgentBrowser() {
 
 function closeAgentBrowser() {
   agentBrowser.generation++;
+  clearAgentBrowserInput();
+  agentBrowser.controller?.abort();
+  if (agentBrowser.view) {
+    const url = browserApiUrl();
+    agentBrowser.closing = agentBrowser.closing.then(() => fetch(url, { method: "DELETE", keepalive: true })).catch(() => {});
+  }
+  agentBrowser.view = null;
+  agentBrowser.busy = false;
+  const screen = document.getElementById("browser-screen");
+  if (screen) { screen.hidden = true; screen.removeAttribute("src"); }
+  closeToolWorkspaceTab("agent-browser");
+  updateInteractionControls();
+}
+
+function clearAgentBrowserInput() {
   clearTimeout(agentBrowser.textTimer);
   clearTimeout(agentBrowser.scrollTimer);
   agentBrowser.text = "";
@@ -158,17 +185,10 @@ function closeAgentBrowser() {
   agentBrowser.scrollTimer = null;
   document.getElementById("browser-keyboard").value = "";
   document.getElementById("browser-dialog-text").value = "";
-  agentBrowser.controller?.abort();
-  if (agentBrowser.view) fetch(browserApiUrl(), { method: "DELETE", keepalive: true }).catch(() => {});
-  agentBrowser.view = null;
-  agentBrowser.busy = false;
-  const screen = document.getElementById("browser-screen");
-  if (screen) { screen.hidden = true; screen.removeAttribute("src"); }
-  closeToolWorkspaceTab("agent-browser");
-  updateInteractionControls();
 }
 
 function markAgentBrowserUnavailable(message) {
+  clearAgentBrowserInput();
   agentBrowser.view = null;
   document.getElementById("browser-retry").hidden = false;
   document.getElementById("browser-status").textContent = message;
@@ -182,7 +202,10 @@ function markAgentBrowserUnavailable(message) {
 async function refreshAgentBrowserAvailability() {
   if (!agentBrowser.view) return;
   const generation = agentBrowser.generation;
-  try { await fetchJson(browserApiUrl()); }
+  try {
+    const view = await fetchJson(browserApiUrl());
+    if (generation === agentBrowser.generation && view.revision > (agentBrowser.view?.revision ?? 0)) receiveAgentBrowserView(view);
+  }
   catch (error) {
     if (generation === agentBrowser.generation && error.status === 404) markAgentBrowserUnavailable(error.message);
   }

@@ -28,7 +28,7 @@ public sealed partial class ChatStreamService
     try
     {
       if (!HasBrowserTool) throw new LocalActionException("browser-unavailable", "Attach Agent Browser to this turn before using browser_action.");
-      plan = await _agentBrowser.PrepareAsync(_toolWindow!.Context.BrowserId!, request.BrowserSessionId ?? "", arguments, cancellationToken);
+      plan = await _agentBrowser.PrepareAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), arguments, cancellationToken);
     }
     catch (LocalActionException exception) { result.Failure = exception; }
     if (plan is null)
@@ -67,7 +67,7 @@ public sealed partial class ChatStreamService
     yield return Activity("action.executing", "executing");
     try
     {
-      result.Result = await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!, request.BrowserSessionId!, plan.Command, cancellationToken);
+      result.Result = await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), plan.Command, cancellationToken);
     }
     catch (LocalActionException exception) { result.Failure = exception; }
     if (result.Succeeded)
