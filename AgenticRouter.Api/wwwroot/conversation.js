@@ -2211,7 +2211,7 @@ async function handleComposerSubmit(event) {
       requestAnimationFrame(scrollToBottom);
     }
 
-    elements.messageInput.focus();
+    if (!document.activeElement?.closest("#agent-browser")) elements.messageInput.focus();
     if (continueBufferedMessages) {
       state.messageQueuePaused = false;
     }
@@ -3106,6 +3106,8 @@ function isVisibleWorkAction(action) {
   const tool = action?.tool?.trim().toLowerCase();
   return Boolean(tool)
     && !isToolInvocationWrapper(action)
+    && !(tool === "browser_action" && ["Agent Browser: scroll", "Agent Browser: snapshot"].includes(action.summary)
+      && !["failed", "rejected", "awaiting-approval"].includes(action.state))
     && !tool.startsWith("mcp__agentic_router__");
 }
 

@@ -74,7 +74,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     var screen = Page.Locator("#browser-screen");
     var bounds = (await screen.BoundingBoxAsync())!;
     await screen.ClickAsync(new() { Position = new() { X = 30 * bounds.Width / 1280, Y = 90 * bounds.Height / 800 } });
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
     StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Counter: 1");
     const string value = "synthetic private field value";
@@ -83,8 +83,9 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     Assert.IsFalse(_view!.ToJsonString().Contains(value, StringComparison.Ordinal));
     result = await ActAsync(new { action = "select", revision = Revision(), @ref = Ref("Choice"), text = "two" });
     Assert.IsTrue(result["effectVerified"]!.GetValue<bool>());
-    await ActAsync(new { action = "press", revision = Revision(), @ref = Ref("Note"), key = "Enter" });
+    await ActAsync(new { action = "press", revision = Revision(), @ref = Ref("Note"), key = "Enter", text = "ignored keyboard metadata" });
     StringAssert.Contains(_view!["dom"]!.GetValue<string>(), value);
+    Assert.IsFalse(_view["dom"]!.GetValue<string>().Contains("ignored keyboard metadata", StringComparison.Ordinal));
     var frameRef = _view["elements"]!.AsArray().First(item => item!["name"]!.GetValue<string>() == "Frame increment")!["ref"]!.GetValue<string>();
     await ActAsync(new { action = "click", revision = Revision(), @ref = frameRef });
     StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Frame counter: 1");
@@ -131,9 +132,9 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await Page.Locator("#model-selector").SelectOptionAsync(model);
     if (mode == "execute") await SetExecuteModeAsync("auto");
     await SendMessageAsync("agent browser fixture");
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
-    await Expect(Page.Locator("#browser-tool-output")).ToContainTextAsync("Agent browser fixture finished");
-    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Response delivered to Agent Browser");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+    await Expect(Page.Locator("#browser-tool-output")).ToHaveCountAsync(0);
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'browser.updated')"));
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.every(e => !e.toolWindow)"));
   }
@@ -165,7 +166,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     }
     await approval.GetByRole(AriaRole.Button, new() { Name = approve ? "Approve" : "Reject", Exact = true }).ClickAsync();
     await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync(approve && !change ? "Counter: 1" : "Counter: 0");
+    await Page.WaitForFunctionAsync("text => agentBrowser.view?.dom.includes(text)", approve && !change ? "Counter: 1" : "Counter: 0");
     if (mode == "chat")
     {
       Assert.AreEqual(approve && !change ? 1 : 0, await Page.EvaluateAsync<int>("state.history.at(-1).timeline.findLast(e => e.chatSummary).chatSummary.browserActionCount"));
@@ -205,17 +206,59 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
-  public async Task ExplicitChatTargetSurvivesBrowserObservationEvents()
+  [DataRow("chat")]
+  [DataRow("browser")]
+  public async Task BrowserResponsesRemainInChatAfterTargetSelectionAndObservationEvents(string target)
   {
     await using var site = new BrowserFixtureSite();
     await OpenBrowserAsync();
     await NavigateAsync(site.Url);
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
-    await SendMessageAsync("agent browser fixture chat target");
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
+    await SendMessageAsync($"agent browser fixture {target} target");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
     await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
-    await Expect(Page.Locator("#browser-tool-output")).ToBeHiddenAsync();
+    await Expect(Page.Locator("#browser-tool-output")).ToHaveCountAsync(0);
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'tool-window.target-selected' && e.message.includes('chat'))"));
+  }
+
+  [TestMethod]
+  public async Task ManualBrowsingTypesDirectlyAndScrollingDoesNotPolluteTheChat()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await Expect(Page.Locator("#browser-dom, #browser-element, #browser-text, #browser-fill, #browser-select, #browser-enter, #browser-tool-output")).ToHaveCountAsync(0);
+    await Page.Locator("#browser-address").FillAsync(site.Url + "interaction");
+    await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
+    await Page.WaitForFunctionAsync("agentBrowser.view?.title === 'Direct interaction'");
+    var screen = Page.Locator("#browser-screen");
+    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').naturalWidth === 1280");
+    var bounds = (await screen.BoundingBoxAsync())!;
+    await screen.ClickAsync(new() { Position = new() { X = 100 * bounds.Width / 1280, Y = 55 * bounds.Height / 800 } });
+    await Page.Keyboard.TypeAsync("Olá, navegação normal!");
+    await Page.Keyboard.PressAsync("Backspace");
+    await Page.Keyboard.PressAsync("Enter");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Entered: Olá, navegação normal')");
+    await screen.HoverAsync();
+    for (var index = 0; index < 20; index++) await Page.Mouse.WheelAsync(0, 40);
+    await Page.WaitForFunctionAsync("async () => { await agentBrowser.inputQueue; return !agentBrowser.busy && agentBrowser.scroll === 0; }");
+    await Page.Locator("#browser-refresh").ClickAsync();
+    await Page.WaitForFunctionAsync("/Scrolled: [1-9]/.test(agentBrowser.view?.dom)");
+    await Expect(Page.Locator(".tool-workspace-activity, .message.assistant")).ToHaveCountAsync(0);
+    await Page.Keyboard.PressAsync("Escape");
+    await CaptureAsync("browser-clean-direct-interaction");
+  }
+
+  [TestMethod]
+  public async Task RoutineAgentScrollingStaysInEvidenceWithoutVisibleActionCards()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync("agent browser fixture routine scroll");
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+    await Expect(Page.Locator(".work-action")).ToHaveCountAsync(0);
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.summary === 'Agent Browser: scroll' && e.localAction.state === 'completed')"));
   }
 
   [TestMethod]
@@ -227,8 +270,9 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
     await SetExecuteModeAsync("auto");
     await SendMessageAsync("/supervisor supervision first pass success");
-    await Expect(Page.Locator("#browser-tool-output")).ToBeVisibleAsync();
-    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Response delivered to Agent Browser");
+    Assert.IsFalse(string.IsNullOrWhiteSpace(await Page.Locator(".message.assistant .assistant-answer").Last.TextContentAsync()));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'supervision.completed')"));
+    await Expect(Page.Locator("#browser-tool-output")).ToHaveCountAsync(0);
     foreach (var marker in new[] { "AR_TOOL_WINDOW_CONTEXT_V1", "AR_TOOL_WINDOW_V1" })
       Assert.IsTrue(_environment.FakeOllama.Requests.Any(request => request.Messages.Any(message => message.Role == "system"
         && message.Content.Contains(marker, StringComparison.Ordinal) && message.Content.Contains("Browser fixture", StringComparison.Ordinal))));
@@ -250,7 +294,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await Page.EvaluateAsync("refreshAgentBrowserAvailability()");
     await Expect(Page.Locator("#browser-screen")).ToBeHiddenAsync();
     await Page.Locator("#browser-retry").ClickAsync();
-    await Expect(Page.Locator("#browser-status")).ToContainTextAsync("Snapshot");
+    await Page.WaitForFunctionAsync("agentBrowser.view !== null");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
     Assert.AreNotEqual(id, _view["id"]!.GetValue<string>());
   }
@@ -307,7 +351,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     if (navigate) await Page.GotoAsync("/");
     await Page.Locator("#new-conversation-tools").ClickAsync();
     await Page.Locator("#open-agent-browser").ClickAsync();
-    await Expect(Page.Locator("#browser-status")).ToContainTextAsync("Snapshot", new() { Timeout = 30_000 });
+    await Page.WaitForFunctionAsync("agentBrowser.view !== null", null, new() { Timeout = 30_000 });
     _owner = await Page.EvaluateAsync<string>("state.browserSessionId");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
   }
@@ -315,7 +359,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   {
     await Page.Locator("#browser-address").FillAsync(url);
     await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Increment");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Increment')");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
   }
   private int Revision() => _view!["revision"]!.GetValue<int>();
@@ -373,6 +417,11 @@ internal sealed class BrowserFixtureSite : IAsyncDisposable
         if (path == "/changed") DomChanged.TrySetResult();
         if (path == "/effect") Interlocked.Increment(ref _effects);
         var html = path == "/frame" ? "<button onclick=\"document.querySelector('p').textContent='Frame counter: 1'\">Frame increment</button><p>Frame counter: 0</p>"
+          : path == "/interaction" ? """
+            <!doctype html><title>Direct interaction</title><style>body{margin:0;height:2200px}form{position:absolute;left:40px;top:40px}input{width:300px;height:30px}p{position:absolute;top:120px}</style>
+            <form onsubmit="event.preventDefault();document.querySelector('#result').textContent='Entered: '+document.querySelector('input').value"><input aria-label="Write here"><button>Submit</button></form>
+            <p id="result"></p><p style="top:180px" id="scroll">Scrolled: 0</p><script>addEventListener('scroll',()=>document.querySelector('#scroll').textContent='Scrolled: '+Math.round(scrollY))</script>
+            """
           : path == "/state" ? (_replaceRequested ? "replace" : "wait")
           : path == "/second" ? "<title>Second page</title><h1>Second page</h1>"
           : $$"""

@@ -14,7 +14,9 @@ visible pane. The shared composer remains visible in both layouts and in the
 editor's optional full-screen view. Jump to latest belongs to the chat viewport,
 above the shared composer, and does not float over the tool.
 
-The selected tab determines the next submission's initial destination. Opening
+The selected tab determines the next submission's interaction context. Storytelling
+Editor is its own initial response destination; Agent Browser keeps all response
+text in Chat and supplies the page context for interaction. Opening
 a tool selects it. Selecting Chat explicitly returns the next submission to Chat
 while leaving the tool open. Each queued message captures its destination and
 draft snapshot when queued; switching tabs does not retarget an accepted request.

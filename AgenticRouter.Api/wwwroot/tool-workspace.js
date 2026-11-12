@@ -144,8 +144,10 @@ function renderToolWorkspace() {
     if (toolPanel) toolPanel.hidden = !toolWorkspace.open.has(id) || toolWorkspace.secondary !== id;
   }
   const label = toolWorkspace.active === "story-editor" ? "Storytelling Editor" : toolWorkspace.active === "agent-browser" ? "Agent Browser" : "Chat";
-  document.getElementById("composer-target-label").textContent = `Send to ${label}`;
-  document.getElementById("composer-target-hint").textContent = toolWorkspace.active === "chat" ? "One composer for chat and tools" : "Actions appear in Chat · Explicit requests can change the destination";
+  document.getElementById("composer-target-label").textContent = toolWorkspace.active === "agent-browser" ? "Chat · Agent Browser" : `Send to ${label}`;
+  document.getElementById("composer-target-hint").textContent = toolWorkspace.active === "chat" ? "One composer for chat and tools"
+    : toolWorkspace.active === "agent-browser" ? "Discuss and interact with this page in Chat"
+    : "Actions appear in Chat · Explicit requests can change the destination";
 }
 
 function captureToolWindowContext() {
@@ -170,7 +172,8 @@ function receiveToolWindowEvent(event, historical) {
   const output = event.toolWindow;
   if (!output || historical) return;
   if (output.browser) { receiveAgentBrowserView(output.browser); return; }
-  const panel = document.getElementById(output.target === "agent-browser" ? "browser-tool-output" : "story-tool-output");
+  if (output.target === "agent-browser") return;
+  const panel = document.getElementById("story-tool-output");
   if (event.type === "tool-window.delta") {
     panel.hidden = false;
     const body = panel.querySelector(".story-tool-output-body");

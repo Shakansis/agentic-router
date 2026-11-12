@@ -1,4 +1,4 @@
-const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null };
+const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null, inputQueue: Promise.resolve(), text: "", textTimer: null, scroll: 0, scrollTimer: null, lastInput: null };
 
 function initializeToolMenu() {
   const primary = document.getElementById("new-conversation");
@@ -64,15 +64,13 @@ function initializeAgentBrowser() {
   panel.setAttribute("aria-labelledby", "browser-tool-tab");
   panel.hidden = true;
   panel.innerHTML = `
-    <div class="browser-toolbar"><strong>Agent Browser</strong><button id="browser-retry" type="button" class="secondary-button">Open browser</button><button id="close-agent-browser" type="button" class="icon-button" aria-label="Close Agent Browser">×</button></div>
+    <div class="browser-toolbar"><strong>Agent Browser</strong><button id="browser-refresh" type="button" aria-label="Refresh view" title="Refresh view">↻</button><button id="browser-retry" type="button" class="secondary-button">Open browser</button><button id="close-agent-browser" type="button" class="icon-button" aria-label="Close Agent Browser">×</button></div>
     <form id="browser-navigation" class="browser-navigation"><button type="button" data-browser-action="back" aria-label="Back">←</button><button type="button" data-browser-action="forward" aria-label="Forward">→</button><button type="button" data-browser-action="reload" aria-label="Reload page">↻</button><input id="browser-address" type="url" aria-label="Browser address" placeholder="https://example.com" required><button type="submit">Go</button></form>
-    <div class="browser-controls"><select id="browser-pages" aria-label="Browser page"></select><button id="browser-refresh" type="button">Inspect DOM</button></div>
+    <div class="browser-controls"><select id="browser-pages" aria-label="Browser page" hidden></select></div>
     <p id="browser-status" class="runtime-note" role="status">Start Agent Browser to navigate.</p>
-    <section id="browser-dialog" class="browser-dialog" hidden><p></p><button id="browser-dialog-accept" type="button">Accept dialog</button><button id="browser-dialog-dismiss" type="button">Dismiss dialog</button></section>
-    <div class="browser-reading-area"><img id="browser-screen" tabindex="0" alt="Host browser viewport. Click to interact; use the field controls to enter text." hidden>
-    <div class="browser-input-controls"><select id="browser-element" aria-label="DOM element"></select><input id="browser-text" aria-label="Browser field text" placeholder="Field value"><button id="browser-fill" type="button">Fill</button><button id="browser-select" type="button">Select</button><button id="browser-enter" type="button">Enter</button></div>
-    <details><summary>DOM observation</summary><pre id="browser-dom"></pre></details>
-    <section id="browser-tool-output" class="story-tool-output" aria-label="Tool response" hidden><div class="story-tool-output-heading"><strong>Assistant</strong><button type="button" class="icon-button" aria-label="Close tool response">×</button></div><div class="story-tool-output-body benchmark-markdown"></div></section></div>`;
+    <section id="browser-dialog" class="browser-dialog" hidden><p></p><input id="browser-dialog-text" aria-label="Dialog response" hidden><button id="browser-dialog-accept" type="button">Accept dialog</button><button id="browser-dialog-dismiss" type="button">Dismiss dialog</button></section>
+    <div class="browser-reading-area"><img id="browser-screen" tabindex="0" alt="Browser page. Click and type to interact. Escape returns to the address bar." hidden>
+    <textarea id="browser-keyboard" class="browser-keyboard" aria-label="Type in browser page. Escape returns to the address bar." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea></div>`;
   document.getElementById("tool-content").append(panel);
   document.getElementById("browser-tool-tab").addEventListener("click", () => selectToolWorkspaceTab("agent-browser"));
   document.getElementById("close-agent-browser").addEventListener("click", () => { closeAgentBrowser(); document.getElementById("new-conversation-tools").focus(); });
@@ -83,25 +81,40 @@ function initializeAgentBrowser() {
   panel.querySelectorAll("[data-browser-action]").forEach(button => button.addEventListener("click", () => browserUserAction({ action: button.dataset.browserAction })));
   document.getElementById("browser-refresh").addEventListener("click", () => browserUserAction({ action: "snapshot" }));
   document.getElementById("browser-pages").addEventListener("change", event => browserUserAction({ action: "page", page: Number(event.target.value) }));
-  document.getElementById("browser-element").addEventListener("change", () => {
-    const selected = agentBrowser.view?.elements.find(item => item.ref === document.getElementById("browser-element").value);
-    document.getElementById("browser-text").type = selected?.type === "password" ? "password" : "text";
-  });
-  for (const action of ["fill", "select"]) document.getElementById(`browser-${action}`).addEventListener("click", () => browserUserAction({ action, ref: document.getElementById("browser-element").value, text: document.getElementById("browser-text").value }));
-  document.getElementById("browser-enter").addEventListener("click", () => browserUserAction({ action: "press", key: "Enter" }));
-  for (const accept of [true, false]) document.getElementById(`browser-dialog-${accept ? "accept" : "dismiss"}`).addEventListener("click", () => browserUserAction({ action: "dialog", accept, text: document.getElementById("browser-text").value || undefined }));
+  for (const accept of [true, false]) document.getElementById(`browser-dialog-${accept ? "accept" : "dismiss"}`).addEventListener("click", () => browserUserAction({ action: "dialog", accept, text: document.getElementById("browser-dialog-text").value || undefined }));
   const screen = document.getElementById("browser-screen");
+  const keyboard = document.getElementById("browser-keyboard");
   screen.addEventListener("click", event => {
+    flushBrowserText();
     const rect = screen.getBoundingClientRect();
+    keyboard.focus({ preventScroll: true });
     browserUserAction({ action: "click", x: (event.clientX - rect.left) / rect.width * 1280, y: (event.clientY - rect.top) / rect.height * 800 });
   });
-  screen.addEventListener("keydown", event => {
-    if (event.key === "Tab" || event.key === "Escape" || event.metaKey) return;
+  const keydown = event => {
+    if (event.isComposing || ["Shift", "Control", "Alt", "Meta", "Dead", "Process", "Unidentified"].includes(event.key)) return;
+    const printable = event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+    if (event.target === keyboard && (printable || (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v")) return;
     event.preventDefault();
-    browserUserAction({ action: "press", key: `${event.ctrlKey ? "Control+" : ""}${event.shiftKey ? "Shift+" : ""}${event.key === " " ? "Space" : event.key}` });
-  });
-  screen.addEventListener("wheel", event => { event.preventDefault(); if (!agentBrowser.busy) browserUserAction({ action: "scroll", deltaY: event.deltaY }); }, { passive: false });
-  document.querySelector("#browser-tool-output button").addEventListener("click", () => { document.getElementById("browser-tool-output").hidden = true; });
+    flushBrowserText();
+    browserUserAction({ action: "press", ...(printable ? { text: event.key } : { key: `${event.ctrlKey || event.metaKey ? "Control+" : ""}${event.altKey ? "Alt+" : ""}${event.shiftKey ? "Shift+" : ""}${event.key === " " ? "Space" : event.key}` }) });
+    if (event.key === "Escape") document.getElementById("browser-address").focus();
+  };
+  screen.addEventListener("keydown", keydown);
+  keyboard.addEventListener("keydown", keydown);
+  const input = () => {
+    agentBrowser.text += keyboard.value;
+    keyboard.value = "";
+    clearTimeout(agentBrowser.textTimer);
+    agentBrowser.textTimer = setTimeout(flushBrowserText, 60);
+  };
+  keyboard.addEventListener("input", event => { if (!event.isComposing) input(); });
+  keyboard.addEventListener("compositionend", input);
+  screen.addEventListener("wheel", event => {
+    event.preventDefault();
+    const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1);
+    agentBrowser.scroll = Math.max(-2000, Math.min(2000, agentBrowser.scroll + pixels));
+    if (agentBrowser.scrollTimer === null) agentBrowser.scrollTimer = setTimeout(flushBrowserScroll, 50);
+  }, { passive: false });
   window.addEventListener("pagehide", () => {
     if (agentBrowser.view) fetch(browserApiUrl(), { method: "DELETE", keepalive: true }).catch(() => {});
   });
@@ -129,13 +142,22 @@ async function openAgentBrowser() {
     }
     agentBrowser.view = view;
     receiveAgentBrowserView(view);
-    reportToolActivity("Isolated browser opened.", "Agent Browser");
   } catch (error) { if (generation === agentBrowser.generation) document.getElementById("browser-status").textContent = error.message; }
   finally { if (generation === agentBrowser.generation) { agentBrowser.busy = false; agentBrowser.controller = null; updateInteractionControls(); } }
 }
 
 function closeAgentBrowser() {
   agentBrowser.generation++;
+  clearTimeout(agentBrowser.textTimer);
+  clearTimeout(agentBrowser.scrollTimer);
+  agentBrowser.text = "";
+  agentBrowser.scroll = 0;
+  agentBrowser.inputQueue = Promise.resolve();
+  agentBrowser.lastInput = null;
+  agentBrowser.textTimer = null;
+  agentBrowser.scrollTimer = null;
+  document.getElementById("browser-keyboard").value = "";
+  document.getElementById("browser-dialog-text").value = "";
   agentBrowser.controller?.abort();
   if (agentBrowser.view) fetch(browserApiUrl(), { method: "DELETE", keepalive: true }).catch(() => {});
   agentBrowser.view = null;
@@ -166,20 +188,53 @@ async function refreshAgentBrowserAvailability() {
   }
 }
 
-async function browserUserAction(command) {
-  if (!agentBrowser.view || agentBrowser.busy) return;
-  agentBrowser.busy = true;
+function flushBrowserText() {
+  clearTimeout(agentBrowser.textTimer);
+  const text = agentBrowser.text;
+  agentBrowser.text = "";
+  if (text) browserUserAction({ action: "press", text });
+}
+
+async function flushBrowserScroll() {
   const generation = agentBrowser.generation;
+  const deltaY = agentBrowser.scroll;
+  agentBrowser.scroll = 0;
+  await browserUserAction({ action: "scroll", deltaY });
+  if (generation !== agentBrowser.generation) return;
+  agentBrowser.scrollTimer = agentBrowser.scroll ? setTimeout(flushBrowserScroll, 30) : null;
+}
+
+function browserUserAction(command) {
+  const generation = agentBrowser.generation;
+  const previous = agentBrowser.lastInput;
+  if (command.action === "press" && command.text && previous && !previous.started
+    && previous.generation === generation && previous.command.action === "press" && previous.command.text
+    && previous.command.text.length + command.text.length <= 8000) {
+    previous.command.text += command.text;
+    return previous.pending;
+  }
+  const entry = { command, generation, started: false, pending: null };
+  entry.pending = agentBrowser.inputQueue.then(() => {
+    entry.started = true;
+    return executeBrowserUserAction(entry.command, generation);
+  });
+  agentBrowser.lastInput = entry;
+  agentBrowser.inputQueue = entry.pending.catch(() => {});
+  return entry.pending;
+}
+
+async function executeBrowserUserAction(command, generation) {
+  if (!agentBrowser.view || generation !== agentBrowser.generation) return;
+  agentBrowser.busy = true;
   try {
     const result = await fetchJson(browserApiUrl("/actions"), { method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ browserSessionId: agentBrowser.owner, command: { revision: agentBrowser.view.revision, ...command } }) });
     if (generation !== agentBrowser.generation) return;
     receiveAgentBrowserView(result.view);
-    reportToolActivity(`${command.action} · ${result.evidence}`, "Agent Browser");
-    if (command.action === "fill") document.getElementById("browser-text").value = "";
   } catch (error) {
     if (generation !== agentBrowser.generation) return;
     document.getElementById("browser-status").textContent = error.message;
+    reportToolActivity(error.message, "Browser");
     await refreshAgentBrowserAvailability();
   } finally { if (generation === agentBrowser.generation) agentBrowser.busy = false; }
 }
@@ -189,18 +244,16 @@ function receiveAgentBrowserView(view) {
   agentBrowser.view = view;
   document.getElementById("browser-retry").hidden = true;
   document.getElementById("browser-address").value = view.url === "about:blank" ? "" : view.url;
-  document.getElementById("browser-status").textContent = view.notice || `${view.title || "Ready"} · Snapshot ${view.revision}`;
-  document.getElementById("browser-dom").textContent = view.elements.map(item => `[${item.ref}] ${item.tag}${item.role ? ` (${item.role})` : ""} ${item.name}`).join("\n") + "\n\n" + view.dom;
-  const selector = document.getElementById("browser-element");
-  const previous = selector.value;
-  selector.replaceChildren(...view.elements.map(item => new Option(`${item.ref} · ${item.name || item.tag}`, item.ref)));
-  if (view.elements.some(item => item.ref === previous)) selector.value = previous;
-  document.getElementById("browser-text").type = view.elements.find(item => item.ref === selector.value)?.type === "password" ? "password" : "text";
+  document.getElementById("browser-status").textContent = view.title || "Ready";
+  if (view.notice && view.notice !== agentBrowser.lastNotice) reportToolActivity(view.notice, "Browser");
+  agentBrowser.lastNotice = view.notice;
   const pages = document.getElementById("browser-pages");
   pages.replaceChildren(...view.pages.map(item => new Option(`${item.id + 1} · ${item.url}`, item.id)));
   pages.value = String(view.activePage);
+  pages.hidden = view.pages.length < 2;
   const dialog = document.getElementById("browser-dialog");
   dialog.hidden = !view.dialog;
+  document.getElementById("browser-dialog-text").hidden = view.dialog?.type !== "prompt";
   dialog.querySelector("p").textContent = view.dialog ? `${view.dialog.type}: ${view.dialog.message}` : "";
   const screen = document.getElementById("browser-screen");
   screen.hidden = Boolean(view.dialog);

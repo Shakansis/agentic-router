@@ -66,20 +66,20 @@
 .new-conversation-tool-menu button:hover, .new-conversation-tool-menu button:focus-visible { background: var(--accent-soft); outline: 1px solid var(--accent); }
 .agent-browser { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; padding: 10px; gap: 8px; overflow: hidden; }
 .agent-browser[hidden] { display: none; }
-.browser-toolbar, .browser-navigation, .browser-controls, .browser-input-controls { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.browser-toolbar, .browser-navigation, .browser-controls { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .browser-toolbar strong { flex: 1; font-size: 13px; }
 .agent-browser button, .agent-browser select, .agent-browser input { font: inherit; font-size: 11px; border: 1px solid var(--border); border-radius: 5px; padding: 6px; color: var(--text); background: var(--panel); min-width: 0; }
 .browser-navigation input, .browser-controls select { flex: 1; }
-.browser-reading-area { overflow: auto; min-height: 0; flex: 1; }
+.browser-reading-area { position: relative; overflow: auto; min-height: 0; flex: 1; }
 #browser-status { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
-#browser-screen { display: block; width: 100%; height: auto; border: 1px solid var(--border); background: white; cursor: crosshair; }
+#browser-screen { display: block; width: 100%; height: auto; border: 1px solid var(--border); background: white; cursor: default; }
 #browser-screen[hidden] { display: none; }
-.browser-input-controls { flex-wrap: wrap; margin-block: 8px; }
-.browser-input-controls select, .browser-input-controls input { flex: 1 1 100px; max-width: 100%; }
-#browser-dom { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.6; }
+.browser-keyboard { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; clip-path: inset(50%); overflow: hidden; }
+.browser-reading-area:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }
+#browser-pages[hidden], #browser-dialog-text[hidden] { display: none; }
+.browser-controls:has(#browser-pages[hidden]) { display: none; }
 .browser-dialog { padding: 8px; border: 1px solid var(--accent); border-radius: 7px; font-size: 12px; }
 .browser-dialog[hidden] { display: none; }
-.agent-browser details { margin-block: 10px; font-size: 12px; }
 .story-fullscreen[open] { display: flex; flex-direction: column; }
 .story-fullscreen > .story-editor-panel { padding: 0; height: auto; flex: 1; }
 .story-fullscreen > .composer-shell { flex-shrink: 0; }

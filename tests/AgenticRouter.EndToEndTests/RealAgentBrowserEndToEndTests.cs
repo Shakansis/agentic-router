@@ -54,16 +54,16 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
     await Page.Locator("#thinking-selector").SelectOptionAsync("none");
     await Page.Locator("#new-conversation-tools").ClickAsync();
     await Page.Locator("#open-agent-browser").ClickAsync();
-    await Expect(Page.Locator("#browser-status")).ToContainTextAsync("Snapshot", new() { Timeout = 30_000 });
+    await Page.WaitForFunctionAsync("agentBrowser.view !== null", null, new() { Timeout = 30_000 });
     await Page.Locator("#browser-address").FillAsync(site.Url);
     await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 0");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 0')");
     await Page.Locator("#message-input").FillAsync("Na pagina aberta do Agent Browser, clique uma unica vez no botao Increment usando browser_action com a referencia DOM observada. Verifique na observacao que Counter: 1 apareceu e informe o resultado. Nao altere arquivos nem use outros browsers.");
     await Page.Locator("#send-button").ClickAsync();
     await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true", new() { Timeout = 300_000 });
-    await Expect(Page.Locator("#browser-dom")).ToContainTextAsync("Counter: 1");
-    await Expect(Page.Locator("#browser-tool-output")).ToBeVisibleAsync();
-    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Response delivered to Agent Browser");
+    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
+    await Expect(Page.Locator("#browser-tool-output")).ToHaveCountAsync(0);
+    Assert.IsFalse(string.IsNullOrWhiteSpace(await Page.Locator(".message.assistant .assistant-answer").Last.TextContentAsync()));
     Assert.AreEqual(1, site.Effects);
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.tool === 'browser_action' && e.localAction.state === 'completed')"));
     Directory.CreateDirectory(output);
@@ -73,7 +73,7 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
       ["model"] = model,
       ["verifiedPageEffect"] = true,
       ["remoteEffectCount"] = site.Effects,
-      ["chatActivityAndToolResponseVerified"] = true
+      ["chatActivityAndChatResponseVerified"] = true
     }.ToJsonString(new() { WriteIndented = true }));
   }
 }

@@ -131,8 +131,8 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
     if (command.Action == "navigate") ValidateUrl(command.Url);
     if (command.Action is "fill" or "select" && command.Text is null)
       throw Failure("browser-arguments-invalid", "Fill/select requires text, which may be empty.");
-    if (command.Action == "press" && string.IsNullOrWhiteSpace(command.Key))
-      throw Failure("browser-arguments-invalid", "Press requires a key.");
+    if (command.Action == "press" && command.Text is null && string.IsNullOrWhiteSpace(command.Key))
+      throw Failure("browser-arguments-invalid", "Press requires a key or text to type.");
     var session = Require(id, owner);
     await session.Gate.WaitAsync(cancellationToken);
     try
@@ -211,7 +211,12 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
             verified = await select.InputValueAsync() == command.Text;
             break;
           case "press":
-            if (command.Ref is not null) await (await LiveElementAsync()).PressAsync(command.Key!);
+            if (command.Text is not null && string.IsNullOrWhiteSpace(command.Key))
+            {
+              if (command.Ref is not null) await (await LiveElementAsync()).FocusAsync();
+              await page.Keyboard.InsertTextAsync(command.Text);
+            }
+            else if (command.Ref is not null) await (await LiveElementAsync()).PressAsync(command.Key!);
             else await page.Keyboard.PressAsync(command.Key!);
             break;
           case "scroll": await page.Mouse.WheelAsync(0, Math.Clamp(command.DeltaY ?? 600, -2000, 2000)); break;

@@ -49,7 +49,8 @@ public sealed partial class ChatStreamService
     var content = new StringBuilder();
     if (_toolWindow is not null)
       yield return new ChatStreamEvent(requestId, "tool-window.target-selected", DateTimeOffset.UtcNow,
-        $"Response target: {_toolWindow.Target} (active auxiliary tab).", null, null, null, null, null, null);
+        _toolWindow.Context.ToolId == "agent-browser" ? "Response target: chat (Agent Browser interaction context)."
+          : $"Response target: {_toolWindow.Target} (active auxiliary tab).", null, null, null, null, null, null);
     await foreach (var item in StreamUnroutedCoreAsync(request, requestId, invocation, cancellationToken))
     {
       if (invocation.Role != ExecutionContextRole.Direct || _toolWindow is null || _toolWindow.Target == "chat") { yield return item; continue; }

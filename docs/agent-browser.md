@@ -6,8 +6,9 @@ Agent Browser and Storytelling Editor. Opening the editor selects the existing
 shared composer. Tools start closed; opening a menu alone does not start them.
 
 Agent Browser runs Playwright in the Host using an installed Chromium-compatible
-browser. Its auxiliary tab displays Host screenshots and a bounded DOM inspector;
-screenshots update after actions or an explicit DOM inspection. Dynamic pages can
+browser. Its auxiliary tab displays the page and navigation controls. The DOM observation
+is internal context for the agent, not a visible inspector or field-control form.
+Screenshots update after actions or Refresh view. Dynamic pages can
 be inspected again once they finish updating. It does not embed remote HTML or relax CORS, CSP or frame restrictions. The UI
 communicates only with AR. No browser or model is downloaded automatically.
 
@@ -24,6 +25,9 @@ and screenshots are not saved in Host conversation history or checkpoints.
 turn. The Host validates its owner and exact action name. It supports snapshots,
 HTTP(S) navigation, back/forward/reload, DOM-reference or viewport clicks, filling,
 selecting, key presses, scrolling, page selection and explicit dialog decisions.
+`press` accepts a key or text to type into the focused page field; an explicit
+key retains precedence for compatibility. Both forms use the same ownership,
+revision and approval rules.
 DOM references are bound to a snapshot revision and actual element handles;
 stale revisions, detached elements and changed element names return actionable
 errors, including after an approval wait. Observations include up to eight frames,
@@ -35,6 +39,12 @@ The user authorized browser interactions in both Chat and Execute using the
 current Ask/Auto policy. Inspection, navigation and viewport scrolling are reads;
 clicks, fill, select, keys and accepting dialogs use the common approval service.
 Direct user interaction in the browser pane is already an explicit user action.
+Click a page field and type directly; text/composition input and key commands
+are serialized so an in-flight request does not discard keystrokes. Escape sends
+the page its Escape key and returns local focus to the address bar. Manual wheel
+events are coalesced. Manual navigation, typing and scrolling do not create Chat
+activity entries or appear as actions performed by the agent. Errors and page
+transfer notices remain visible.
 The model cannot claim a business result from a dispatched click: it receives
 the resulting observation. Fill/select additionally verify the resulting value.
 
@@ -53,13 +63,22 @@ Browser failures are typed, preserve their logged cause, and return to the activ
 specialist for recovery within the existing turn budget. An unchanged deterministic
 failure is not evidence of a successful action.
 
-The active tool is the initial output target. The selected specialist can declare
-`chat` through `set_response_target` when the request calls for another output.
-The Host records actions and target decisions in Chat; tool responses appear in
-the active tool. Queued messages retain their captured destination/session.
-Browser activity summaries are bounded and omit page bodies and filled text.
-Chat summaries count browser actions and typed browser failures separately from
-workspace reads and web searches.
+Agent Browser supplies the interaction context; all assistant observations,
+explanations, commentary and answers remain in Chat, in direct and supervised
+turns and with every Host bridge. A model destination declaration for
+`agent-browser` resolves to Chat. The browser has no assistant response area.
+Storytelling Editor retains its document/proposal behavior.
+
+Meaningful agent actions and approvals remain in Chat. Routine agent scrolling
+and snapshots retain Host/technical evidence without separate visible action
+cards. Raw DOM and field values are not dumped into the conversation. Queued
+messages retain their captured interaction context. Browser activity summaries
+are bounded and omit page bodies and filled text. Chat summaries count browser
+actions and typed browser failures separately from workspace reads and searches.
+
+Learning from a browsing session and authoring skills from that learning are
+subsequent work, not implemented by this presentation change. See the
+[Chat/browser experience validation](validation/agent-browser-chat-experience.md).
 
 The browser increment is separate from the published `v0.17.0_alpha` packages.
 See [validation evidence](validation/agent-browser.md) for its acceptance scope.

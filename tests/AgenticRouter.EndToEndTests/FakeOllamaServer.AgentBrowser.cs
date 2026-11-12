@@ -18,7 +18,9 @@ internal sealed partial class FakeOllamaServer
         || message.Content.Contains("browser-snapshot-stale", StringComparison.Ordinal)
         || message.Content.Contains("browser-reference-stale", StringComparison.Ordinal)));
     var structured = messages.Any(message => message.Role == "system" && message.Content.StartsWith("EXPERT_EXECUTION_GUIDANCE_V1", StringComparison.Ordinal));
-    var arguments = new { action = "click", revision = view.GetProperty("Revision").GetInt32(), @ref = reference };
+    object arguments = messages.Any(message => message.Role == "user" && message.Content.Contains("routine scroll", StringComparison.Ordinal))
+      ? new { action = "scroll", revision = view.GetProperty("Revision").GetInt32(), deltaY = 400 }
+      : new { action = "click", revision = view.GetProperty("Revision").GetInt32(), @ref = reference };
     if (structured)
     {
       var guidance = JsonSerializer.Serialize(new
@@ -37,11 +39,12 @@ internal sealed partial class FakeOllamaServer
         new[] { new { id = "browser-schema", function = new { name = "request_toolset", arguments = new { tools = new[] { "browser_action" }, reason = "Interact with the attached browser." } } } }, 0, token);
       return;
     }
-    if (messages.Any(message => message.Role == "user" && message.Content.Contains("chat target", StringComparison.Ordinal))
+    var browserTarget = messages.Any(message => message.Role == "user" && message.Content.Contains("browser target", StringComparison.Ordinal));
+    if ((browserTarget || messages.Any(message => message.Role == "user" && message.Content.Contains("chat target", StringComparison.Ordinal)))
       && !messages.Any(message => message.ToolCalls.Any(call => call.Name == "set_response_target")))
     {
       await WriteStreamingToolResponseAsync(response, model, "Select the requested output.", null,
-        new[] { new { id = "browser-target", function = new { name = "set_response_target", arguments = new { target = "chat", reason = "The user requested Chat output." } } } }, 0, token);
+        new[] { new { id = "browser-target", function = new { name = "set_response_target", arguments = new { target = browserTarget ? "agent-browser" : "chat", reason = "Choose the requested output." } } } }, 0, token);
       return;
     }
     if (!prior && tools.Contains("browser_action"))
