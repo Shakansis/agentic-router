@@ -676,6 +676,9 @@ else if (prompt.Contains("claude active slow watchdog", StringComparison.Ordinal
 else if (prompt.Contains("browser host bridge claude code", StringComparison.OrdinalIgnoreCase))
 {
   var result = await InvokeHostToolAsync("browser_action", new { action = "snapshot" });
+  using var browserEnvelope = JsonDocument.Parse(result);
+  using var browserState = JsonDocument.Parse(browserEnvelope.RootElement.GetProperty("facts").EnumerateArray().First(item => item.GetProperty("name").GetString() == "message").GetProperty("value").GetString()!);
+  result = await InvokeHostToolAsync("browser_action", new { action = "verify", revision = browserState.RootElement.GetProperty("view").GetProperty("revision").GetInt32(), expectText = "Counter: 0" });
   await WriteMarkerAsync("fake-claude-browser.json", new { succeeded = true, output = result });
   finalText = "Claude observed the attached Host browser.";
 }

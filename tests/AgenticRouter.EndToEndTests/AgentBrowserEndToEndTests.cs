@@ -13,10 +13,16 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
 {
   private JsonObject? _view;
   private string? _owner;
+  private bool _validationProfileAdded;
 
   [TestCleanup]
   public async Task CloseOwnedBrowserAsync()
   {
+    if (_validationProfileAdded)
+    {
+      using var removed = await _environment.HttpClient.DeleteAsync("api/workspace/validation-profile");
+      removed.EnsureSuccessStatusCode();
+    }
     if (_view is not null && _owner is not null)
     {
       using var closed = await _environment.HttpClient.DeleteAsync($"api/agent-browser/{_view["id"]}?browserSessionId={_owner}");
@@ -366,6 +372,8 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
       && item["localAction"]?["state"]?.GetValue<string>() == "completed"), string.Join("\n", events.Select(item => item.ToJsonString())));
     Assert.IsTrue(events.Any(item => item["toolWindow"]?["browser"]?["dom"]?.GetValue<string>().Contains("Counter: 0", StringComparison.Ordinal) == true));
     Assert.HasCount(1, events.Where(item => item["type"]!.GetValue<string>() == "response.completed"));
+    var completed = events.Single(item => item["type"]!.GetValue<string>() == "response.completed");
+    Assert.AreEqual("browser-result-verified", completed["executionSession"]!["completionStatus"]!.GetValue<string>());
   }
 
   [TestMethod]
@@ -551,7 +559,8 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
         && message.Content.Contains("browser-action-timeout", StringComparison.Ordinal)
         && message.Content.Contains("Close reader", StringComparison.Ordinal)
         && message.Content.Contains("unknown", StringComparison.Ordinal)
-        && message.Content.Contains("refreshed observation", StringComparison.Ordinal))));
+        && message.Content.Contains("refreshed", StringComparison.Ordinal)
+        && message.Content.Contains("workspaceRevision", StringComparison.Ordinal))));
     }
     finally { _environment.FakeOllama.BeforeChatResponse = null; }
   }
@@ -649,6 +658,95 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     Assert.AreEqual("confirm", _view!["dialog"]!["type"]!.GetValue<string>());
     await ActAsync(new { action = "dialog", revision = Revision(), accept = false });
     StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Dialog rejected");
+  }
+
+  [TestMethod]
+  [DataRow("qwen3-coder:30b", false, false)]
+  [DataRow("alpha:latest", false, false)]
+  [DataRow("qwen3-coder:30b", true, false)]
+  [DataRow("qwen3-coder:30b", false, true)]
+  public async Task BrowserPageVerificationDoesNotRequireOrRunWorkspaceValidation(string model, bool configured, bool workspaceValidationRequested)
+  {
+    await using var site = new BrowserFixtureSite();
+    if (configured)
+    {
+      using var profile = await _environment.HttpClient.PutAsJsonAsync("api/workspace/validation-profile", new
+      {
+        name = "Must not run for browser",
+        source = "user",
+        steps = new[]
+        { new { id = "workspace-check", label = "Workspace check", executable = "dotnet", arguments = new[] { "--version" }, workingDirectory = ".", timeoutSeconds = 10, required = true } }
+      });
+      profile.EnsureSuccessStatusCode();
+      _validationProfileAdded = true;
+    }
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync(model);
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("agent browser fixture browser verification fixture quero testar os campos e conferir o resultado na página; run tests on this page" + (workspaceValidationRequested ? "; rode os testes do projeto" : ""));
+    Assert.AreEqual(1, site.Effects);
+    Assert.AreEqual(workspaceValidationRequested ? "blocked-validation-not-configured" : "browser-result-verified", await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.completionStatus"));
+    Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type.startsWith('validation-'))"));
+    var id = await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.id");
+    var review = (await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/execution-sessions/{id}/review"))!;
+    Assert.AreEqual("passed", review["browserVerification"]!["state"]!.GetValue<string>());
+    CollectionAssert.AreEquivalent(new[] { "page-text", "page-url" }, review["browserVerification"]!["checks"]!.AsArray().Select(item => item!.GetValue<string>()).ToArray());
+    Assert.IsNull(review["validation"]);
+    Assert.AreEqual(0, review["processes"]!.AsArray().Count);
+    if (workspaceValidationRequested)
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("Workspace validation was explicitly requested");
+    else
+    {
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).Not.ToContainTextAsync("no validation profile");
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).Not.ToContainTextAsync("Validation: not-run");
+    }
+  }
+
+  [TestMethod]
+  [DataRow("text", "browser-verification-failed")]
+  [DataRow("url", "browser-verification-failed")]
+  [DataRow("file-url", "browser-url-invalid")]
+  [DataRow("missing", "browser-arguments-invalid")]
+  public async Task PageVerificationRejectsUnmetOrInvalidConditions(string condition, string code)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    // Assertions inspect the current page; unlike a click, they do not target
+    // an element from an earlier revision and must not require that revision.
+    var previousRevision = Revision();
+    var passed = await ActAsync(new { action = "verify", expectText = "Counter: 0", expectUrl = site.Url });
+    Assert.IsTrue(passed["effectVerified"]!.GetValue<bool>());
+    Assert.AreEqual("passed", passed["verification"]!["state"]!.GetValue<string>());
+    Assert.IsGreaterThan(previousRevision, passed["verification"]!["revision"]!.GetValue<int>());
+    var command = new JsonObject { ["action"] = "verify", ["revision"] = Revision() };
+    if (condition == "text") command["expectText"] = "Counter: 1";
+    if (condition == "url") command["expectUrl"] = site.Url + "different";
+    if (condition == "file-url") command["expectUrl"] = "file:///C:/outside-workspace.txt";
+    using var rejected = await _environment.HttpClient.PostAsJsonAsync($"api/agent-browser/{_view!["id"]}/actions", new { browserSessionId = _owner, command });
+    Assert.AreEqual(HttpStatusCode.Conflict, rejected.StatusCode);
+    var failure = (await rejected.Content.ReadFromJsonAsync<JsonObject>())!;
+    Assert.AreEqual(code, failure["code"]!.GetValue<string>());
+    Assert.IsNull(failure["verification"]);
+    Assert.AreEqual(0, site.Effects);
+  }
+
+  [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  public async Task FailedPageAssertionMustPassANewCheckBeforeClaimingVerification(bool recover)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("agent browser fixture browser verification fixture failed assertion " + (recover ? "recover" : "terminal failure") + " quero testar o resultado da página");
+    Assert.AreEqual(recover ? 1 : 0, site.Effects);
+    Assert.AreEqual(recover ? "browser-result-verified" : "blocked-browser-verification-failed", await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.completionStatus"));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.code === 'browser-verification-failed')"));
+    if (!recover) await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("expected page result could not be verified");
   }
 
   private async Task OpenBrowserAsync(bool navigate = true)

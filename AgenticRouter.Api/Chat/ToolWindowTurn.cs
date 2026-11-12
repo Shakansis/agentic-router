@@ -77,6 +77,7 @@ internal sealed class ToolWindowTurn(ToolWindowContext context, bool orchestrati
     + "Start from the observed DOM. Use exact references and revision numbers; take a new snapshot after stale or changed-page errors. "
     + "When the Host returns a refreshed observation after a rejection, use that observation and its revision. Respect the active page dialog; close it before choosing a background control. Check effects and change the action instead of repeating a rejected interaction unchanged. "
     + "A dispatched click is not proof of a business outcome: inspect the resulting observation and verify the user's actual goal. "
+    + "Before claiming a browser result, use browser_action verify with the expected page text and/or URL that demonstrates that result. It reads the current page afresh and needs no revision or DOM reference. Verification is read-only and independent of workspace validation profiles. If the page is still updating or verification fails, inspect it again and recover within the turn budget; do not claim a passed check from a click or screenshot alone. "
     + "No arbitrary evaluation, browser file transfer, personal browser profile or filesystem authority is provided. "
     + "Report meaningful progress in Chat without narrating routine scrolling or dumping raw DOM. The browser pane only displays the page. "
     + (orchestration ? "Preserve the required supervision decision JSON protocol; workers receive the live browser capability. "

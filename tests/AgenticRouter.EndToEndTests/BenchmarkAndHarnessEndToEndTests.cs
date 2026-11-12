@@ -2824,7 +2824,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     Assert.IsNotNull(test.RawResult.OperationalDiagnostics);
     Assert.AreEqual("auto", test.RawResult.OperationalDiagnostics.RequestedStrategy);
     Assert.AreEqual("direct", test.RawResult.OperationalDiagnostics.ResolvedStrategy);
-    Assert.AreEqual("implemented-validation-not-run", test.RawResult.OperationalDiagnostics.TerminalReason);
+    Assert.AreEqual("implemented", test.RawResult.OperationalDiagnostics.TerminalReason);
     CollectionAssert.AreEquivalent(
       new[]
       {

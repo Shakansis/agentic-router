@@ -1316,6 +1316,11 @@ async Task RunTurnAsync(
     {
       var result = await CallDynamicToolAsync(threadId, turnId, "browser_action", new { action = "snapshot" },
         60_000L + int.Parse(turnId["fake-turn-".Length..], System.Globalization.CultureInfo.InvariantCulture), cancellationToken);
+      using var browserEnvelope = JsonDocument.Parse(result.Text);
+      using var browserState = JsonDocument.Parse(browserEnvelope.RootElement.GetProperty("facts").EnumerateArray().First(item => item.GetProperty("name").GetString() == "message").GetProperty("value").GetString()!);
+      result = await CallDynamicToolAsync(threadId, turnId, "browser_action",
+        new { action = "verify", revision = browserState.RootElement.GetProperty("view").GetProperty("revision").GetInt32(), expectText = "Counter: 0" },
+        61_000L + int.Parse(turnId["fake-turn-".Length..], System.Globalization.CultureInfo.InvariantCulture), cancellationToken);
       if (!string.IsNullOrWhiteSpace(codexHome))
         await File.WriteAllTextAsync(Path.Combine(codexHome, "fake-codex-browser.json"),
           JsonSerializer.Serialize(new { succeeded = result.Success, output = result.Text }), cancellationToken);

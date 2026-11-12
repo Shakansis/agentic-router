@@ -21,15 +21,22 @@ public sealed partial class ChatStreamService
     public string Status => Succeeded ? "completed" : Failure?.Stage == "browser-action-timeout" ? "failed" : "rejected";
     public string? FailureEffectState => Failure?.Stage == "browser-action-timeout" ? HostActionEffectStates.Unknown : null;
     public string FailureSummary => $"{Failure!.Stage}: {Failure.Message}";
-    public string Output => Failure is null ? JsonSerializer.Serialize(Result, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+    public string Output => Failure is null ? JsonSerializer.Serialize(new
+    {
+      guidance = $"For the next browser interaction, use revision {Result!.View.Revision} from this page observation. workspaceRevision is unrelated to browser revisions. A verify action observes the current page and needs no revision.",
+      view = Result.View,
+      evidence = Result.Evidence,
+      effectVerified = Result.EffectVerified,
+      verification = Result.Verification
+    }, new JsonSerializerOptions(JsonSerializerDefaults.Web))
       : RecoveryObservation is null ? FailureSummary + (RecoveryObservationError is null ? "" : $" Observation unavailable: {RecoveryObservationError}.")
       : JsonSerializer.Serialize(new
       {
         error = Failure.Stage,
         message = Failure.Message,
         effectState = FailureEffectState ?? HostActionEffectStates.None,
-        observation = RecoveryObservation,
-        guidance = "Use this refreshed observation and its revision. Resolve any active page dialog before interacting with the background. Inspect the action's effect before retrying; choose an available action instead of repeating the rejected request unchanged."
+        guidance = $"For the next browser interaction, use revision {RecoveryObservation.Revision} from this refreshed page observation, not workspaceRevision. A verify action observes the current page and needs no revision. Resolve any active page dialog before interacting with the background. Inspect the action's effect before retrying; choose an available action instead of repeating the rejected request unchanged.",
+        observation = RecoveryObservation
       },
         new JsonSerializerOptions(JsonSerializerDefaults.Web));
   }
@@ -47,6 +54,7 @@ public sealed partial class ChatStreamService
     catch (LocalActionException exception) { result.Failure = exception; }
     if (plan is null)
     {
+      _executionSession?.RecordBrowserVerification(null);
       _executionSession?.RecordToolFailure();
       yield return Event(requestId, "browser.action-rejected", result.FailureSummary, stopwatch, model, intention);
       await foreach (var item in StreamBrowserRecoveryObservationAsync(request, requestId, model, intention, stopwatch, result, cancellationToken)) yield return item;
@@ -80,6 +88,7 @@ public sealed partial class ChatStreamService
       }
     }
     yield return Activity("action.executing", "executing");
+    _executionSession?.RecordBrowserVerification(null);
     try
     {
       result.Result = await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), plan.Command, cancellationToken, agentInteraction: true);
@@ -89,6 +98,7 @@ public sealed partial class ChatStreamService
     {
       _executionSession?.RecordToolSuccess();
       _executionSession?.RecordAction(action, "completed", result.Result!.Evidence);
+      if (result.Result!.Verification is { } verification) _executionSession?.RecordBrowserVerification(verification);
       yield return Activity("action.completed", "completed", $"{action.Summary}. {result.Result!.Evidence}");
       yield return Event(requestId, "browser.updated", "Agent Browser observation updated.", stopwatch, model, intention) with
       {
@@ -101,6 +111,9 @@ public sealed partial class ChatStreamService
       _executionSession?.RecordAction(action, "failed", result.Failure!.Message);
       yield return Activity("action.failed", "failed", result.FailureSummary);
       await foreach (var item in StreamBrowserRecoveryObservationAsync(request, requestId, model, intention, stopwatch, result, cancellationToken)) yield return item;
+      if (plan.Command.Action == "verify")
+        _executionSession?.RecordBrowserVerification(new BrowserVerificationView("failed", result.RecoveryObservation?.Revision,
+          new[] { plan.Command.ExpectText is not null ? "page-text" : null, plan.Command.ExpectUrl is not null ? "page-url" : null }.OfType<string>().ToArray()));
     }
   }
 
@@ -108,7 +121,7 @@ public sealed partial class ChatStreamService
     string requestId, string model, string? intention, Stopwatch stopwatch, BrowserToolResult result,
     [EnumeratorCancellation] CancellationToken cancellationToken)
   {
-    if (!HasBrowserTool || result.Failure?.Stage is not ("browser-action-timeout" or "browser-snapshot-stale" or "browser-reference-stale")) yield break;
+    if (!HasBrowserTool || result.Failure?.Stage is not ("browser-action-timeout" or "browser-snapshot-stale" or "browser-reference-stale" or "browser-verification-failed")) yield break;
     yield return Event(requestId, "browser.recovery-observing", "Host refreshing the page observation after the unsuccessful interaction.", stopwatch, model, intention);
     try
     {

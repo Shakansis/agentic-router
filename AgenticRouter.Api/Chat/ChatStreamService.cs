@@ -3200,7 +3200,7 @@ public sealed partial class ChatStreamService
       intention
     );
 
-    if (terminalFailure is null && observed.Count > 0)
+    if (terminalFailure is null && observed.Count > 0 && session.ValidationProfileConfigured)
     {
       using var validationArguments = JsonDocument.Parse("{}");
       var validationAction = await _actionService.ValidateAsync(
@@ -13142,6 +13142,10 @@ public sealed partial class ChatStreamService
     var text = completionStatus switch
     {
       "implemented-and-validated" => "Implemented and validated.",
+      "implemented" => "Requested file changes were verified by the Host.",
+      "browser-result-verified" => "The expected page result was independently verified by the Host.",
+      "browser-page-observed" => "Browser page state was observed; no result verification was recorded.",
+      "blocked-browser-verification-failed" => "The expected page result could not be verified.",
       "implemented-and-validated-with-warnings" => "Implemented and validated with warnings.",
       "implemented-validation-failed" => "Implemented; validation failed.",
       "implemented-validation-cancelled" => "Implemented; validation was cancelled.",
@@ -13150,7 +13154,7 @@ public sealed partial class ChatStreamService
       "verified-mutation-no-file-artifacts" => "A non-file workspace mutation was completed and verified.",
       "partial-context-exhausted" => "Execution stopped after bounded context compaction; completed work remains available for review.",
       "validation-passed-no-files-changed" => "Validation passed; no files were changed.",
-      "blocked-validation-not-configured" => "Validation was requested, but no validation profile is configured.",
+      "blocked-validation-not-configured" => "Workspace validation was explicitly requested, but no validation profile is configured.",
       "blocked-validation-not-run" => "Validation was requested, but it did not run.",
       "blocked-mutation-not-performed" => "The objective required a mutation, but no verified mutation occurred.",
       _ => "Inspected only; no files were changed."
@@ -13166,11 +13170,12 @@ public sealed partial class ChatStreamService
     builder.AppendLine(CreateAuthoritativeStatus(review.Summary.CompletionStatus));
     builder.AppendLine();
 
-    if (review.Files.Count == 0)
+    var browserOnly = review.Summary.CompletionStatus is "browser-result-verified" or "browser-page-observed" or "blocked-browser-verification-failed";
+    if (!browserOnly && review.Files.Count == 0)
     {
       builder.AppendLine("No files were changed.");
     }
-    else
+    else if (!browserOnly)
     {
       builder.AppendLine("Files verified by the Host:");
       foreach (var file in review.Files)
@@ -13180,7 +13185,8 @@ public sealed partial class ChatStreamService
     }
 
     builder.AppendLine();
-    builder.AppendLine($"Validation: {review.Validation?.State ?? "not-run"}.");
+    if (!browserOnly && (review.Validation is not null || review.ValidationProfile is not null || ExecutionTurnToolPolicy.RequestsWorkspaceValidation(review.Objective)))
+      builder.AppendLine($"Validation: {review.Validation?.State ?? "not-run"}.");
 
     if (review.Warnings.Count > 0)
     {

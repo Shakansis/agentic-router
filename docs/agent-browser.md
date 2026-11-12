@@ -62,6 +62,40 @@ transfer notices remain visible.
 The model cannot claim a business result from a dispatched click: it receives
 the resulting observation. Fill/select additionally verify the resulting value.
 
+Before claiming a page result, the specialist uses `browser_action` with action
+`verify` and `expectText` and/or `expectUrl`. The Host takes
+a fresh observation and checks an ordinal text substring in its bounded DOM
+observation (up to 8,000 characters), and an exact normalized HTTP(S) URL match.
+Both supplied conditions must pass. This read-only check follows the same owner
+and URL boundaries as other browser actions and needs no mutation approval.
+Like `snapshot`, it inspects the current page without requiring an earlier
+revision or DOM reference. Interaction commands retain their revision guards.
+It grants no arbitrary evaluation capability. A passing assertion proves those
+page conditions at that observation, not every possible business outcome.
+
+An unsuccessful assertion returns `browser-verification-failed` and one fresh
+recovery observation to the same specialist. No mutation is replayed. The
+specialist can inspect and correct the interaction or expectation within the
+existing budget. A failed final check cannot become a verified completion.
+Subsequent browser operations invalidate the earlier turn's assertion. Review
+retains only state, observation revision and check kinds, not expected values,
+URLs or DOM content. The browser pane remains a normal browsing surface;
+verification evidence and responses stay in Chat/review.
+
+Browser-only turns use page evidence independently of workspace validation,
+even if a workspace profile exists. They do not run that profile or show
+workspace-validation warnings by default. Without an assertion, completion
+reports page observation without claiming a verified result. Actual workspace
+actions or an explicit request to run project tests/build/validation retain
+workspace completion rules; a passing page assertion cannot satisfy them.
+
+For workspace work, an absent validation profile is neutral unless workspace
+validation was explicitly requested or attempted. Merely saying "test the
+fields", mentioning the absence of a profile, or a model adding a validation
+step to its plan does not create that request. No-profile turns omit the
+routine `Validation: not-run` footer. Configured validation, actual validation
+failures and explicitly requested but unavailable validation remain visible.
+
 The same Host implementation serves Native, external harness bridges and
 supervised workers. Browser actions do not pass through filesystem validators
 or obtain filesystem authority. File uploads and browser downloads are not file

@@ -2450,6 +2450,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task ExecutionSessionReviewsVerifiedChangeAndUndoesCreatedFile()
   {
+    using var removed = await _environment.HttpClient.DeleteAsync("api/workspace/validation-profile");
+    removed.EnsureSuccessStatusCode();
     await Page.GotoAsync(
       "/"
     );
@@ -2462,9 +2464,10 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await Expect(Page.Locator(".message.assistant > .execution-session-header")).ToBeVisibleAsync();
     await Expect(Page.Locator(".activity .execution-session-header")).ToHaveCountAsync(0);
     await Expect(Page.Locator(".execution-completion-summary[aria-label='Host completion summary'] li")).ToHaveTextAsync(
-      new[] { "Created: hello.txt", "Validation: not run" }
+      new[] { "Created: hello.txt" }
     );
     await Expect(Page.Locator(".assistant-running-indicator")).ToBeHiddenAsync();
+    Assert.AreEqual("implemented", await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.completionStatus"));
     var file = Path.Combine(
       _environment.WorkspaceDirectory,
       "hello.txt"

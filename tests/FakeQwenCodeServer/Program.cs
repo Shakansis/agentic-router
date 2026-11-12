@@ -973,6 +973,9 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
     if (text.Contains("browser host bridge qwen code", StringComparison.Ordinal))
     {
       var browserSnapshot = await InvokeHostToolAsync("browser_action", new { action = "snapshot" });
+      using var browserEnvelope = JsonDocument.Parse(browserSnapshot.Output);
+      using var browserState = JsonDocument.Parse(browserEnvelope.RootElement.GetProperty("facts").EnumerateArray().First(item => item.GetProperty("name").GetString() == "message").GetProperty("value").GetString()!);
+      browserSnapshot = await InvokeHostToolAsync("browser_action", new { action = "verify", revision = browserState.RootElement.GetProperty("view").GetProperty("revision").GetInt32(), expectText = "Counter: 0" });
       await WriteMarkerAsync("fake-qwen-browser.json", new { succeeded = browserSnapshot.Succeeded, output = browserSnapshot.Output });
       await CompleteAsync(session, promptId);
       return Results.Empty;

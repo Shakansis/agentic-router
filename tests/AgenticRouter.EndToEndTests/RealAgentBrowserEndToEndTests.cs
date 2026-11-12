@@ -123,6 +123,13 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
       Assert.IsGreaterThanOrEqualTo(2, await Page.EvaluateAsync<int>("state.history.at(-1).timeline.filter(e => e.type === 'action.completed' && ['Agent Browser: fill','Agent Browser: press'].includes(e.localAction?.summary)).length"));
     else if (!story) Assert.AreEqual(1, site.Effects);
     Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'error')"));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'action.completed' && e.localAction?.summary === 'Agent Browser: verify')"));
+    if (mode is "execute" or "admin")
+    {
+      Assert.AreEqual("browser-result-verified", await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.completionStatus"));
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).Not.ToContainTextAsync("no validation profile");
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).Not.ToContainTextAsync("Validation: not-run");
+    }
     await Expect(Page.Locator("#browser-agent-pointer")).ToBeVisibleAsync();
     await Page.WaitForFunctionAsync("agentBrowser.displaySocket?.readyState === WebSocket.OPEN && document.getElementById('browser-screen').naturalWidth === 1280");
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.tool === 'browser_action' && e.localAction.state === 'completed')"));

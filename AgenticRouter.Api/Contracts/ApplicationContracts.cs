@@ -903,6 +903,8 @@ public sealed record ExecutionProcessReview(
   string StandardError
 );
 
+public sealed record BrowserVerificationView(string State, int? Revision, IReadOnlyList<string> Checks);
+
 public sealed record ExecutionSessionReview(
   ExecutionSessionSummary Summary,
   string Objective,
@@ -920,7 +922,8 @@ public sealed record ExecutionSessionReview(
   IReadOnlyList<ToolNameResolutionEvidence>? ToolNameResolutions = null,
   IReadOnlyList<ExecutionActionRecord>? Actions = null,
   bool Historical = false,
-  IReadOnlyList<NativeToolBatchSnapshot>? NativeToolBatches = null
+  IReadOnlyList<NativeToolBatchSnapshot>? NativeToolBatches = null,
+  BrowserVerificationView? BrowserVerification = null
 );
 
 public sealed record UndoExecutionRequest(

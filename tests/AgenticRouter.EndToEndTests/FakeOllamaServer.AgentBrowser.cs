@@ -50,6 +50,54 @@ internal sealed partial class FakeOllamaServer
     object arguments = messages.Any(message => message.Role == "user" && message.Content.Contains("routine scroll", StringComparison.Ordinal))
       ? new { action = "scroll", revision = view.GetProperty("Revision").GetInt32(), deltaY = 400 }
       : new { action = "click", revision = view.GetProperty("Revision").GetInt32(), @ref = reference };
+    if (prompt.Contains("browser verification fixture", StringComparison.Ordinal))
+    {
+      if (!structured && !tools.Contains("browser_action") && tools.Contains("request_toolset"))
+      {
+        await WriteStreamingToolResponseAsync(response, model, "Request the attached browser tool.", null,
+          new[] { new { id = "verification-schema", function = new { name = "request_toolset", arguments = new { tools = new[] { "browser_action" }, reason = "Check the page result." } } } }, 0, token);
+        return;
+      }
+      var latest = LastBrowserPayload(messages);
+      var observed = (latest?["view"] ?? latest?["observation"]) as JsonObject;
+      var revision = observed?["revision"]?.GetValue<int>() ?? view.GetProperty("Revision").GetInt32();
+      var dom = observed?["dom"]?.GetValue<string>() ?? view.GetProperty("Dom").GetString()!;
+      var failed = messages.Any(message => message.Content.Contains("browser-verification-failed", StringComparison.Ordinal));
+      var done = latest?["verification"]?["state"]?.GetValue<string>() == "passed"
+        || failed && prompt.Contains("terminal failure", StringComparison.Ordinal);
+      if (prompt.Contains("failed assertion", StringComparison.Ordinal) && !failed)
+        arguments = new { action = "verify", revision, expectText = "Counter: 1" };
+      else if (dom.Contains("Counter: 1", StringComparison.Ordinal))
+        arguments = new { action = "verify", revision, expectText = "Counter: 1", expectUrl = observed!["url"]!.GetValue<string>() };
+      else
+      {
+        var elements = observed?["elements"]?.AsArray() ?? JsonNode.Parse(view.GetProperty("Elements").GetRawText())!.AsArray();
+        var increment = elements.First(item => (item?["name"] ?? item?["Name"])?.GetValue<string>() == "Increment");
+        arguments = new { action = "click", revision, @ref = (increment!["ref"] ?? increment["Ref"])!.GetValue<string>() };
+      }
+      if (structured)
+      {
+        await WriteJsonAsync(response, HttpStatusCode.OK, new
+        {
+          model,
+          message = new
+          {
+            role = "assistant",
+            content = JsonSerializer.Serialize(new
+            {
+              objective = done ? "Browser verification fixture finished from Host facts." : "Check the browser result.",
+              actionRequired = !done,
+              actions = done ? Array.Empty<object>() : new object[] { new { title = "Inspect the page result", tool = "browser_action", arguments } },
+              completionCriteria = new[] { "Expected page state is independently checked." }
+            })
+          },
+          done = true
+        }, token);
+      }
+      else await WriteStreamingToolResponseAsync(response, model, done ? "Browser verification fixture finished from Host facts." : "Check the page result.", null,
+        done ? null : new[] { new { id = $"verification-{messages.Count}", function = new { name = "browser_action", arguments } } }, 0, token);
+      return;
+    }
     if (structured)
     {
       var guidance = JsonSerializer.Serialize(new
@@ -116,5 +164,27 @@ internal sealed partial class FakeOllamaServer
       return;
     }
     await WriteStreamingToolResponseAsync(response, model, "Agent browser fixture finished from Host evidence.", null, null, 0, token);
+  }
+
+  private static JsonObject? LastBrowserPayload(IReadOnlyList<RecordedMessage> messages)
+  {
+    foreach (var message in messages.Reverse().Where(message => message.Role == "tool" || message.Role == "user" && message.Content.StartsWith("LOCAL_ACTION_RESULT\n", StringComparison.Ordinal)))
+    {
+      try
+      {
+        var raw = message.Content;
+        var outputIndex = raw.IndexOf("\nOutput:\n", StringComparison.Ordinal);
+        if (outputIndex >= 0) raw = raw[(outputIndex + "\nOutput:\n".Length)..];
+        var brace = raw.IndexOf('{');
+        if (brace < 0) continue;
+        var result = JsonNode.Parse(raw[brace..]);
+        if (result?["output"]?.GetValue<string>() is { } output) result = JsonNode.Parse(output);
+        if (result?["facts"] is JsonArray facts)
+          result = JsonNode.Parse(facts.First(item => item?["name"]?.GetValue<string>() == "message")!["value"]!.GetValue<string>());
+        if (result?["view"] is not null || result?["observation"] is not null) return result.AsObject();
+      }
+      catch (JsonException) { }
+    }
+    return null;
   }
 }

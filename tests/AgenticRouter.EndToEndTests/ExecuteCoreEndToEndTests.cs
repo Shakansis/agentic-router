@@ -17,6 +17,28 @@ namespace AgenticRouter.EndToEndTests;
 public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreEndToEndTests>
 {
   [TestMethod]
+  [DataRow("quero testar os campos, só descreva o relatório", "inspected-no-files-changed")]
+  [DataRow("não há perfil de validação; descreva o relatório", "inspected-no-files-changed")]
+  [DataRow("do not run tests; inspect the report", "inspected-no-files-changed")]
+  [DataRow("rode os testes do projeto", "blocked-validation-not-configured")]
+  [DataRow("run the tests", "blocked-validation-not-configured")]
+  public async Task MissingValidationProfileIsNeutralUnlessWorkspaceValidationWasExplicitlyRequested(string objective, string expected)
+  {
+    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "report-source.txt"), "Project evidence");
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("RELATORIO_PROJETO_VISIVEL_V1 " + objective);
+    Assert.AreEqual(expected, await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.completionStatus"));
+    if (expected == "inspected-no-files-changed")
+    {
+      await Expect(Page.Locator(".message.assistant").Last).Not.ToContainTextAsync("no validation profile");
+      await Expect(Page.Locator(".message.assistant").Last).Not.ToContainTextAsync("Validation: not-run");
+    }
+    else await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Workspace validation was explicitly requested");
+  }
+
+  [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task NativeExecuteRejectsTheFirstActionUntilTheSpecialistProvidesAnIntroduction()
   {
@@ -397,7 +419,8 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Expect(assistant).ToContainTextAsync("create_files");
     await Expect(
       assistant.Locator("[data-event-type=\"validation-completed\"]")
-    ).ToContainTextAsync("not-configured");
+    ).ToHaveCountAsync(0);
+    await Expect(assistant.Locator(".assistant-answer")).Not.ToContainTextAsync("no validation profile");
     var visibleText = await assistant.InnerTextAsync();
     Assert.DoesNotContain("Ã", visibleText);
     Assert.DoesNotContain("ÔÇ", visibleText);
@@ -419,10 +442,27 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task CodexAutomaticHostValidationDoesNotRequireSpecialistPlanBinding()
   {
-    var events = await ExecuteCodexStreamAsync(
-      "codex plan automatic validation",
-      "browser-codex-plan-automatic-validation"
-    );
+    using var profile = await _environment.HttpClient.PutAsJsonAsync("api/workspace/validation-profile", new
+    {
+      name = "Configured Host validation",
+      source = "user",
+      steps = new[]
+      { new { id = "runtime-check", label = "Runtime check", executable = "dotnet", arguments = new[] { "--version" }, workingDirectory = ".", timeoutSeconds = 10, required = true } }
+    });
+    profile.EnsureSuccessStatusCode();
+    JsonObject[] events;
+    try
+    {
+      events = await ExecuteCodexStreamAsync(
+        "codex plan automatic validation",
+        "browser-codex-plan-automatic-validation"
+      );
+    }
+    finally
+    {
+      using var removed = await _environment.HttpClient.DeleteAsync("api/workspace/validation-profile");
+      removed.EnsureSuccessStatusCode();
+    }
 
     Assert.HasCount(1, events.Where(IsTerminalStreamEvent));
     Assert.IsEmpty(
@@ -439,6 +479,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         item => item["type"]!.GetValue<string>() == "validation-completed"
       )
     );
+    StringAssert.Contains(events.Single(item => item["type"]!.GetValue<string>() == "validation-completed")["message"]!.GetValue<string>(), "passed");
     var terminal = events.Single(
       item => item["type"]!.GetValue<string>() == "response.completed"
     );

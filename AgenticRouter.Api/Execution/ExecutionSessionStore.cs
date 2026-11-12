@@ -994,6 +994,7 @@ public sealed class ExecutionSession
   private ExecutionPlanView? _plan;
   private ValidationProfileSettings? _validationProfile;
   private ValidationRunView? _validation;
+  private BrowserVerificationView? _browserVerification;
   private GitDeliveryStateView? _delivery;
   private string? _deliveryCommitHash;
   private string _completionStatus = "not-evaluated";
@@ -2151,6 +2152,12 @@ public sealed class ExecutionSession
     }
   }
 
+  public bool ValidationProfileConfigured { get { lock (_gate) return _validationProfile is not null; } }
+  public void RecordBrowserVerification(BrowserVerificationView? verification)
+  {
+    lock (_gate) _browserVerification = verification;
+  }
+
   public void RecordDelivery(
     GitDeliveryStateView delivery
   )
@@ -2286,7 +2293,9 @@ public sealed class ExecutionSession
         previous?.ApprovalResolvedAt,
         previous?.ProcessStartedAt,
         previous?.ProcessFinishedAt,
-        previous?.LastHarnessActivityAt
+        previous?.LastHarnessActivityAt,
+        WorkspaceAction: action.TargetPath is not null || action.WorkingDirectory is not null
+          || ToolEffectRegistry.ForTool(action.Tool) is not null && action.Tool != DiagnosticTraceCapability.ToolName
       );
 
       var wasCompleted = existing >= 0 && _actions[existing].State == "completed";
@@ -2728,7 +2737,7 @@ public sealed class ExecutionSession
         _actions.Count,
         _files.Count,
         _stopwatch.ElapsedMilliseconds,
-        _files.Count > 0 || _processes.Count > 0 || _conflicts.Count > 0,
+        _files.Count > 0 || _processes.Count > 0 || _conflicts.Count > 0 || _browserVerification is not null,
         undo.Allowed,
         undo.Diagnostic,
         _plan,
@@ -2783,9 +2792,14 @@ public sealed class ExecutionSession
       lines.Add($"Processes: {processes.Length} run · {processes.Length - failed} succeeded · {failed} failed");
     }
 
-    if (_validation is null || _validation.Steps.Count == 0)
+    if (IsBrowserOnlyUnsafe() && !ExecutionTurnToolPolicy.RequestsWorkspaceValidation(Objective, IsBrowserOnlyUnsafe()))
     {
-      lines.Add($"Validation: {_validation?.State ?? "not run"}");
+      if (_browserVerification is { } verification) lines.Add($"Browser verification: {verification.State}");
+    }
+    else if (_validation is null || _validation.Steps.Count == 0)
+    {
+      if (_validationProfile is not null || _validation is not null || ExecutionTurnToolPolicy.RequestsWorkspaceValidation(Objective, IsBrowserOnlyUnsafe()))
+        lines.Add($"Validation: {_validation?.State ?? "not run"}");
     }
     else
     {
@@ -2913,7 +2927,8 @@ public sealed class ExecutionSession
             Result = null
           }
         ).ToArray(),
-        NativeToolBatches: _nativeToolBatches.ToArray()
+        NativeToolBatches: _nativeToolBatches.ToArray(),
+        BrowserVerification: _browserVerification
       );
     }
   }
@@ -2964,6 +2979,7 @@ public sealed class ExecutionSession
       _plan = snapshot.Review.Summary.Plan;
       _validationProfile = snapshot.Review.ValidationProfile;
       _validation = snapshot.Review.Validation;
+      _browserVerification = snapshot.Review.BrowserVerification;
       _delivery = snapshot.Review.Delivery;
       _deliveryCommitHash = snapshot.Review.Delivery?.CommitHash;
       _conflicts.AddRange(
@@ -3154,30 +3170,20 @@ public sealed class ExecutionSession
       Objective,
       _validationProfile is not null
     );
-    var validationRequested = !turnScope.ManualValidationRequested && (Objective.Contains(
-      "valid",
-      StringComparison.OrdinalIgnoreCase
-    ) || Objective.Contains(
-      "test",
-      StringComparison.OrdinalIgnoreCase
-    ) || Objective.Contains(
-      "build",
-      StringComparison.OrdinalIgnoreCase
-    ) || Objective.Contains(
-      "compil",
-      StringComparison.OrdinalIgnoreCase
-    ) || _plan?.Steps.Any(
-      step => step.Title.Contains(
-        "valid",
-        StringComparison.OrdinalIgnoreCase
-      ) || step.Title.Contains(
-        "test",
-        StringComparison.OrdinalIgnoreCase
-      ) || step.Title.Contains(
-        "build",
-        StringComparison.OrdinalIgnoreCase
-      )
-    ) == true);
+    var validationRequested = !turnScope.ManualValidationRequested
+      && ExecutionTurnToolPolicy.RequestsWorkspaceValidation(Objective, IsBrowserOnlyUnsafe());
+
+    if (IsBrowserOnlyUnsafe() && !validationRequested)
+    {
+      _completionStatus = _browserVerification?.State switch
+      {
+        "passed" => "browser-result-verified",
+        "failed" => "blocked-browser-verification-failed",
+        _ => "browser-page-observed"
+      };
+      if (_browserVerification?.State == "failed" && State is "completed" or "completed-with-warnings") State = "completed-with-warnings";
+      return;
+    }
 
     if (
       !allowReadOnlyCompletion
@@ -3200,7 +3206,7 @@ public sealed class ExecutionSession
         "failed" => "implemented-validation-failed",
         "cancelled" => "implemented-validation-cancelled",
         "not-configured" => "implemented-validation-not-configured",
-        _ => "implemented-validation-not-run"
+        _ => _validationProfile is null && !validationRequested ? "implemented" : "implemented-validation-not-run"
       };
     }
     else if (HasVerifiedMutationUnsafe())
@@ -3260,6 +3266,10 @@ public sealed class ExecutionSession
         | System.Text.RegularExpressions.RegexOptions.CultureInvariant
     );
   }
+
+  private bool IsBrowserOnlyUnsafe() => _actions.Any(action => action.Tool == "browser_action")
+    && !_actions.Any(action => action.WorkspaceAction)
+    && _files.Count == 0 && _processes.Count == 0 && _createdDirectories.Count == 0;
 
   private bool HasVerifiedMutationUnsafe()
   {
@@ -3573,7 +3583,8 @@ public sealed record ExecutionActionRecord(
   DateTimeOffset? ApprovalResolvedAt = null,
   DateTimeOffset? ProcessStartedAt = null,
   DateTimeOffset? ProcessFinishedAt = null,
-  DateTimeOffset? LastHarnessActivityAt = null
+  DateTimeOffset? LastHarnessActivityAt = null,
+  bool WorkspaceAction = false
 );
 
 public sealed record ExecutionSessionPersistenceSnapshot(

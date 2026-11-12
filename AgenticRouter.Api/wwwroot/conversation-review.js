@@ -305,6 +305,17 @@ function renderChangeReview(review, focusRelativePath = null, focusSection = nul
     }
   }
 
+  if (review.browserVerification) {
+    const verification = document.createElement("section");
+    verification.className = "change-review-context browser-verification";
+    const heading = document.createElement("h3");
+    heading.textContent = `Browser verification · ${review.browserVerification.state}`;
+    const evidence = document.createElement("p");
+    evidence.textContent = `${review.browserVerification.checks.join(" · ")} · observation ${review.browserVerification.revision ?? "unavailable"}`;
+    verification.append(heading, evidence);
+    elements.changeReviewBody.append(verification);
+  }
+
   if (review.validation) {
     const validation = document.createElement("section");
     validation.className = "change-review-context validation-results";

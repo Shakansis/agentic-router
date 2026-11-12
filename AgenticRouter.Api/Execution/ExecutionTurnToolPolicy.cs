@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace AgenticRouter.Api.Execution;
 
@@ -207,6 +208,26 @@ public static class ExecutionTurnToolPolicy
       + "create_file and create_files create required parent directories, so do not create a directory solely as a file parent. "
       + "Use create_files for two or more independent new text files so the Host can validate and apply the batch as one action. "
       + "web_search finds links; download_file and download_files save public HTTPS files after explicit approval. Existing destinations require a keep-or-replace choice; Autonomous keeps them and reports their source URLs.";
+  }
+
+  public static bool RequestsWorkspaceValidation(string objective, bool browserOnly = false)
+  {
+    var normalized = Normalize(objective);
+    if (Resolve(objective, false).ManualValidationRequested) return false;
+    normalized = Regex.Replace(normalized, @"\b(?:do\s+not|don't|never|nao|sem)\b[^.,!?;\r\n]*", string.Empty, RegexOptions.CultureInvariant);
+    // Validation is a requested operation, not a substring in "test the fields",
+    // a model-authored plan, "contest", or ordinary page content.
+    if (Regex.IsMatch(normalized,
+      @"\b(?:run_validation_profile|dotnet\s+(?:test|build)|npm\s+(?:test|run\s+build)|pytest|cargo\s+(?:test|build))\b",
+      RegexOptions.CultureInvariant)) return true;
+    // In a browser-only turn, unqualified "run tests" belongs to the page.
+    // Workspace validation must name that domain or an explicit build/test command.
+    if (browserOnly && !Regex.IsMatch(normalized,
+      @"\b(?:workspace|project|projeto|repositorio|repository|validation\s+profile|perfil\s+de\s+validacao)\b",
+      RegexOptions.CultureInvariant)) return false;
+    return Regex.IsMatch(normalized,
+      @"\b(?:run|execute|rode|rodar|executar|faca)\s+(?:(?:the|os|um|uma|o|a)\s+)?(?:tests?|testes|build|compilacao|validation\s+profile|perfil\s+de\s+validacao|validacao\s+(?:do|de)\s+(?:workspace|projeto|repositorio))\b|\b(?:validate|validar|valide|test|teste|compile|compilar)\s+(?:(?:the|o|a|este|esse|this)\s+)?(?:workspace|project|projeto|repositorio|repository)\b",
+      RegexOptions.CultureInvariant);
   }
 
   private static bool IsControlMessage(string? content)
