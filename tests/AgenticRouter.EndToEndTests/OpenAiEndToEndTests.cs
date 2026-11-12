@@ -13,21 +13,17 @@ public sealed class OpenAiEndToEndTests : ChatEndToEndTestBase<OpenAiEndToEndTes
   [TestMethod]
   [DataRow("supervised")]
   [DataRow("auto")]
-  [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task OpenAiExecuteUsesDirectWhenSupervisionRequiresLocalModel(string strategy)
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task OpenAiExecutePreservesRequestedSupervision(string strategy)
   {
-    await ConnectFakeCloudAsync("openai", "sk-openai-direct-test");
-    var workspaceId = await ActiveWorkspaceIdAsync();
-    using (var enabled = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspaceId}/history", new { enabled = true }))
-      enabled.EnsureSuccessStatusCode();
-    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "chat-readable.txt"), "OpenAI Execute continuation marker");
+    await ConnectFakeCloudAsync("openai", "sk-openai-supervision-test");
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
     await Page.Locator("#send-strategy-toggle").ClickAsync();
     await Page.Locator($"[data-send-strategy={strategy}]").ClickAsync();
     const string objective = """
-      Chat workspace read request. Read chat-readable.txt without changing files.
+      supervision first pass success create hello.txt containing hello world today.
       - Inspect item one
       - Inspect item two
       - Inspect item three
@@ -37,15 +33,13 @@ public sealed class OpenAiEndToEndTests : ChatEndToEndTestBase<OpenAiEndToEndTes
       """;
     var response = await Page.RunAndWaitForResponseAsync(() => StartMessageAsync(objective),
       result => result.Url.EndsWith("/api/chat/stream", StringComparison.Ordinal));
-    var events = ParseSseEvents(await response.TextAsync());
-    var decision = events.Single(item => (string?)item["type"] == "supervision.cloud-model-direct");
-    Assert.AreEqual("openai::gpt-6-sol", (string?)decision["selectedModel"]);
-    Assert.IsFalse(events.Any(item => (string?)item["type"] is "supervision.run-started" or "error"));
-    Assert.HasCount(1, events.Where(item => (string?)item["type"] == "response.completed"));
-    Assert.IsTrue(_environment.FakeCloud.Requests.Any(item => item.Method == "POST" && item.Path == "/openai/v1/responses"
-      && item.Body.Contains("function_call_output", StringComparison.Ordinal)
-      && item.Body.Contains("OpenAI Execute continuation marker", StringComparison.Ordinal)));
-    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Using Direct Execute with the selected cloud model");
+    var stream = await response.TextAsync();
+    var events = ParseSseEvents(stream);
+    Assert.IsFalse(events.Any(item => (string?)item["type"] is "supervision.cloud-model-direct" or "error"), stream);
+    Assert.IsTrue(events.Any(item => (string?)item["type"] == "supervision.run-started"), stream);
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    Assert.AreEqual("hello world today", await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+    Assert.IsTrue(_environment.FakeCloud.Requests.Any(item => item.Body.Contains("SUPERVISION_VERIFY", StringComparison.Ordinal)));
   }
 
   [TestMethod]

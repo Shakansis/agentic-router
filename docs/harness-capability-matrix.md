@@ -7,9 +7,10 @@ availability and version are discovered at runtime; a registered adapter is not
 proof that its CLI is installed or that a particular model behaves correctly.
 
 All five harnesses execute through `IHarnessRegistry`. Native is built in. The
-four external adapters accept only `ollama-local`; cloud providers such as Groq
-use the Native/provider path and are not silently tunneled through an external
-harness.
+Codex adapter accepts `ollama-local` and `openai` through the Host-owned transport.
+Claude Code, OpenCode and Qwen Code currently accept only `ollama-local`. Other
+cloud providers continue using Native; unsupported combinations fail explicitly.
+See [cloud harnesses and hybrid supervision](cloud-harnesses-and-hybrid-supervision.md).
 
 | Capability | Native | Codex | Claude Code | OpenCode | Qwen Code |
 | --- | --- | --- | --- | --- | --- |

@@ -26,7 +26,9 @@ and inline path badges in the composer,
 and optional parallel reads, [`model-library.md`](model-library.md) for installed
 model controls,
 [`PLAN-v59-durable-supervised-execute.md`](PLAN-v59-durable-supervised-execute.md)
-for the local durable Supervisor/Autonomous contract and
+for the durable Supervisor/Autonomous contract,
+[`cloud-harnesses-and-hybrid-supervision.md`](cloud-harnesses-and-hybrid-supervision.md)
+for Codex/OpenAI and independent local/cloud supervisor and worker routes, and
 [`PLAN-v62-phase-effort-profile.md`](PLAN-v62-phase-effort-profile.md) for the
 Host-owned effort mapping used by each supervised phase.
 

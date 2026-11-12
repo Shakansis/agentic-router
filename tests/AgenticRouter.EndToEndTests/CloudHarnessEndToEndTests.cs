@@ -1,0 +1,262 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Playwright;
+
+namespace AgenticRouter.EndToEndTests;
+
+[TestClass]
+public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnessEndToEndTests>
+{
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task CodexOpenAiUsesProtectedHostTransportAndRecordsUsage()
+  {
+    const string key = "sk-codex-host-transport-test";
+    await ConnectFakeCloudAsync("openai", key);
+    var settings = await GetSettingsJsonAsync();
+    var options = settings["cloudProviders"]!["openAiOptions"]!;
+    options["organizationId"] = "org-harness-test";
+    options["projectId"] = "proj-harness-test";
+    options["maximumOutputTokens"] = 1024;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
+    await Page.GotoAsync("/");
+    await SetExecuteModeAsync("auto");
+    await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
+    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await SendMessageAsync("cloud transport fixture: inspect the page without making changes.");
+    await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("openai cloud answer");
+    var calls = _environment.FakeCloud.Requests.Where(item => item.Method == "POST").ToArray();
+    Assert.HasCount(1, calls);
+    Assert.AreEqual("/openai/v1/responses", calls[0].Path);
+    Assert.AreEqual("Bearer " + key, calls[0].Authorization);
+    Assert.AreEqual("org-harness-test", calls[0].OpenAiOrganization);
+    Assert.AreEqual("proj-harness-test", calls[0].OpenAiProject);
+    var payload = JsonNode.Parse(calls[0].Body)!;
+    Assert.AreEqual("gpt-6-sol", (string?)payload["model"]);
+    Assert.IsFalse(payload["store"]!.GetValue<bool>());
+    Assert.IsFalse(payload["background"]!.GetValue<bool>());
+    Assert.AreEqual(1024, (int?)payload["max_output_tokens"]);
+    var runtime = Path.Combine(_environment.DataDirectory, "codex-runtime");
+    var marker = JsonNode.Parse(await File.ReadAllTextAsync(Path.Combine(runtime, "fake-cloud-transport.json")))!;
+    Assert.AreEqual("host-managed", (string?)marker["token"]);
+    Assert.IsNull(marker["openAiEnvironmentKey"]);
+    foreach (var path in Directory.EnumerateFiles(runtime, "*", SearchOption.AllDirectories))
+      Assert.DoesNotContain(key, await File.ReadAllTextAsync(path));
+    Assert.DoesNotContain(key, await Page.Locator("body").InnerTextAsync());
+    var records = Directory.GetFiles(Path.Combine(_environment.DataDirectory, "usage"), "*.jsonl")
+      .SelectMany(File.ReadAllLines).Where(line => !string.IsNullOrWhiteSpace(line))
+      .Select(line => JsonNode.Parse(line)!).Where(item => (string?)item["requestPurpose"] == "harness-inference").ToArray();
+    Assert.HasCount(1, records);
+    Assert.AreEqual("openai", (string?)records[0]["providerId"]);
+    Assert.AreEqual("gpt-6-sol", (string?)records[0]["modelId"]);
+    Assert.AreEqual(12L, (long?)records[0]["inputTokens"]);
+    Assert.AreEqual(8L, (long?)records[0]["outputTokens"]);
+    Assert.AreEqual(2L, (long?)records[0]["cachedInputTokens"]);
+    Assert.AreEqual(5L, (long?)records[0]["reasoningTokens"]);
+  }
+
+  [TestMethod]
+  [DataRow("cloud wrong model")]
+  [DataRow("cloud wrong path")]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task CodexCloudRejectsRouteSubstitutionBeforeForwarding(string scenario)
+  {
+    await ConnectFakeCloudAsync("openai", "sk-cloud-substitution-test");
+    _environment.FakeCloud.Reset();
+    await Page.GotoAsync("/");
+    await SetExecuteModeAsync("auto");
+    await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
+    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await SendMessageAsync(scenario);
+    await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("Cloud transport rejected");
+    Assert.HasCount(0, _environment.FakeCloud.Requests);
+  }
+
+  [TestMethod]
+  [DataRow("auto", true)]
+  [DataRow("ask", true)]
+  [DataRow("ask", false)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task CodexCloudPreservesHostApprovals(string policy, bool approve)
+  {
+    await ConnectFakeCloudAsync("openai", "sk-cloud-approval-test");
+    var target = Path.Combine(_environment.WorkspaceDirectory, "codex-delete.txt");
+    await File.WriteAllTextAsync(target, "delete me");
+    await Page.GotoAsync("/");
+    await SetExecuteModeAsync(policy);
+    await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
+    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await StartMessageAsync("delete codex file");
+    if (policy == "ask")
+    {
+      var approval = Page.Locator(".action-approval").Last;
+      await Expect(approval).ToBeVisibleAsync();
+      Assert.IsTrue(File.Exists(target));
+      await approval.GetByRole(AriaRole.Button, new() { Name = approve ? "Approve" : "Reject", Exact = true }).ClickAsync();
+    }
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    Assert.AreEqual(!approve, File.Exists(target));
+    Assert.IsTrue(_environment.FakeCloud.Requests.Any(item => item.Path == "/openai/v1/responses"));
+  }
+
+  [TestMethod]
+  [DataRow("qwen3-coder:30b", "openai::gpt-6-sol")]
+  [DataRow("openai::gpt-6-sol", "qwen3-coder:30b")]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task HybridSupervisionRunsBothProvidersAndVerifiesEffects(string worker, string supervisor)
+  {
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-supervision-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = supervisor;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    await Page.Locator("#open-settings").ClickAsync();
+    await Expect(Page.Locator("#supervisor-model option[value='openai::gpt-6-sol']")).ToHaveCountAsync(1);
+    await Page.Locator("#cancel-settings").ClickAsync();
+    var run = await PrepareAsync(worker, "native");
+    var id = (string)run["runId"]!;
+    using (var started = await _environment.HttpClient.PostAsJsonAsync($"api/supervision/runs/{id}/start", new { }))
+      started.EnsureSuccessStatusCode();
+    run = await WaitForTerminalAsync(id);
+    Assert.AreEqual("completed", (string?)run["state"], run.ToJsonString());
+    var route = run["route"]!;
+    Assert.AreEqual(worker, (string?)route["model"]);
+    Assert.AreEqual(supervisor, (string?)route["supervisorModel"]);
+    Assert.AreEqual(worker.StartsWith("openai::", StringComparison.Ordinal) ? "openai" : "ollama-local", (string?)route["provider"]);
+    Assert.AreEqual("hello world today", await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+    Assert.IsTrue(_environment.FakeCloud.Requests.Any(item => item.Method == "POST"));
+    Assert.IsTrue(_environment.FakeOllama.Requests.Any());
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task HybridSupervisionRejectsIncompatibleHarnessWithoutInference()
+  {
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-incompatible-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = "openai::gpt-6-sol";
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
+    using var result = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
+    {
+      objective = "Create the requested file.",
+      model = "qwen3-coder:30b",
+      harness = "qwen-code",
+      browserSessionId = "incompatible-hybrid",
+      approvalPolicy = "auto",
+      resumePolicy = "manual"
+    });
+    Assert.AreEqual(HttpStatusCode.Conflict, result.StatusCode);
+    StringAssert.Contains(await result.Content.ReadAsStringAsync(), "supervision-harness-provider-unsupported");
+    Assert.HasCount(0, _environment.FakeCloud.Requests);
+  }
+
+  [TestMethod]
+  [DataRow("qwen3-coder:30b", "openai::gpt-6-sol", false)]
+  [DataRow("openai::gpt-6-sol", "qwen3-coder:30b", false)]
+  [DataRow("qwen3-coder:30b", "openai::gpt-6-sol", true)]
+  [DataRow("openai::gpt-6-sol", "qwen3-coder:30b", true)]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task HybridCheckpointRechecksBothProvidersAfterRestart(string worker, string supervisor, bool removeKey)
+  {
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-resume-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = supervisor;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    var workspace = await ActiveWorkspaceIdAsync();
+    using (var enabled = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true }))
+      enabled.EnsureSuccessStatusCode();
+    var prepared = await PrepareAsync(worker, "native");
+    var id = (string)prepared["runId"]!;
+    if (removeKey)
+    {
+      using var removed = await _environment.HttpClient.DeleteAsync("api/cloud-providers/openai/key?confirmed=true");
+      removed.EnsureSuccessStatusCode();
+    }
+    _environment.FakeCloud.Reset();
+    _environment.FakeOllama.Reset();
+    await _environment.RestartApplicationAsync();
+    if (removeKey)
+    {
+      using var resumed = await _environment.HttpClient.PostAsJsonAsync($"api/supervision/runs/{id}/resume", new
+      { browserSessionId = Guid.NewGuid().ToString("N"), history = Array.Empty<object>() });
+      Assert.AreEqual(HttpStatusCode.Conflict, resumed.StatusCode, await resumed.Content.ReadAsStringAsync());
+      var blocked = JsonNode.Parse(await resumed.Content.ReadAsStringAsync())!;
+      Assert.AreEqual("awaiting-user", (string?)blocked["state"], blocked.ToJsonString());
+      Assert.AreEqual(worker.StartsWith("openai::", StringComparison.Ordinal)
+        ? "The exact Worker model or catalog revision is unavailable or changed."
+        : "The exact Supervisor model or catalog revision is unavailable or changed.", (string?)blocked["waitReason"]);
+      Assert.HasCount(0, _environment.FakeCloud.Requests);
+      Assert.HasCount(0, _environment.FakeOllama.Requests);
+      Assert.IsFalse(File.Exists(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+    }
+    else
+    {
+      var run = await WaitForTerminalAsync(id);
+      Assert.AreEqual("completed", (string?)run["state"], run.ToJsonString());
+      Assert.AreEqual(worker, (string?)run["route"]!["model"]);
+      Assert.AreEqual(supervisor, (string?)run["route"]!["supervisorModel"]);
+      Assert.AreEqual("hello world today", await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+    }
+  }
+
+  [TestMethod]
+  [DataRow("qwen3-coder:30b", "openai::gpt-6-sol")]
+  [DataRow("openai::gpt-6-sol", "qwen3-coder:30b")]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task CodexHybridKeepsSupervisorAndWorkerSessionsSeparate(string worker, string supervisor)
+  {
+    await ConnectFakeCloudAsync("openai", "sk-codex-hybrid-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = supervisor;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    var prepared = await PrepareAsync(worker, "codex", "session isolation fixture: create and verify both isolated artifacts.");
+    var id = (string)prepared["runId"]!;
+    using (var started = await _environment.HttpClient.PostAsJsonAsync($"api/supervision/runs/{id}/start", new { }))
+      started.EnsureSuccessStatusCode();
+    var run = await WaitForTerminalAsync(id);
+    Assert.AreEqual("completed", (string?)run["state"], run.ToJsonString());
+    for (var index = 1; index <= 2; index++)
+      Assert.AreEqual("isolated", await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, $"isolation-{index:000}.txt")));
+    var sessions = (await File.ReadAllLinesAsync(Path.Combine(_environment.DataDirectory, "codex-runtime", "fake-session-isolation.jsonl")))
+      .Select(line => JsonNode.Parse(line)!).ToArray();
+    var supervisorIds = sessions.Where(item => (string?)item["phase"] is "decompose" or "verify" or "complete")
+      .Select(item => (string)item["sessionId"]!).ToHashSet(StringComparer.Ordinal);
+    var workerIds = sessions.Where(item => (string?)item["phase"] == "worker").Select(item => (string)item["sessionId"]!).ToArray();
+    Assert.IsTrue(workerIds.All(id => !supervisorIds.Contains(id)));
+    Assert.IsTrue(_environment.FakeCloud.Requests.Any(item => item.Path == "/openai/v1/responses"));
+  }
+
+  private static async Task<JsonObject> WaitForTerminalAsync(string id)
+  {
+    var deadline = DateTimeOffset.UtcNow.AddSeconds(35);
+    JsonObject run;
+    do
+    {
+      run = (await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/supervision/runs/{id}"))!;
+      if (run["terminal"]!.GetValue<bool>()) return run;
+      await Task.Delay(100);
+    } while (DateTimeOffset.UtcNow < deadline);
+    using var cancelled = await _environment.HttpClient.PostAsJsonAsync($"api/supervision/runs/{id}/cancel", new { });
+    Assert.Fail(run.ToJsonString());
+    return run;
+  }
+
+  private static async Task<JsonObject> PrepareAsync(string model, string harness,
+    string objective = "supervision first pass success create hello.txt with content hello world today")
+  {
+    using var response = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
+    {
+      objective,
+      model,
+      harness,
+      browserSessionId = Guid.NewGuid().ToString("N"),
+      approvalPolicy = "auto",
+      resumePolicy = "manual"
+    });
+    Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
+    return JsonNode.Parse(await response.Content.ReadAsStringAsync())!.AsObject();
+  }
+}

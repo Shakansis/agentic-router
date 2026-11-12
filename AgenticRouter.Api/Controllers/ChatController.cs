@@ -403,25 +403,8 @@ public sealed class ChatController : ControllerBase
       {
         ConversationSessionId = _conversationSessionId,
         Message = supervision.Objective,
-        ExecutionStrategy = supervision.DirectForCloudModel
-          ? supervision.Strategy
-          : supervision.RequestedStrategy
+        ExecutionStrategy = supervision.RequestedStrategy
       };
-      if (supervision.DirectForCloudModel)
-      {
-        await WriteEventAsync(new ChatStreamEvent(
-          requestId,
-          "supervision.cloud-model-direct",
-          DateTimeOffset.UtcNow,
-          "Using Direct Execute with the selected cloud model because durable supervision requires a local Ollama model.",
-          null,
-          request.Model,
-          null,
-          null,
-          null,
-          null
-        ), cancellationToken);
-      }
       SupervisionTakeoverSnapshot? takeover = null;
       while (true)
       {
@@ -1067,7 +1050,7 @@ public sealed class ChatController : ControllerBase
         new Dictionary<string, string?>
         {
           ["code"] = exception.Code,
-          ["providerPolicy"] = "ollama-local-only"
+          ["providerPolicy"] = "configured-providers"
         }
       );
     }
@@ -1176,7 +1159,7 @@ public sealed class ChatController : ControllerBase
         new Dictionary<string, string?>
         {
           ["code"] = exception.Code,
-          ["providerPolicy"] = "ollama-local-only"
+          ["providerPolicy"] = "configured-providers"
         }
       );
     }

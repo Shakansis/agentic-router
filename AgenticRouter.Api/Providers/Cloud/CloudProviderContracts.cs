@@ -43,6 +43,8 @@ public sealed record CloudProviderOperationResult(
 
 public interface ICloudProviderAdapter
 {
+  Uri InferenceEndpoint { get; }
+
   string ProviderId { get; }
 
   string DisplayName { get; }

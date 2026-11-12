@@ -220,17 +220,22 @@ process, Git, provider, capability, validation, or recovery limits.
 
 ### Durable supervised and autonomous execution
 
-Supervisor and Autonomous keep one Host-owned durable run while the selected local
-`model × harness` alternates serially between a focused supervisor context and
+Supervisor and Autonomous keep one Host-owned durable run while the selected
+harness alternates serially between independently configured local or cloud supervisor and
 recoverable worker contexts. They do not create concurrent agents or delegate
 recursively.
 
 - The supervisor decomposes a bounded queue, verifies current Host evidence against
   explicit criteria, rejects discrepancies, and sends a focused correction back to
   the active worker.
-- The model, digest, Ollama endpoint, harness/version, workspace, and approval policy
-  are fixed for the run. Supervision rejects cloud routes and never falls back or
-  switches route silently.
+- Worker and supervisor default to the same model; Settings can select a different
+  supervisor, including cloud/local or local/cloud. Both providers must be supported
+  by the selected harness. Native supports the configured providers; Codex supports
+  Ollama Local and OpenAI API using AR's protected credentials through the Host.
+- Provider/model identities, available revisions, endpoints, harness/version,
+  workspace and approval policy are fixed for the run. Local models retain digest
+  and GPU checks. Cloud catalog revisions do not pin immutable model weights.
+  No route is switched silently. See the [route contract](docs/cloud-harnesses-and-hybrid-supervision.md).
 - Autonomous disables the ordinary approval selector for that request and authorizes
   only actions that the user could otherwise approve. Hard rejections remain hard
   rejections, and ambiguous or unsafe actions do not become permitted.

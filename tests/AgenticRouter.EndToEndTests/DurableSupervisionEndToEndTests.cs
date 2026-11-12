@@ -183,7 +183,7 @@ public sealed class DurableSupervisionEndToEndTests
 
   [TestMethod]
   [Timeout(30_000, CooperativeCancellation = true)]
-  public async Task SupervisionDirectiveInChatAndCloudRouteFailBeforeInference()
+  public async Task SupervisionDirectiveInChatAndUnavailableCloudRouteFailBeforeInference()
   {
     _environment.FakeOllama.Reset();
     _environment.FakeCloud.Reset();
@@ -225,14 +225,14 @@ public sealed class DurableSupervisionEndToEndTests
       }
     );
     Assert.AreEqual(
-      HttpStatusCode.BadRequest,
+      HttpStatusCode.Conflict,
       cloudResponse.StatusCode
     );
     var cloudError = JsonNode.Parse(
       await cloudResponse.Content.ReadAsStringAsync()
     )!.AsObject();
     Assert.AreEqual(
-      "supervision-local-model-required",
+      "supervision-model-unavailable",
       cloudError["code"]!.GetValue<string>()
     );
     using var contradictoryAutoResponse = await _environment.HttpClient.PostAsJsonAsync(
@@ -256,7 +256,7 @@ public sealed class DurableSupervisionEndToEndTests
       await contradictoryAutoResponse.Content.ReadAsStringAsync()
     )!.AsObject();
     Assert.AreEqual(
-      "supervision-local-model-required",
+      "supervision-auto-route-provider-unsupported",
       contradictoryAutoError["code"]!.GetValue<string>()
     );
     Assert.HasCount(

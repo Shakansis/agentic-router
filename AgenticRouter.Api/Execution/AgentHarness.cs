@@ -51,7 +51,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       SupportsUserInput: true,
       SupportsImages: true
     ),
-    ["ollama-local"]
+    [ModelProviderIds.OllamaLocal, ModelProviderIds.OpenAi]
   );
 
   private readonly CodexHarnessOptions _options;
@@ -74,6 +74,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
   private Task? _errorTask;
   private long _nextRequestId;
   private string? _activeOllamaUrl;
+  private string? _activeProvider;
   private HarnessAvailability? _cachedAvailability;
   private bool _disposed;
 
@@ -227,7 +228,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       }
       var providerEndpoint = request.ProviderEndpoint ?? throw new HarnessException(
         "codex-provider-endpoint-missing",
-        "Codex requires the selected Ollama Local endpoint.",
+        "Codex requires the selected provider endpoint.",
         "ProviderEndpoint was null.",
         false
       );
@@ -620,10 +621,13 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
 
     try
     {
+      if (_activeProvider is not null && _activeProvider != request.Provider)
+        _knownModelMetadata.Clear();
       var catalogChanged = RegisterModelMetadata(request, contextConfiguration);
       if (
         _process is { HasExited: false }
         && string.Equals(_activeOllamaUrl, ollamaUrl.AbsoluteUri, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(_activeProvider, request.Provider, StringComparison.Ordinal)
         && !catalogChanged
       )
       {
@@ -656,7 +660,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
 
       var executable = ResolveExecutable();
       Directory.CreateDirectory(_options.RuntimeDirectory);
-      await WriteIsolatedConfigurationAsync(cancellationToken);
+      await WriteIsolatedConfigurationAsync(request, cancellationToken);
       var startInfo = new ProcessStartInfo
       {
         FileName = executable,
@@ -681,6 +685,10 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       startInfo.ArgumentList.Add("--disable");
       startInfo.ArgumentList.Add("remote_control");
       startInfo.Environment["CODEX_HOME"] = _options.RuntimeDirectory;
+      // Only a local transport token is exposed to Codex. The protected cloud
+      // credential is attached upstream by the common Host inference transport.
+      startInfo.Environment["AGENTIC_ROUTER_PROVIDER_TOKEN"] = "host-managed";
+      startInfo.Environment.Remove("OPENAI_API_KEY");
       var ollamaAuthority = ollamaUrl.GetLeftPart(UriPartial.Authority);
       startInfo.Environment["OLLAMA_HOST"] = ollamaAuthority;
       startInfo.Environment["CODEX_OSS_BASE_URL"] = request.InferenceEndpoint is null
@@ -714,6 +722,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       _readerTask = ReadLoopAsync(process, _processLifetime.Token);
       _errorTask = ReadErrorLoopAsync(process, _processLifetime.Token);
       _activeOllamaUrl = ollamaUrl.AbsoluteUri;
+      _activeProvider = request.Provider;
       _attachedThreads.Clear();
 
       await SendRequestAsync(
@@ -779,7 +788,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
           {
             threadId = existing.NativeSessionId,
             model = request.Model,
-            modelProvider = "ollama",
+            modelProvider = CodexProvider(request),
             cwd = request.WorkingDirectory,
             approvalPolicy = "on-request",
             permissions = PermissionProfileId,
@@ -810,7 +819,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       new
       {
         model = request.Model,
-        modelProvider = "ollama",
+        modelProvider = CodexProvider(request),
         cwd = request.WorkingDirectory,
         approvalPolicy = "on-request",
         permissions = PermissionProfileId,
@@ -844,11 +853,11 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
     var sandboxType = RequiredString(result, "sandbox", "type");
     var permissionProfile = RequiredString(result, "activePermissionProfile", "id");
 
-    if (!string.Equals(provider, "ollama", StringComparison.OrdinalIgnoreCase))
+    if (!string.Equals(provider, CodexProvider(request), StringComparison.Ordinal))
     {
       throw new HarnessException(
         "codex-provider-substitution",
-        "Codex did not use the selected Ollama Local provider.",
+        "Codex did not use the selected provider.",
         $"App Server reported modelProvider '{provider}' for model '{request.Model}'.",
         false
       );
@@ -1638,11 +1647,11 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
     }
   }
 
-  private async Task WriteIsolatedConfigurationAsync(CancellationToken cancellationToken)
+  private async Task WriteIsolatedConfigurationAsync(HarnessTurnRequest request, CancellationToken cancellationToken)
   {
     var catalogPath = await WriteModelCatalogAsync(cancellationToken);
     var path = Path.Combine(_options.RuntimeDirectory, "config.toml");
-    var content = "model_provider = \"ollama\"\n"
+    var content = $"model_provider = \"{CodexProvider(request)}\"\n"
       + "oss_provider = \"ollama\"\n"
       + $"model_catalog_json = \"{TomlPath(catalogPath)}\"\n"
       // Every native patch crosses Host validation. The Host alone decides
@@ -1669,6 +1678,16 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       + "web_search = true\n\n"
       + "[windows]\n"
       + "sandbox = \"unelevated\"\n";
+    if (request.Provider == ModelProviderIds.OpenAi)
+    {
+      var endpoint = request.InferenceEndpoint ?? throw new HarnessException(
+        "codex-cloud-transport-required", "Codex cloud inference requires the Host-owned transport.",
+        "The cloud route has no Host inference endpoint.", false);
+      content += "\n[model_providers.agentic-router-openai]\n"
+        + "name = \"AR OpenAI\"\nwire_api = \"responses\"\n"
+        + $"base_url = \"{HarnessInferenceObserver.V1Endpoint(endpoint)}\"\n"
+        + "env_key = \"AGENTIC_ROUTER_PROVIDER_TOKEN\"\nrequires_openai_auth = false\n";
+    }
     if (File.Exists(path) && string.Equals(await File.ReadAllTextAsync(path, cancellationToken), content, StringComparison.Ordinal))
     {
       return;
@@ -1875,17 +1894,20 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
     }
   }
 
+  private static string CodexProvider(HarnessTurnRequest request) => request.Provider == ModelProviderIds.OpenAi
+    ? "agentic-router-openai" : "ollama";
+
   private static void ValidateTurn(HarnessTurnRequest request)
   {
     if (string.IsNullOrWhiteSpace(request.SessionId) || string.IsNullOrWhiteSpace(request.Model))
     {
       throw new HarnessException("codex-request-invalid", "Codex requires a session and exact model.", "SessionId or Model was empty.", false);
     }
-    if (!string.Equals(request.Provider, "ollama-local", StringComparison.OrdinalIgnoreCase))
+    if (request.Provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.OpenAi))
     {
       throw new HarnessException(
         "codex-provider-unsupported",
-        "Codex (Experimental) supports Ollama Local models only.",
+        "The AR Codex adapter supports Ollama Local and OpenAI API models.",
         $"Requested provider '{request.Provider}'.",
         false
       );

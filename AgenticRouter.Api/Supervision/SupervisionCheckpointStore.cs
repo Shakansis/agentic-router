@@ -595,11 +595,8 @@ public sealed class SupervisionCheckpointStore : ISupervisionCheckpointStore
         ),
         StringComparison.Ordinal
       )
-      || !string.Equals(
-        checkpoint.Route.Provider,
-        AgenticRouter.Api.Providers.ModelProviderIds.OllamaLocal,
-        StringComparison.Ordinal
-      )
+      || !ValidProviderModel(checkpoint.Route.Provider, checkpoint.Route.Model)
+      || !ValidProviderModel(checkpoint.Route.EffectiveSupervisorProvider, checkpoint.Route.EffectiveSupervisorModel)
       || string.IsNullOrWhiteSpace(
         checkpoint.Route.Model
       )
@@ -662,6 +659,15 @@ public sealed class SupervisionCheckpointStore : ISupervisionCheckpointStore
     {
       ValidateRecovery(checkpoint.Runtime, checkpoint.Recovery);
     }
+  }
+
+  private static bool ValidProviderModel(string provider, string model)
+  {
+    if (string.IsNullOrWhiteSpace(model)) return false;
+    var reference = AgenticRouter.Api.Providers.ProviderModelReference.Parse(model);
+    return (provider == AgenticRouter.Api.Providers.ModelProviderIds.OllamaLocal
+      || AgenticRouter.Api.Providers.ModelProviderIds.Cloud.Contains(provider))
+      && reference.ProviderId == provider && !string.IsNullOrWhiteSpace(reference.ModelId);
   }
 
   private static void ValidateRecovery(

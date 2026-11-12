@@ -580,6 +580,42 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
     }
     if (root.TryGetProperty("text", out var textOptions) && textOptions.TryGetProperty("format", out _))
       text = "{\"intention\":\"general-chat\",\"confidence\":0.99,\"reason\":\"fake OpenAI routing\"}";
+    var currentText = input.ValueKind == JsonValueKind.Array
+      ? string.Join("\n", input.EnumerateArray().Where(item => item.TryGetProperty("role", out var role) && role.GetString() == "user")
+        .Select(item => item.GetProperty("content").ValueKind == JsonValueKind.String ? item.GetProperty("content").GetString()
+          : string.Join("\n", item.GetProperty("content").EnumerateArray().Where(part => part.TryGetProperty("text", out _)).Select(part => part.GetProperty("text").GetString()))))
+      : input.GetString() ?? "";
+    if (FakeOllamaServer.TryCreateSupervisionDecision(currentText, out var supervision)) text = supervision;
+    else if (currentText.Contains("SUPERVISION_WORKER_V1", StringComparison.Ordinal)
+      && root.TryGetProperty("tools", out var workerTools))
+    {
+      bool Called(string name) => input.EnumerateArray().Any(item => item.TryGetProperty("type", out var kind)
+        && kind.GetString() == "function_call" && item.TryGetProperty("name", out var toolName) && toolName.GetString() == name);
+      var canCreate = workerTools.EnumerateArray().Any(tool => tool.TryGetProperty("name", out var name) && name.GetString() == "create_file");
+      if (!Called("create_file") || !Called("read_file"))
+      {
+        var name = !canCreate ? "request_toolset" : !Called("create_file") ? "create_file" : "read_file";
+        output.Clear();
+        output.Add(new
+        {
+          type = "message",
+          role = "assistant",
+          phase = "commentary",
+          content = new[] { new { type = "output_text", text = "I will create the requested file and check its content." } }
+        });
+        output.Add(new
+        {
+          type = "function_call",
+          call_id = "cloud-worker-" + name,
+          name,
+          arguments = name == "request_toolset"
+            ? "{\"tools\":[\"create_file\",\"read_file\"],\"reason\":\"Create and inspect the assigned artifact.\"}"
+            : name == "create_file" ? "{\"path\":\"hello.txt\",\"content\":\"hello world today\"}"
+            : "{\"path\":\"hello.txt\"}"
+        });
+      }
+      else text = "Created and read hello.txt with the requested content.";
+    }
     var searchUsed = root.TryGetProperty("tools", out var offeredTools)
       && offeredTools.EnumerateArray().Any(tool => tool.GetProperty("type").GetString() == "web_search")
       && body.Contains("hosted web search fixture", StringComparison.Ordinal);

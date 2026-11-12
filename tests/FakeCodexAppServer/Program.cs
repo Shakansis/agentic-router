@@ -36,6 +36,7 @@ var footerOutputTotals = new ConcurrentDictionary<string, long>(StringComparer.O
 var steerMessages = new ConcurrentDictionary<string, TaskCompletionSource<string>>(StringComparer.Ordinal);
 var approvals = new ConcurrentDictionary<long, TaskCompletionSource<bool>>();
 var toolResponses = new ConcurrentDictionary<long, TaskCompletionSource<(bool Success, string Text)>>();
+var activeProvider = "ollama";
 var threadNumber = 0;
 var turnNumber = 0;
 var codexHome = Environment.GetEnvironmentVariable("CODEX_HOME");
@@ -159,14 +160,10 @@ while (await Console.In.ReadLineAsync() is { } line)
           break;
         }
         if (
-          !string.Equals(
-            parameters.GetProperty("modelProvider").GetString(),
-            "ollama",
-            StringComparison.Ordinal
-          )
+          parameters.GetProperty("modelProvider").GetString() is not ("ollama" or "agentic-router-openai")
         )
         {
-          await SendAsync(new { id = id.GetInt64(), error = new { code = -32602, message = "Expected the exact Ollama provider." } });
+          await SendAsync(new { id = id.GetInt64(), error = new { code = -32602, message = "Expected the exact supported provider." } });
           break;
         }
         if (
@@ -183,7 +180,8 @@ while (await Console.In.ReadLineAsync() is { } line)
           await SendAsync(new { id = id.GetInt64(), error = new { code = -32600, message = "Expected the supported thread policy values." } });
           break;
         }
-        var threadId = $"fake-thread-{Interlocked.Increment(ref threadNumber)}";
+        var threadId = $"fake-thread-{Environment.ProcessId}{Interlocked.Increment(ref threadNumber):D4}";
+        activeProvider = parameters.GetProperty("modelProvider").GetString()!;
         var model = parameters.GetProperty("model").GetString();
         var catalogError = "Expected an exact model identifier.";
         if (
@@ -232,7 +230,7 @@ while (await Console.In.ReadLineAsync() is { } line)
             {
               id = threadId,
               sessionId = threadId,
-              modelProvider = "ollama"
+              modelProvider = parameters.GetProperty("modelProvider").GetString()
             }
           }
         });
@@ -260,6 +258,7 @@ while (await Console.In.ReadLineAsync() is { } line)
           break;
         }
         var threadId = parameters.GetProperty("threadId").GetString()!;
+        activeProvider = parameters.GetProperty("modelProvider").GetString()!;
         var model = parameters.GetProperty("model").GetString();
         var catalogError = "Expected an exact model identifier.";
         if (
@@ -303,7 +302,7 @@ while (await Console.In.ReadLineAsync() is { } line)
             {
               id = threadId,
               sessionId = threadId,
-              modelProvider = "ollama"
+              modelProvider = parameters.GetProperty("modelProvider").GetString()
             }
           }
         });
@@ -623,6 +622,44 @@ async Task RunTurnAsync(
     );
     await SendAsync(new { method = "turn/started", @params = new { threadId, turn = new { id = turnId, status = "inProgress" } } });
     await SendAsync(new { method = "item/reasoning/summaryTextDelta", @params = new { threadId, turnId, itemId = $"reason-{turnId}", delta = "Inspecting — revisão " } });
+
+    if (activeProvider == "agentic-router-openai")
+    {
+      using var http = new HttpClient();
+      var token = Environment.GetEnvironmentVariable("AGENTIC_ROUTER_PROVIDER_TOKEN");
+      http.DefaultRequestHeaders.Authorization = new("Bearer", token);
+      var endpoint = Environment.GetEnvironmentVariable("CODEX_OSS_BASE_URL");
+      var path = currentRequest.Contains("cloud wrong path", StringComparison.Ordinal) ? "/models" : "/responses";
+      var selected = currentRequest.Contains("cloud wrong model", StringComparison.Ordinal) ? "gpt-unselected" : model;
+      using var response = await http.PostAsJsonAsync(endpoint + path, new
+      {
+        model = selected,
+        input = new[] { new { role = "user", content = currentRequest } },
+        stream = false
+      }, cancellationToken);
+      var answer = await response.Content.ReadAsStringAsync(cancellationToken);
+      await File.WriteAllTextAsync(Path.Combine(codexHome!, "fake-cloud-transport.json"),
+        JsonSerializer.Serialize(new
+        {
+          model,
+          activeProvider,
+          token,
+          status = (int)response.StatusCode,
+          openAiEnvironmentKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY"),
+          answer
+        }), cancellationToken);
+      if (!response.IsSuccessStatusCode || currentRequest.Contains("cloud transport fixture", StringComparison.Ordinal))
+      {
+        await SendAsync(new
+        {
+          method = "item/agentMessage/delta",
+          @params = new
+          { threadId, turnId, itemId = "cloud-answer", delta = response.IsSuccessStatusCode ? "openai cloud answer" : "Cloud transport rejected the request." }
+        });
+        await SendAsync(new { method = "turn/completed", @params = new { threadId, turn = new { id = turnId, status = "completed" } } });
+        return;
+      }
+    }
 
     var isolatedReply = await SupervisionSessionFixture.RespondAsync(input, threadId, codexHome!, cwd);
     if (isolatedReply is not null)

@@ -1702,7 +1702,7 @@ function renderSettings() {
         value: "same-as-worker",
         label: "Same as Worker"
       },
-      ...modelOptions().filter(option => option.provider === "ollama-local")
+      ...modelOptions()
     ],
     state.settings.supervisorModel ?? "same-as-worker"
   );

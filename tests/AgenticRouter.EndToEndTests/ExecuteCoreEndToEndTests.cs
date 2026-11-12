@@ -1247,7 +1247,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     response.EnsureSuccessStatusCode();
     var stream = await response.Content.ReadAsStringAsync();
     StringAssert.Contains(stream, "codex-provider-unsupported");
-    StringAssert.Contains(stream, "supports Ollama Local models only");
+    StringAssert.Contains(stream, "does not support the selected provider");
     Assert.DoesNotContain("harness.codex-selected", stream);
     Assert.DoesNotContain("cloud.local-fallback", stream);
   }

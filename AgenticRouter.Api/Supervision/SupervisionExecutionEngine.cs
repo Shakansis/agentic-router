@@ -2111,7 +2111,7 @@ internal sealed class SupervisionExecutionEngine : ISupervisionExecutionEngine
       throw new SupervisionException(
         "supervision-fixed-route-drift",
         "supervision-route",
-        eligibility.Reason ?? "The fixed local route is no longer available.",
+        eligibility.Reason ?? "The fixed execution route is no longer available.",
         false,
         409
       );

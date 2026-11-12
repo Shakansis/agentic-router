@@ -22,6 +22,7 @@ public sealed class GeminiCloudProvider : ICloudProviderAdapter
 
   private readonly IHttpClientFactory _httpClientFactory;
   private readonly Uri _baseUri;
+  public Uri InferenceEndpoint => _baseUri;
 
   public GeminiCloudProvider(
     IHttpClientFactory httpClientFactory,

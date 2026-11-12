@@ -1801,15 +1801,16 @@ public sealed partial class ChatStreamService
       ContextUsage: contextUsage
     );
 
-    await foreach (var startupEvent in PrepareManagedOllamaAsync(
-      requestId, selectedModel, intention, baseUri, settings,
-      contextUsage.EffectiveLimitTokens, stopwatch, cancellationToken
-    ))
-    {
-      yield return startupEvent;
-    }
-    var harnessEndpoint = _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
-      ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel, modelDigest));
+    if (harnessSelectedReference.IsLocal)
+      await foreach (var startupEvent in PrepareManagedOllamaAsync(
+        requestId, selectedModel, intention, baseUri, settings,
+        contextUsage.EffectiveLimitTokens, stopwatch, cancellationToken
+      ))
+      {
+        yield return startupEvent;
+      }
+    var harnessEndpoint = harnessSelectedReference.IsLocal ? _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
+      ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel, modelDigest)).Endpoint : baseUri;
     await foreach (var streamEvent in ExecuteExternalHarnessAsync(
       harness,
       harnessDefinition,
@@ -1817,7 +1818,7 @@ public sealed partial class ChatStreamService
       requestId,
       selectedModel,
       intention,
-      harnessEndpoint.Endpoint,
+      harnessEndpoint,
       workspacePath,
       settings.Execution,
       settings.ProjectAwareness,
@@ -2250,8 +2251,8 @@ public sealed partial class ChatStreamService
     var harnessTurnRequest = new HarnessTurnRequest(
       harnessDefinition.Id,
       harnessSessionId,
-      model,
-      ModelProviderIds.OllamaLocal,
+      ProviderModelReference.Parse(model).ModelId,
+      ProviderModelReference.Parse(model).ProviderId,
       workspacePath,
       request.Message,
       request.ApprovalPolicy,
@@ -3346,19 +3347,28 @@ public sealed partial class ChatStreamService
     IAgentHarnessTransport harness, HarnessTurnRequest request, ExecutionSession session, string turnKey, OllamaContextResolution runtime,
     bool recovery, bool outputLimitRecovery, [EnumeratorCancellation] CancellationToken cancellationToken)
   {
-    if (runtime.Performance?.HasRequestOptions == true)
+    if (request.Provider == ModelProviderIds.OllamaLocal && runtime.Performance?.HasRequestOptions == true)
       yield return new HarnessEvent("runtime.performance-configured",
         $"Host native Ollama translation preserves configured draft tokens={runtime.Performance.DraftTokens?.ToString() ?? "Auto"}, batch size={runtime.Performance.BatchSize?.ToString() ?? "Auto"}, context={runtime.EffectiveContextTokens}, keep_alive={runtime.KeepAlive}.",
         harnessId: request.HarnessId);
+    var inferenceUsage = UsageContext(new ProviderModelReference(request.Provider, request.Model).Qualified,
+      UsageModelRoles.Specialist, "harness-inference");
     using var observation = await _harnessInference.BeginAsync(
       request.HarnessId, request.ProviderEndpoint!, session, turnKey, cancellationToken,
       request.ContextWindowTokens is > 0 ? ExecutionProgressPolicy.OutputTokenLimit(request.ContextWindowTokens.Value) : null,
       _inferenceProgressObserver, runtime,
-      disableThinking: request.ModelSupportsReasoning && request.RequestedEffort == ModelEffortLevels.None);
+      disableThinking: request.ModelSupportsReasoning && request.RequestedEffort == ModelEffortLevels.None,
+      provider: request.Provider, model: request.Model,
+      usageContext: () => inferenceUsage with
+      {
+        ProviderAttemptId = Guid.NewGuid().ToString("N"),
+        IncidentEventId = Guid.NewGuid().ToString("N"),
+        IncidentSequence = _trace.NextSequence()
+      });
     yield return new HarnessEvent("output-budget.applied",
       $"Host Execute output limit: 50% of context ({request.ContextWindowTokens / 2} tokens per generation).",
       harnessId: request.HarnessId);
-    request = request with { InferenceEndpoint = observation.Endpoint };
+    request = request with { InferenceEndpoint = observation.Endpoint, ProviderEndpoint = observation.Upstream };
     await foreach (var item in recovery || outputLimitRecovery
       ? RunContextRecoveryAsync(harness, request, cancellationToken,
         outputLimitRecovery ? ExecutionProgressPolicy.Exhausted : HarnessContextRecovery.Exhausted)

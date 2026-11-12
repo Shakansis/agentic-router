@@ -288,18 +288,13 @@ public sealed class SettingsController : ControllerBase
         StringComparison.Ordinal
       )
       && (
-        !configuredModels.TryGetValue(settings.SupervisorModel, out var supervisor)
-        || !string.Equals(
-          supervisor.ProviderId,
-          ModelProviderIds.OllamaLocal,
-          StringComparison.Ordinal
-        )
+        !configuredModels.ContainsKey(settings.SupervisorModel)
       )
     )
     {
       errors["supervisorModel"] =
       [
-        "Supervisor model must be Same as Worker or an available local model from the configured registry."
+        "Supervisor model must be Same as Worker or an available model from the configured registry."
       ];
     }
 

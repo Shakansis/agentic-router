@@ -4,6 +4,7 @@ using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Devices;
 using AgenticRouter.Api.Execution;
 using AgenticRouter.Api.Providers;
+using AgenticRouter.Api.Providers.Cloud;
 using AgenticRouter.Api.Providers.Ollama;
 using AgenticRouter.Api.Routing;
 using AgenticRouter.Api.Runtime;
@@ -33,7 +34,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
 {
   private readonly IWorkspaceProfileService _workspaces;
   private readonly ISettingsStore _settings;
-  private readonly OllamaClient _ollama;
+  private readonly IOllamaClient _ollama;
+  private readonly ICloudProviderRegistry _cloudProviders;
   private readonly IHarnessRegistry _harnesses;
   private readonly IAutoModelHarnessRoutingService _autoRoutes;
   private readonly IIntentionRouter _intentionRouter;
@@ -45,7 +47,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
   public SupervisionRouteResolver(
     IWorkspaceProfileService workspaces,
     ISettingsStore settings,
-    OllamaClient ollama,
+    IOllamaClient ollama,
+    ICloudProviderRegistry cloudProviders,
     IHarnessRegistry harnesses,
     IAutoModelHarnessRoutingService autoRoutes,
     IIntentionRouter intentionRouter,
@@ -58,6 +61,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     _workspaces = workspaces;
     _settings = settings;
     _ollama = ollama;
+    _cloudProviders = cloudProviders;
     _harnesses = harnesses;
     _autoRoutes = autoRoutes;
     _intentionRouter = intentionRouter;
@@ -107,21 +111,12 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     var useAutoModel = string.IsNullOrWhiteSpace(requestedModel)
       || string.Equals(requestedModel, "auto", StringComparison.OrdinalIgnoreCase);
     var modelReference = ProviderModelReference.Parse(requestedModel);
-    if (
-      (
-        !string.IsNullOrWhiteSpace(requestedModel)
-        && !modelReference.IsLocal
-      )
-      || (
-        !useAutoModel
-        && string.IsNullOrWhiteSpace(modelReference.ModelId)
-      )
-    )
+    if (!useAutoModel && string.IsNullOrWhiteSpace(modelReference.ModelId))
     {
       throw new SupervisionException(
-        "supervision-local-model-required",
+        "supervision-model-required",
         "supervision-route",
-        "Durable Supervised Execute requires one exact local Ollama model.",
+        "Durable Supervised Execute requires an exact configured model.",
         true
       );
     }
@@ -206,7 +201,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       );
     }
 
-    var selectedModel = modelReference.ModelId;
+    var selectedModel = modelReference.Qualified;
     var selectedHarness = request.Harness;
     var workerRouteGpu = settings.DefaultGpu;
     if (useAutoModel)
@@ -229,6 +224,9 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     }
     if (request.AutoModelHarness)
     {
+      if (!ProviderModelReference.Parse(selectedModel).IsLocal)
+        throw new SupervisionException("supervision-auto-route-provider-unsupported", "supervision-route",
+          "Auto model/harness selection currently supports Ollama Local. Select the cloud model and harness explicitly.", false);
       var autoRoute = await _autoRoutes.RouteAsync(
         request.ClientRunId ?? request.BrowserSessionId,
         objective,
@@ -258,19 +256,15 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         item.Name,
         selectedModel,
         StringComparison.OrdinalIgnoreCase
-      ) && string.Equals(
-        item.Provider,
-        ModelProviderIds.OllamaLocal,
-        StringComparison.Ordinal
       )
     ) ?? throw new SupervisionException(
-      "supervision-local-model-unavailable",
+      modelReference.IsLocal ? "supervision-local-model-unavailable" : "supervision-model-unavailable",
       "supervision-route",
-      $"The exact local model '{selectedModel}' is not installed.",
+      $"The exact model '{selectedModel}' is not available from its configured provider.",
       true,
       409
     );
-    if (string.IsNullOrWhiteSpace(
+    if (model.Provider == ModelProviderIds.OllamaLocal && string.IsNullOrWhiteSpace(
       model.Digest
     ))
     {
@@ -290,34 +284,9 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     );
     var supervisorModelName = supervisorSameAsWorker
       ? model.Name
-      : ProviderModelReference.Parse(settings.SupervisorModel).ModelId;
-    var supervisorReference = ProviderModelReference.Parse(
-      settings.SupervisorModel
-    );
-    if (
-      !string.Equals(
-        settings.SupervisorModel,
-        SupervisorModelSelection.SameAsWorker,
-        StringComparison.Ordinal
-      )
-      && !supervisorReference.IsLocal
-    )
-    {
-      throw new SupervisionException(
-        "supervision-local-supervisor-required",
-        "supervision-route",
-        "Durable Supervised Execute requires an exact local Ollama Supervisor model.",
-        true,
-        409
-      );
-    }
+      : ProviderModelReference.Parse(settings.SupervisorModel).Qualified;
     var supervisorModel = installed.SingleOrDefault(item =>
       string.Equals(
-        item.Provider,
-        ModelProviderIds.OllamaLocal,
-        StringComparison.Ordinal
-      )
-      && string.Equals(
         item.Name,
         supervisorModelName,
         StringComparison.OrdinalIgnoreCase
@@ -329,7 +298,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       true,
       409
     );
-    if (string.IsNullOrWhiteSpace(supervisorModel.Digest))
+    if (supervisorModel.Provider == ModelProviderIds.OllamaLocal && string.IsNullOrWhiteSpace(supervisorModel.Digest))
     {
       throw new SupervisionException(
         "supervision-supervisor-model-digest-unavailable",
@@ -342,7 +311,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
 
     var harness = await ResolveHarnessAsync(
       selectedHarness,
-      cancellationToken
+      cancellationToken, model.Provider, supervisorModel.Provider
     );
     if (string.IsNullOrWhiteSpace(
       harness.Availability.Version
@@ -377,15 +346,15 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     ModelGpuAffinityResolution supervisorGpu;
     try
     {
-      workerGpu = await _modelGpuAffinities.ResolveAsync(
+      workerGpu = await ResolveGpuAsync(
         settings,
-        model.Name,
+        model,
         workerRouteGpu,
         cancellationToken
       );
-      supervisorGpu = await _modelGpuAffinities.ResolveAsync(
+      supervisorGpu = await ResolveGpuAsync(
         settings,
-        supervisorModel.Name,
+        supervisorModel,
         settings.DefaultGpu,
         cancellationToken
       );
@@ -401,23 +370,12 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         exception
       );
     }
-    var workerEndpoint = _managedOllamaServers.Plan(
-      ollamaEndpoint,
-      workerGpu.GpuSelection,
-      settings.DefaultGpu,
-      ModelRuntimePerformance.ResolveKvCacheType(settings, model.Name, model.Digest)
-    );
-    var supervisorEndpoint = _managedOllamaServers.Plan(
-      ollamaEndpoint,
-      supervisorGpu.GpuSelection,
-      settings.DefaultGpu,
-      ModelRuntimePerformance.ResolveKvCacheType(settings, supervisorModel.Name, supervisorModel.Digest)
-    );
-    var workerRuntime = workerEndpoint.Backend ?? workerGpu.Backend ?? "auto";
-    var supervisorRuntime = supervisorEndpoint.Backend
-      ?? supervisorGpu.Backend
-      ?? "auto";
-    var gpuPlacementConflict = !workerGpu.Explicit
+    var workerEndpoint = await ResolveEndpointAsync(settings, model, workerGpu, cancellationToken);
+    var supervisorEndpoint = await ResolveEndpointAsync(settings, supervisorModel, supervisorGpu, cancellationToken);
+    var workerRuntime = ResolveRuntime(settings, model, workerGpu);
+    var supervisorRuntime = ResolveRuntime(settings, supervisorModel, supervisorGpu);
+    var gpuPlacementConflict = model.Provider == ModelProviderIds.OllamaLocal
+      && supervisorModel.Provider == ModelProviderIds.OllamaLocal && !workerGpu.Explicit
       && workerGpu.UsesMultipleVulkanDevices
       && string.Equals(workerRuntime, "vulkan", StringComparison.Ordinal)
       && supervisorGpu.Explicit;
@@ -438,13 +396,13 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       conversationSessionId,
       active.HistoryEnabled,
       new SupervisionRouteSnapshot(
-        ModelProviderIds.OllamaLocal,
+        model.Provider,
         model.Name,
-        model.Digest,
+        RouteRevision(model),
         harness.Definition.Id,
         harness.Availability.Version,
         NormalizeEndpoint(
-          workerEndpoint.Endpoint
+          workerEndpoint
         ),
         SupervisionRequestPolicy.Hash(
           OperatingSystem.IsWindows()
@@ -455,10 +413,10 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         workerGpu.DeviceId,
         workerGpu.DeviceName,
         workerRuntime,
-        ModelProviderIds.OllamaLocal,
+        supervisorModel.Provider,
         supervisorModel.Name,
-        supervisorModel.Digest,
-        NormalizeEndpoint(supervisorEndpoint.Endpoint),
+        RouteRevision(supervisorModel),
+        NormalizeEndpoint(supervisorEndpoint),
         supervisorGpu.GpuSelection,
         supervisorGpu.DeviceId,
         supervisorGpu.DeviceName,
@@ -561,7 +519,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         StringComparison.Ordinal
       )
         ? checkpoint.Route.Model
-        : ProviderModelReference.Parse(settings.SupervisorModel).ModelId;
+        : ProviderModelReference.Parse(settings.SupervisorModel).Qualified;
       if (!string.Equals(
         expectedSupervisorModel,
         checkpoint.Route.EffectiveSupervisorModel,
@@ -572,20 +530,20 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
           "The configured Supervisor model changed."
         );
       }
-      var workerGpu = await _modelGpuAffinities.ResolveAsync(
-        settings,
-        checkpoint.Route.Model,
-        checkpoint.Route.WorkerInheritedGpuSelection ?? settings.DefaultGpu,
-        cancellationToken
-      );
-      var supervisorGpu = await _modelGpuAffinities.ResolveAsync(
-        settings,
-        checkpoint.Route.EffectiveSupervisorModel,
-        checkpoint.Route.SupervisorInheritedGpuSelection
-          ?? checkpoint.Route.WorkerInheritedGpuSelection
-          ?? settings.DefaultGpu,
-        cancellationToken
-      );
+      var installed = await _ollama.GetModelsAsync(endpoint, cancellationToken);
+      var model = installed.SingleOrDefault(item => item.Provider == checkpoint.Route.Provider
+        && string.Equals(item.Name, checkpoint.Route.Model, StringComparison.OrdinalIgnoreCase));
+      var supervisorModel = installed.SingleOrDefault(item => item.Provider == checkpoint.Route.EffectiveSupervisorProvider
+        && string.Equals(item.Name, checkpoint.Route.EffectiveSupervisorModel, StringComparison.OrdinalIgnoreCase));
+      if (model is null || RouteRevision(model) != checkpoint.Route.ModelDigest)
+        return Ineligible("The exact Worker model or catalog revision is unavailable or changed.");
+      if (supervisorModel is null || RouteRevision(supervisorModel) != checkpoint.Route.EffectiveSupervisorModelDigest)
+        return Ineligible("The exact Supervisor model or catalog revision is unavailable or changed.");
+      var workerGpu = await ResolveGpuAsync(settings, model,
+        checkpoint.Route.WorkerInheritedGpuSelection ?? settings.DefaultGpu, cancellationToken);
+      var supervisorGpu = await ResolveGpuAsync(settings, supervisorModel,
+        checkpoint.Route.SupervisorInheritedGpuSelection ?? checkpoint.Route.WorkerInheritedGpuSelection ?? settings.DefaultGpu,
+        cancellationToken);
       if (
         checkpoint.Route.WorkerInheritedGpuSelection is not null
         && (
@@ -626,97 +584,34 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
           "The resolved Supervisor GPU affinity changed."
         );
       }
-      var workerEndpoint = _managedOllamaServers.Plan(
-        endpoint,
-        workerGpu.GpuSelection,
-        settings.DefaultGpu,
-        ModelRuntimePerformance.ResolveKvCacheType(settings, checkpoint.Route.Model, checkpoint.Route.ModelDigest)
-      );
-      var supervisorEndpoint = _managedOllamaServers.Plan(
-        endpoint,
-        supervisorGpu.GpuSelection,
-        settings.DefaultGpu,
-        ModelRuntimePerformance.ResolveKvCacheType(settings, checkpoint.Route.EffectiveSupervisorModel, checkpoint.Route.EffectiveSupervisorModelDigest)
-      );
+      var workerEndpoint = await ResolveEndpointAsync(settings, model, workerGpu, cancellationToken);
+      var supervisorEndpoint = await ResolveEndpointAsync(settings, supervisorModel, supervisorGpu, cancellationToken);
       if (!string.Equals(
         NormalizeEndpoint(
-          workerEndpoint.Endpoint
+          workerEndpoint
         ),
         checkpoint.Route.OllamaEndpoint,
         StringComparison.OrdinalIgnoreCase
       ))
       {
         return Ineligible(
-          "The configured local Ollama endpoint changed."
+          "The configured Worker provider endpoint changed."
         );
       }
       if (!string.Equals(
-        NormalizeEndpoint(supervisorEndpoint.Endpoint),
+        NormalizeEndpoint(supervisorEndpoint),
         checkpoint.Route.EffectiveSupervisorOllamaEndpoint,
         StringComparison.OrdinalIgnoreCase
       ))
       {
         return Ineligible(
-          "The configured Supervisor Ollama endpoint changed."
-        );
-      }
-
-      var installed = await _ollama.GetModelsAsync(
-        endpoint,
-        cancellationToken
-      );
-      var model = installed.SingleOrDefault(
-        item => string.Equals(
-          item.Provider,
-          ModelProviderIds.OllamaLocal,
-          StringComparison.Ordinal
-        ) && string.Equals(
-          item.Name,
-          checkpoint.Route.Model,
-          StringComparison.OrdinalIgnoreCase
-        )
-      );
-      if (
-        model is null
-        || !string.Equals(
-          model.Digest ?? "unavailable",
-          checkpoint.Route.ModelDigest,
-          StringComparison.Ordinal
-        )
-      )
-      {
-        return Ineligible(
-          "The exact local model digest is unavailable or changed."
-        );
-      }
-      var supervisorModel = installed.SingleOrDefault(item =>
-        string.Equals(
-          item.Provider,
-          checkpoint.Route.EffectiveSupervisorProvider,
-          StringComparison.Ordinal
-        ) && string.Equals(
-          item.Name,
-          checkpoint.Route.EffectiveSupervisorModel,
-          StringComparison.OrdinalIgnoreCase
-        )
-      );
-      if (
-        supervisorModel is null
-        || !string.Equals(
-          supervisorModel.Digest ?? "unavailable",
-          checkpoint.Route.EffectiveSupervisorModelDigest,
-          StringComparison.Ordinal
-        )
-      )
-      {
-        return Ineligible(
-          "The exact Supervisor model digest is unavailable or changed."
+          "The configured Supervisor provider endpoint changed."
         );
       }
 
       var harness = await ResolveHarnessAsync(
         checkpoint.Route.Harness,
-        cancellationToken
+        cancellationToken, checkpoint.Route.Provider, checkpoint.Route.EffectiveSupervisorProvider
       );
       if (!string.Equals(
         harness.Availability.Version ?? "unavailable",
@@ -736,6 +631,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     }
     catch (Exception exception) when (
       exception is OllamaProviderException
+      or CloudProviderException
       or SupervisionException
       or ModelGpuAffinityException
       or UriFormatException
@@ -751,7 +647,9 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
 
   private async Task<HarnessStatus> ResolveHarnessAsync(
     string harnessId,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    string workerProvider = ModelProviderIds.OllamaLocal,
+    string supervisorProvider = ModelProviderIds.OllamaLocal
   )
   {
     if (
@@ -775,16 +673,14 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
 
     if (
       adapter.Definition.SupportedProviders is { Count: > 0 }
-      && !adapter.Definition.SupportedProviders.Contains(
-        ModelProviderIds.OllamaLocal,
-        StringComparer.Ordinal
-      )
+      && (!adapter.Definition.SupportedProviders.Contains(workerProvider, StringComparer.Ordinal)
+        || !adapter.Definition.SupportedProviders.Contains(supervisorProvider, StringComparer.Ordinal))
     )
     {
       throw new SupervisionException(
-        "supervision-harness-local-provider-unsupported",
+        "supervision-harness-provider-unsupported",
         "supervision-route",
-        "The selected harness does not support the mandatory local Ollama provider.",
+        "The selected harness does not support both the Worker and Supervisor providers. Choose compatible models or another harness.",
         false,
         409
       );
@@ -818,6 +714,39 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       reason
     );
   }
+
+  private Task<ModelGpuAffinityResolution> ResolveGpuAsync(ApplicationSettings settings, InstalledModel model,
+    string inheritedGpu, CancellationToken cancellationToken) => model.Provider == ModelProviderIds.OllamaLocal
+      ? _modelGpuAffinities.ResolveAsync(settings, model.Name, inheritedGpu, cancellationToken)
+      : Task.FromResult(new ModelGpuAffinityResolution(model.Name, ModelGpuAffinitySelection.Auto, false,
+        OllamaGpuSelection.Auto, null, null, "provider-managed", false));
+
+  private async Task<Uri> ResolveEndpointAsync(ApplicationSettings settings, InstalledModel model,
+    ModelGpuAffinityResolution gpu, CancellationToken cancellationToken)
+  {
+    if (model.Provider == ModelProviderIds.OllamaLocal)
+      return _managedOllamaServers.Plan(new Uri(settings.OllamaUrl), gpu.GpuSelection, settings.DefaultGpu,
+        ModelRuntimePerformance.ResolveKvCacheType(settings, model.Name, model.Digest)).Endpoint;
+    try
+    {
+      var provider = await _cloudProviders.OpenAsync(model.Provider, cancellationToken);
+      return provider.Adapter.InferenceEndpoint;
+    }
+    catch (CloudProviderException exception)
+    {
+      throw new SupervisionException(exception.Code, "supervision-route", exception.Message,
+        exception.Retryable, exception.HttpStatus ?? 409, exception);
+    }
+  }
+
+  private string ResolveRuntime(ApplicationSettings settings, InstalledModel model, ModelGpuAffinityResolution gpu) =>
+    model.Provider == ModelProviderIds.OllamaLocal
+      ? _managedOllamaServers.Plan(new Uri(settings.OllamaUrl), gpu.GpuSelection, settings.DefaultGpu,
+        ModelRuntimePerformance.ResolveKvCacheType(settings, model.Name, model.Digest)).Backend ?? gpu.Backend ?? "auto"
+      : "provider-managed";
+
+  private static string RouteRevision(InstalledModel model) => !string.IsNullOrWhiteSpace(model.Digest)
+    ? model.Digest : model.Provider == ModelProviderIds.OllamaLocal ? "unavailable" : "catalog-unversioned";
 
   private static string NormalizeEndpoint(Uri endpoint)
   {

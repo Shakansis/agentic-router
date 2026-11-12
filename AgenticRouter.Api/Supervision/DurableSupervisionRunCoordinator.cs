@@ -298,7 +298,7 @@ public sealed class DurableSupervisionRunCoordinator
         ? autonomous
           ? "Durable autonomous supervision prepared with full user-delegated approval authority inside the trusted workspace."
           : request.Takeover is null
-          ? "Durable supervised run prepared and checkpointed with one fixed local route."
+          ? "Durable supervised run prepared and checkpointed with fixed Worker and Supervisor routes."
           : "Durable supervised takeover prepared with the prior direct plan and verified Host effects."
         : autonomous
           ? "Volatile autonomous supervision prepared; restart recovery is unavailable because local history is disabled."
@@ -475,7 +475,7 @@ public sealed class DurableSupervisionRunCoordinator
         DurableSupervisionRunStates.Running,
         SupervisionRunPhases.Decomposing,
         SupervisionEventTypeIds.Started,
-        "The Host-owned supervised execution loop started on its fixed local route.",
+        "The Host-owned supervised execution loop started on its fixed Worker and Supervisor routes.",
         terminal: false,
         autoResumeEligible: false,
         waitReason: null,

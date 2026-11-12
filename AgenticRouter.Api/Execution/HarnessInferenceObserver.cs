@@ -7,18 +7,24 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgenticRouter.Api.Contracts;
+using AgenticRouter.Api.Configuration;
+using AgenticRouter.Api.Providers;
+using AgenticRouter.Api.Providers.Cloud;
 using AgenticRouter.Api.Providers.Ollama;
 using AgenticRouter.Api.Runtime;
 using AgenticRouter.Api.Usage;
 
 namespace AgenticRouter.Api.Execution;
 
-// Local inference transport. The Host supplies the Execute output budget; payloads are never persisted.
+// Host-owned inference transport. Payloads and protected provider keys are never persisted.
 public sealed class HarnessInferenceObserver(
   IHttpClientFactory clients,
   ILogger<HarnessInferenceObserver> logger,
   IOllamaManagedServerManager managedServers,
-  HostFileReadPolicy fileReads
+  HostFileReadPolicy fileReads,
+  ICloudProviderRegistry cloudProviders,
+  IUsageRecorder usageRecorder,
+  ISettingsStore settingsStore
 ) : IAsyncDisposable
 {
   public const string HttpClientName = nameof(HarnessInferenceObserver);
@@ -31,8 +37,19 @@ public sealed class HarnessInferenceObserver(
 
   public async Task<Turn> BeginAsync(string harness, Uri upstream, ExecutionSession session,
     string turnKey, CancellationToken cancellationToken, int? outputTokenLimit = null,
-    Action<InferenceProgressView>? progressObserver = null, OllamaContextResolution? runtime = null, bool disableThinking = false)
+    Action<InferenceProgressView>? progressObserver = null, OllamaContextResolution? runtime = null, bool disableThinking = false,
+    string provider = ModelProviderIds.OllamaLocal, string? model = null, Func<ProviderCallContext>? usageContext = null)
   {
+    CloudProviderSession? cloud = null;
+    OpenAiRequestSettings? cloudOptions = null;
+    if (provider != ModelProviderIds.OllamaLocal)
+    {
+      if (provider != ModelProviderIds.OpenAi || harness != HarnessIds.Codex)
+        throw new HarnessException("harness-provider-unsupported", "This harness/provider route is not integrated.", "Unsupported cloud inference transport.", false);
+      cloud = await cloudProviders.OpenAsync(provider, cancellationToken);
+      upstream = cloud.Adapter.InferenceEndpoint;
+      cloudOptions = (await settingsStore.GetAsync(cancellationToken)).CloudProviders.OpenAiOptions;
+    }
     await _startGate.WaitAsync(cancellationToken);
     try
     {
@@ -55,7 +72,15 @@ public sealed class HarnessInferenceObserver(
     var turn = new Turn(new Uri(_baseUri!, client.Key + "/"), upstream, session, turnKey,
       CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token),
       () => { client.Active = null; client.Gate.Release(); }, outputTokenLimit, progressObserver)
-    { IsCodex = harness == HarnessIds.Codex, Runtime = runtime, DisableThinking = disableThinking };
+    {
+      IsCodex = harness == HarnessIds.Codex,
+      Runtime = runtime,
+      DisableThinking = disableThinking,
+      Cloud = cloud,
+      CloudOptions = cloudOptions,
+      Model = model,
+      UsageContext = usageContext
+    };
     client.Active = turn;
     return turn;
   }
@@ -95,8 +120,17 @@ public sealed class HarnessInferenceObserver(
       }
       var relative = context.Request.Url.PathAndQuery[(path[0].Length + 1)..];
       var cancellationToken = turn.Cancellation;
-      var target = new Uri(turn.Upstream.GetLeftPart(UriPartial.Authority) + relative);
       inferencePath = relative.Split('?')[0];
+      if (turn.Cloud is not null && (context.Request.HttpMethod != "POST" || relative != "/v1/responses"))
+      {
+        context.Response.StatusCode = 403;
+        context.Response.ContentType = "application/json";
+        await context.Response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new
+        { error = new { code = "harness-cloud-path-unsupported", message = "Only the selected Responses inference route is available through this Host transport." } }), cancellationToken);
+        return;
+      }
+      var target = turn.Cloud is null ? new Uri(turn.Upstream.GetLeftPart(UriPartial.Authority) + relative)
+        : new Uri(turn.Upstream.AbsoluteUri.TrimEnd('/') + "/responses");
       var inference = context.Request.HttpMethod == "POST"
         && inferencePath is "/v1/responses" or "/v1/chat/completions" or "/v1/messages" or "/api/chat" or "/api/generate";
       using var request = new HttpRequestMessage(new HttpMethod(context.Request.HttpMethod), target);
@@ -108,6 +142,8 @@ public sealed class HarnessInferenceObserver(
         {
           if (await JsonNode.ParseAsync(context.Request.InputStream, cancellationToken: cancellationToken) is not JsonObject body)
             throw new JsonException("The harness inference request must be a JSON object.");
+          if (turn.Cloud is not null && body["model"]?.GetValue<string>() != turn.Model)
+            throw new JsonException("The harness did not request the exact selected cloud model.");
           if (turn.OutputTokenLimit is int outputLimit && inferencePath is "/api/chat" or "/api/generate")
           {
             var options = body["options"] as JsonObject ?? new JsonObject();
@@ -124,15 +160,15 @@ public sealed class HarnessInferenceObserver(
             body.Remove("max_output_tokens");
             body[outputField] = compatibleOutputLimit;
           }
-          if (turn.IsCodex && inferencePath == "/v1/responses")
+          if (turn.Cloud is null && turn.IsCodex && inferencePath == "/v1/responses")
             patchWire = CodexApplyPatchWireAdapter.AdaptRequest(body);
-          if (turn.Runtime is not null && (turn.Runtime.Performance?.HasRequestOptions == true || turn.DisableThinking) && inferencePath is "/v1/messages" or "/v1/chat/completions" or "/v1/responses")
+          if (turn.Cloud is null && turn.Runtime is not null && (turn.Runtime.Performance?.HasRequestOptions == true || turn.DisableThinking) && inferencePath is "/v1/messages" or "/v1/chat/completions" or "/v1/responses")
           {
             nativeWire = new OllamaHarnessWireAdapter(inferencePath, body, patchWire);
             body = nativeWire.Request(turn.Runtime, turn.DisableThinking);
             request.RequestUri = new Uri(turn.Upstream.GetLeftPart(UriPartial.Authority) + "/api/chat");
           }
-          if (nativeWire is null && inferencePath == "/v1/responses")
+          if (turn.Cloud is null && nativeWire is null && inferencePath == "/v1/responses")
             OllamaHarnessWireAdapter.PreserveResponsesReasoningOrder(body);
           if (turn.Runtime is not null && turn.OutputTokenLimit is int ceiling)
           {
@@ -150,7 +186,22 @@ public sealed class HarnessInferenceObserver(
               logger.LogInformation("Harness output budget {ExecutionSessionId}/{TurnKey}: estimated input {InputTokens}, context {ContextTokens}, generation ceiling {Ceiling}, applied output {OutputTokens}.",
                 turn.SessionId, turn.Key, inputTokens, turn.Runtime.EffectiveContextTokens, ceiling, fitted);
           }
+          if (turn.CloudOptions is { } providerOptions)
+          {
+            body["store"] = false;
+            body["background"] = false;
+            body["service_tier"] = providerOptions.ServiceTier;
+            if (providerOptions.MaximumOutputTokens is int configuredLimit)
+              body["max_output_tokens"] = Math.Min(body["max_output_tokens"]?.GetValue<int>() ?? configuredLimit, configuredLimit);
+            if (providerOptions.Verbosity != "auto")
+            {
+              var text = body["text"] as JsonObject ?? new JsonObject();
+              text["verbosity"] = providerOptions.Verbosity;
+              if (body["text"] is null) body["text"] = text;
+            }
+          }
           request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8);
+          if (turn.Cloud is not null) turn.EstimatedInputTokens = fileReads.MeasureRequest(body);
         }
         else request.Content = new StreamContent(context.Request.InputStream);
         request.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(
@@ -159,8 +210,18 @@ public sealed class HarnessInferenceObserver(
       foreach (var name in new[] { "Accept", "Authorization", "x-api-key", "anthropic-version", "anthropic-beta" })
         if (context.Request.Headers[name] is string value)
           request.Headers.TryAddWithoutValidation(name, value);
+      if (turn.Cloud is { } cloud)
+      {
+        request.Headers.Remove("Authorization");
+        request.Headers.Remove("x-api-key");
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cloud.ApiKey);
+        if (!string.IsNullOrWhiteSpace(turn.CloudOptions?.OrganizationId))
+          request.Headers.Add("OpenAI-Organization", turn.CloudOptions.OrganizationId);
+        if (!string.IsNullOrWhiteSpace(turn.CloudOptions?.ProjectId))
+          request.Headers.Add("OpenAI-Project", turn.CloudOptions.ProjectId);
+      }
       using var http = clients.CreateClient(HttpClientName);
-      using var progress = inference ? managedServers.ObserveInference(turn.Upstream, turn.ProgressObserver) : null;
+      using var progress = inference && turn.Cloud is null ? managedServers.ObserveInference(turn.Upstream, turn.ProgressObserver) : null;
       if (inference) observation = turn.Dispatch();
       if (inference && observation is null)
       {
@@ -177,6 +238,20 @@ public sealed class HarnessInferenceObserver(
       context.Response.ContentType = nativeWire is not null && response.IsSuccessStatusCode
         ? nativeWire.Streaming ? "text/event-stream" : "application/json"
         : response.Content.Headers.ContentType?.ToString();
+      if (turn.Cloud is not null && !response.IsSuccessStatusCode)
+      {
+        context.Response.ContentType = "application/json";
+        await context.Response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+          error = new
+          {
+            code = "harness-provider-error",
+            type = "provider_error",
+            message = $"The selected OpenAI provider rejected the inference request (HTTP {responseStatus}). Check provider availability, credentials, quota and model compatibility."
+          }
+        }), cancellationToken);
+        return;
+      }
       context.Response.SendChunked = true;
       await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
       if (nativeWire is not null && response.IsSuccessStatusCode)
@@ -265,8 +340,9 @@ public sealed class HarnessInferenceObserver(
             error = new
             {
               type = "invalid_request_error",
-              code = "ollama-native-translation-invalid",
-              message = "The harness request uses an unsupported or malformed native Ollama protocol shape."
+              code = turn.Cloud is null ? "ollama-native-translation-invalid" : "harness-cloud-request-invalid",
+              message = turn.Cloud is null ? "The harness request uses an unsupported or malformed native Ollama protocol shape."
+                : "The harness request must use the exact selected model and supported cloud protocol."
             }
           });
           await context.Response.OutputStream.WriteAsync(error, CancellationToken.None);
@@ -281,6 +357,11 @@ public sealed class HarnessInferenceObserver(
       turn?.Publish();
       if (observation is not null)
       {
+        if (turn!.Cloud is not null && turn.UsageContext is not null)
+          await usageRecorder.RecordAsync(new UsageRecordRequest(turn.UsageContext(), ModelProviderIds.OpenAi, turn.Model!,
+            (long)observation.ElapsedMilliseconds, turn.Cancellation.IsCancellationRequested ? UsageStatuses.Cancellation : responseStatus is >= 200 and < 300 ? UsageStatuses.Success : UsageStatuses.Failure,
+            observation.ProviderUsage, turn.EstimatedInputTokens, observation.EstimatedOutputTokens,
+            HttpStatus: responseStatus, ErrorCode: responseStatus is >= 400 ? "harness-provider-error" : null), CancellationToken.None);
         var metrics = observation.Metrics;
         logger.LogInformation("Harness inference {ExecutionSessionId}/{TurnKey} {InferencePath}: HTTP {Status}, rejected {Rejected}, output tokens {OutputTokens}, generation ms {GenerationMilliseconds}, source {TimingSource}, diagnostic {Diagnostic}.",
           turn!.SessionId, turn.Key, inferencePath, responseStatus, observation.Rejected,
@@ -324,6 +405,11 @@ public sealed class HarnessInferenceObserver(
     public Uri Endpoint { get; } = endpoint;
     internal int? OutputTokenLimit { get; } = outputTokenLimit;
     internal bool IsCodex { get; init; }
+    internal CloudProviderSession? Cloud { get; init; }
+    internal OpenAiRequestSettings? CloudOptions { get; init; }
+    internal string? Model { get; init; }
+    internal Func<ProviderCallContext>? UsageContext { get; init; }
+    internal long EstimatedInputTokens { get; set; }
     internal OllamaContextResolution? Runtime { get; init; }
     internal bool DisableThinking { get; init; }
     internal Action<InferenceProgressView>? ProgressObserver { get; } = progressObserver;
@@ -374,6 +460,10 @@ public sealed class HarnessInferenceObserver(
     private double? _generation;
     private double? _load;
     private double? _prefill;
+    private ProviderTokenUsage? _providerUsage;
+    private long _outputCharacters;
+    public ProviderTokenUsage? ProviderUsage { get { lock (_gate) return _complete && !_incomplete ? _providerUsage : null; } }
+    public long EstimatedOutputTokens { get { lock (_gate) return (_outputCharacters + 3) / 4; } }
     public InferenceProgressSource.Subscription? Progress { get; set; }
     private bool _incomplete;
     private bool _complete;
@@ -446,6 +536,7 @@ public sealed class HarnessInferenceObserver(
         delta ??= String(root, "response");
         if (streaming && !string.IsNullOrEmpty(delta))
         {
+          _outputCharacters += delta.Length;
           _first ??= receivedAt;
           Progress?.Generating();
           _last = receivedAt;
@@ -458,7 +549,13 @@ public sealed class HarnessInferenceObserver(
           _finishReason = String(incomplete, "reason") ?? _finishReason;
         long? reported = null;
         if (response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
+        {
           reported = Number(usage, "output_tokens") ?? Number(usage, "completion_tokens");
+          if (Number(usage, "input_tokens") is long inputTokens && reported is long outputTokens)
+            _providerUsage = new ProviderTokenUsage(inputTokens, outputTokens,
+              usage.TryGetProperty("input_tokens_details", out var inputDetails) ? Number(inputDetails, "cached_tokens") : null,
+              usage.TryGetProperty("output_tokens_details", out var outputDetails) ? Number(outputDetails, "reasoning_tokens") : null);
+        }
         reported = Number(response, "eval_count") ?? reported;
         if (reported is not null)
         {

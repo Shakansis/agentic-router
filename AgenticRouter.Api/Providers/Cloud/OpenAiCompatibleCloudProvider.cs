@@ -22,6 +22,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
   private readonly IHttpClientFactory _httpClientFactory;
   private readonly Uri _baseUri;
+  public Uri InferenceEndpoint => _baseUri;
 
   protected OpenAiCompatibleCloudProvider(
     IHttpClientFactory httpClientFactory,

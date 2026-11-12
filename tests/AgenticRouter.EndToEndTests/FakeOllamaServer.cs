@@ -6486,7 +6486,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     };
   }
 
-  private static bool TryCreateSupervisionDecision(
+  internal static bool TryCreateSupervisionDecision(
     string current,
     out string decision
   )
