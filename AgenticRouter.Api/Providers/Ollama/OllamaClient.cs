@@ -2038,6 +2038,7 @@ public sealed class OllamaClient : IOllamaClient
         "tool-conformance-",
         StringComparison.Ordinal
       )
+      && !string.Equals(stage, "chat-read-only-tools", StringComparison.Ordinal)
     )
     {
       return false;
@@ -2050,6 +2051,10 @@ public sealed class OllamaClient : IOllamaClient
       "tool call parser",
       "tool call syntax",
       "malformed tool call",
+      "parse Glimmer call to ",
+      "Glimmer recipient ",
+      "undeclared Glimmer function ",
+      "empty Glimmer function name",
       "invalid tool call",
       "xml syntax error",
       "invalid xml",

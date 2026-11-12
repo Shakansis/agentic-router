@@ -204,6 +204,86 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
+  [DataRow("chat", false)]
+  [DataRow("execute", false)]
+  [DataRow("chat", true)]
+  public async Task MalformedProviderToolCallReceivesOneCorrectionAndStillRequiresApproval(string mode, bool recipientError)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    if (mode == "execute") await SetExecuteModeAsync("ask");
+    else await Page.Locator("#approval-policy").SelectOptionAsync("ask");
+    await StartMessageAsync("agent browser fixture glimmer protocol" + (recipientError ? " recipient error" : ""));
+    var approval = Page.Locator(".action-approval");
+    await Expect(approval).ToBeVisibleAsync();
+    Assert.AreEqual(0, site.Effects);
+    await approval.GetByRole(AriaRole.Button, new() { Name = "Approve", Exact = true }).ClickAsync();
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+    Assert.AreEqual(1, site.Effects);
+    var repair = mode == "chat" ? "chat.tool-protocol-repair-requested" : "action.tool-protocol-repair-requested";
+    Assert.AreEqual(1, await Page.EvaluateAsync<int>("type => state.history.at(-1).timeline.filter(e => e.type === type).length", repair));
+    var requests = _environment.FakeOllama.Requests.Where(request => request.Messages.Any(message => message.Content.Contains("agent browser fixture glimmer protocol", StringComparison.Ordinal))).ToArray();
+    Assert.AreEqual("qwen3-coder:30b", requests[0].Model);
+    Assert.IsTrue(requests.All(request => request.Model == requests[0].Model));
+    Assert.IsTrue(requests.Any(request => request.HasTools && request.Messages.Any(message => message.Content.StartsWith("TOOL_PROTOCOL_CORRECTION\n", StringComparison.Ordinal))));
+    Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'error')"));
+  }
+
+  [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  public async Task RepeatedProviderToolProtocolFailureUsesTheExistingTextFallbackOnce(bool recipientError)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync("agent browser fixture glimmer protocol persistent" + (recipientError ? " recipient error" : ""));
+    await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Browser fixture text fallback; browser interaction was not executed.");
+    Assert.AreEqual(0, site.Effects);
+    var requests = _environment.FakeOllama.Requests.Where(request => request.Messages.Any(message => message.Content.Contains("agent browser fixture glimmer protocol persistent", StringComparison.Ordinal))).ToArray();
+    Assert.HasCount(3, requests);
+    Assert.IsTrue(requests[0].HasTools && requests[1].HasTools && !requests[2].HasTools);
+    Assert.IsTrue(requests[1].Messages.Any(message => message.Content.StartsWith("TOOL_PROTOCOL_CORRECTION\n", StringComparison.Ordinal)));
+    Assert.IsTrue(requests[2].Messages.Any(message => message.Role == "system" && message.Content.Contains("HOST_TOOL_PROTOCOL_UNAVAILABLE_V1", StringComparison.Ordinal)));
+    Assert.AreEqual(1, await Page.EvaluateAsync<int>("state.history.at(-1).timeline.filter(e => e.type === 'chat.workspace-read-tools-fallback').length"));
+  }
+
+  [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  public async Task RollbackAfterProviderFailureKeepsTheBrowserAcrossModelChanges(bool historyEnabled)
+  {
+    var workspace = await ActiveWorkspaceIdAsync();
+    using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = historyEnabled });
+    history.EnsureSuccessStatusCode();
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    var browserId = _view!["id"]!.GetValue<string>();
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync("agent browser fixture provider failure");
+    Assert.AreEqual(0, site.Effects);
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'error')"));
+    Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type.includes('protocol-repair') || e.type.includes('tools-fallback'))"));
+    for (var rewind = 0; rewind < 2; rewind++)
+    {
+      await Page.Locator(".message.user .edit-message").First.ClickAsync();
+      await Expect(Page.Locator(".message.user")).ToHaveCountAsync(0);
+      await Page.Locator("#model-selector").SelectOptionAsync(rewind == 0 ? "router:latest" : "qwen3-coder:30b");
+      await SendMessageAsync("agent browser fixture");
+      await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+      Assert.AreEqual(rewind + 1, site.Effects);
+      Assert.AreEqual(browserId, await Page.EvaluateAsync<string>("agentBrowser.view.id"));
+      Assert.AreEqual(_owner, await Page.EvaluateAsync<string>("agentBrowser.owner"));
+      Assert.AreNotEqual(_owner, await Page.EvaluateAsync<string>("state.browserSessionId"));
+    }
+  }
+
+  [TestMethod]
   [DataRow("chat", "qwen3-coder:30b")]
   [DataRow("execute", "qwen3-coder:30b")]
   [DataRow("execute", "alpha:latest")]

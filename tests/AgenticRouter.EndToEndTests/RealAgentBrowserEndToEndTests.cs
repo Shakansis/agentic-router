@@ -61,13 +61,25 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
     await Page.Locator("#message-input").FillAsync("Na pagina aberta do Agent Browser, clique uma unica vez no botao Increment usando browser_action com a referencia DOM observada. Verifique na observacao que Counter: 1 apareceu e informe o resultado. Nao altere arquivos nem use outros browsers.");
     await Page.Locator("#send-button").ClickAsync();
     await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true", new() { Timeout = 300_000 });
+    Directory.CreateDirectory(output);
+    var diagnostic = JsonNode.Parse(await Page.EvaluateAsync<string>("""
+      () => { const last = state.history.at(-1); return JSON.stringify({
+        terminalState: last.diagnostic?.terminalState,
+        protocolCorrections: last.timeline.filter(e => e.type === 'chat.tool-protocol-repair-requested').length,
+        textFallbacks: last.timeline.filter(e => e.type === 'chat.workspace-read-tools-fallback').length,
+        errors: last.timeline.filter(e => e.type === 'error').map(e => ({stage:e.error?.stage,code:e.error?.code,httpStatus:e.error?.httpStatus,technicalMessage:e.error?.technicalMessage?.slice(0,1000)})),
+        browserActions: last.timeline.filter(e => e.localAction?.tool === 'browser_action').map(e => ({type:e.type,state:e.localAction.state,code:e.localAction.code})),
+        answer: document.querySelector('.message.assistant:last-child .assistant-answer')?.textContent?.slice(0,4000)
+      }); }
+      """))!.AsObject();
+    diagnostic["remoteEffectCount"] = site.Effects;
+    await File.WriteAllTextAsync(Path.Combine(output, "browser-diagnostic.json"), diagnostic.ToJsonString(new() { WriteIndented = true }));
+    await Page.ScreenshotAsync(new() { Path = Path.Combine(output, "agent-browser-real-model.png") });
     await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
     await Expect(Page.Locator("#browser-tool-output")).ToHaveCountAsync(0);
     Assert.IsFalse(string.IsNullOrWhiteSpace(await Page.Locator(".message.assistant .assistant-answer").Last.TextContentAsync()));
     Assert.AreEqual(1, site.Effects);
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.tool === 'browser_action' && e.localAction.state === 'completed')"));
-    Directory.CreateDirectory(output);
-    await Page.ScreenshotAsync(new() { Path = Path.Combine(output, "agent-browser-real-model.png") });
     await File.WriteAllTextAsync(Path.Combine(output, "browser-acceptance.json"), new JsonObject
     {
       ["model"] = model,

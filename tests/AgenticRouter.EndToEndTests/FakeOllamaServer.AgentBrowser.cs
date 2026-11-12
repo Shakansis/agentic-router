@@ -8,6 +8,34 @@ internal sealed partial class FakeOllamaServer
   private static async Task RespondToAgentBrowserAsync(HttpListenerResponse response, string model,
     IReadOnlyList<RecordedMessage> messages, IReadOnlyList<string> tools, CancellationToken token)
   {
+    var prompt = messages.Last(message => IsExecuteObjective(message)).Content;
+    var protocolFixture = prompt.Contains("glimmer protocol", StringComparison.Ordinal);
+    var corrected = messages.Any(message => message.Role == "user" && message.Content.StartsWith("TOOL_PROTOCOL_CORRECTION\n", StringComparison.Ordinal));
+    if (tools.Count > 0 && (prompt.Contains("provider failure", StringComparison.Ordinal)
+      || protocolFixture && (!corrected || prompt.Contains("persistent", StringComparison.Ordinal))))
+    {
+      var recipientError = prompt.Contains("recipient error", StringComparison.Ordinal)
+        && (corrected || !prompt.Contains("persistent", StringComparison.Ordinal));
+      var detail = !protocolFixture ? "fixture backend unavailable" : recipientError
+        ? "Glimmer recipient \"browser_action\" does not match ATEM invoke \"browser_action.action\"" : corrected
+        ? "parse Glimmer call to browser_action: missing ATEM function_calls wrapper"
+        : "parse Glimmer call to browser_action: malformed ATEM parameter";
+      var error = JsonSerializer.SerializeToUtf8Bytes(new
+      {
+        error = detail
+      }, CompactJsonOptions);
+      response.StatusCode = corrected || recipientError ? (int)HttpStatusCode.InternalServerError : (int)HttpStatusCode.OK;
+      response.ContentType = "application/x-ndjson";
+      response.ContentLength64 = error.Length;
+      await response.OutputStream.WriteAsync(error, token);
+      response.Close();
+      return;
+    }
+    if (protocolFixture && tools.Count == 0)
+    {
+      await WriteStreamingToolResponseAsync(response, model, "Browser fixture text fallback; browser interaction was not executed.", null, null, 0, token);
+      return;
+    }
     var source = messages.First(message => message.Role == "system" && message.Content.Contains("AR_TOOL_WINDOW_V1", StringComparison.Ordinal)).Content;
     using var document = JsonDocument.Parse(source.Split('\n').First(line => line.StartsWith("{\"Id\":", StringComparison.Ordinal)));
     var view = document.RootElement;

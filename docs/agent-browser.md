@@ -76,6 +76,16 @@ Browser failures are typed, preserve their logged cause, and return to the activ
 specialist for recovery within the existing turn budget. An unchanged deterministic
 failure is not evidence of a successful action.
 
+An invalid native tool protocol on the first Chat inference receives one bounded
+Host format correction, with the same model, tools and Ask/Auto policy. A repeated
+protocol failure uses the existing text-only Chat fallback and reports that
+transition. Its final prompt receives Host facts that both calls were rejected,
+tools are unavailable, and the requested interaction was not performed; it must
+explain that limitation without promising another action or inventing results.
+Other provider failures retain their existing handling. Execute uses
+its existing native protocol correction and recovery budget. A format failure is
+not evidence that a browser action ran.
+
 Agent Browser supplies the interaction context; all assistant observations,
 explanations, commentary and answers remain in Chat, in direct and supervised
 turns and with every Host bridge. A model destination declaration for

@@ -8635,6 +8635,7 @@ public sealed partial class ChatStreamService
     );
 
     var completionRequired = false;
+    var protocolRepairAttempted = false;
     var maximumAttempts = MaximumChatReadToolCalls + 2;
     for (var attempt = 1; attempt <= maximumAttempts; attempt++)
     {
@@ -8737,15 +8738,24 @@ public sealed partial class ChatStreamService
       var generation = await generationTask;
       if (generation.Failure is not null)
       {
+        if (attempt == 1 && generation.Failure is ToolProtocolException protocolFailure)
+        {
+          protocolRepairAttempted = true;
+          toolMessages.Add(new OllamaToolMessage("user", CreatePlanningCorrection("TOOL_PROTOCOL_CORRECTION", protocolFailure)));
+          yield return Event(requestId, "chat.tool-protocol-repair-requested",
+            "The selected model received one Host format correction after an invalid native tool call; the same tools and approval policy remain available.",
+            stopwatch, model, intention);
+          continue;
+        }
         if (
-          attempt == 1
+          protocolRepairAttempted && attempt == 2
           && generation.Failure is ToolProtocolException
         )
         {
           yield return Event(
             requestId,
             "chat.workspace-read-tools-fallback",
-            "The selected model/provider could not use the read-only tool protocol; continuing with the existing text Chat path.",
+            "The selected model/provider could not use the Host tool protocol after one format correction; continuing with the existing text Chat path.",
             stopwatch,
             model,
             intention
@@ -8753,7 +8763,11 @@ public sealed partial class ChatStreamService
           await foreach (var streamEvent in StreamAttemptAsync(
             baseUri,
             model,
-            messages,
+            messages.Append(new ChatMessage("system",
+              "HOST_TOOL_PROTOCOL_UNAVAILABLE_V1\nThe Host could not parse either native tool response. "
+              + "No tool call from those rejected responses was executed. Tools are unavailable for the remainder of this turn. "
+              + "Return a final user-facing answer explaining that the requested inspection or interaction could not be performed through tools. "
+              + "Use only evidence already supplied when relevant; do not claim new page access, promise a pending action, fabricate results or emit tool-call markup.")).ToArray(),
             requestId,
             intention,
             stopwatch,
@@ -12211,9 +12225,9 @@ public sealed partial class ChatStreamService
       + $"Exact correction: {BoundedCorrectionValue(detail)}\n"
       + "The rejected output was not executed. Keep the user objective, but change the proposal. "
       + unavailableToolCorrection
-      + "Return one available native tool call with a complete JSON object only when another action is necessary, "
+      + "Return one available native tool call in the provider's native format with complete arguments only when another action is necessary, "
       + "or return a concise final response without a tool call when the verified work is complete or no safe action remains. "
-      + "Correct tool spelling, required fields, value types, and JSON structure; do not repeat the rejected output.";
+      + "Correct tool spelling, required fields, value types, and argument structure; do not emit the call as plain text or repeat the rejected output.";
   }
 
   private static string BoundedCorrectionValue(
