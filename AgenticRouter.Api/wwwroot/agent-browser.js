@@ -1,4 +1,4 @@
-const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null, inputQueue: Promise.resolve(), text: "", textTimer: null, scroll: 0, scrollTimer: null, lastInput: null, closing: Promise.resolve() };
+const agentBrowser = { view: null, owner: null, busy: false, generation: 0, controller: null, inputQueue: Promise.resolve(), text: "", textTimer: null, scroll: 0, scrollTimer: null, lastInput: null, closing: Promise.resolve(), displaySocket: null, displayKey: null, screenshotUrl: null };
 
 function initializeToolMenu() {
   const primary = document.getElementById("new-conversation");
@@ -69,7 +69,8 @@ function initializeAgentBrowser() {
     <div class="browser-controls"><select id="browser-pages" aria-label="Browser page" hidden></select></div>
     <p id="browser-status" class="runtime-note" role="status">Start Agent Browser to navigate.</p>
     <section id="browser-dialog" class="browser-dialog" hidden><p></p><input id="browser-dialog-text" aria-label="Dialog response" hidden><button id="browser-dialog-accept" type="button">Accept dialog</button><button id="browser-dialog-dismiss" type="button">Dismiss dialog</button></section>
-    <div class="browser-reading-area"><img id="browser-screen" tabindex="0" alt="Browser page. Click and type to interact. Escape returns to the address bar." hidden>
+    <div class="browser-reading-area"><div class="browser-viewport"><img id="browser-screen" tabindex="0" alt="Browser page. Click and type to interact. Escape returns to the address bar." hidden>
+    <span id="browser-agent-pointer" aria-label="Agent mouse pointer" hidden><svg width="22" height="26" viewBox="0 0 22 26" aria-hidden="true"><path d="M2 1L19 16L11 17L7 24Z" fill="white" stroke="#252a35" stroke-width="2"/></svg><small>Agent</small></span></div>
     <textarea id="browser-keyboard" class="browser-keyboard" aria-label="Type in browser page. Escape returns to the address bar." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea></div>`;
   document.getElementById("tool-content").append(panel);
   document.getElementById("browser-tool-tab").addEventListener("click", () => selectToolWorkspaceTab("agent-browser"));
@@ -116,8 +117,10 @@ function initializeAgentBrowser() {
     if (agentBrowser.scrollTimer === null) agentBrowser.scrollTimer = setTimeout(flushBrowserScroll, 50);
   }, { passive: false });
   window.addEventListener("pagehide", () => {
+    stopAgentBrowserDisplay();
     if (agentBrowser.view) fetch(browserApiUrl(), { method: "DELETE", keepalive: true }).catch(() => {});
   });
+  document.addEventListener("visibilitychange", syncAgentBrowserDisplay);
 }
 
 function browserApiUrl(suffix = "") {
@@ -168,8 +171,7 @@ function closeAgentBrowser() {
   }
   agentBrowser.view = null;
   agentBrowser.busy = false;
-  const screen = document.getElementById("browser-screen");
-  if (screen) { screen.hidden = true; screen.removeAttribute("src"); }
+  clearAgentBrowserScreenshot();
   closeToolWorkspaceTab("agent-browser");
   updateInteractionControls();
 }
@@ -192,9 +194,7 @@ function markAgentBrowserUnavailable(message) {
   agentBrowser.view = null;
   document.getElementById("browser-retry").hidden = false;
   document.getElementById("browser-status").textContent = message;
-  const screen = document.getElementById("browser-screen");
-  screen.hidden = true;
-  screen.removeAttribute("src");
+  clearAgentBrowserScreenshot();
   document.getElementById("browser-dialog").hidden = true;
   updateInteractionControls();
 }
@@ -278,7 +278,114 @@ function receiveAgentBrowserView(view) {
   dialog.hidden = !view.dialog;
   document.getElementById("browser-dialog-text").hidden = view.dialog?.type !== "prompt";
   dialog.querySelector("p").textContent = view.dialog ? `${view.dialog.type}: ${view.dialog.message}` : "";
+  syncAgentBrowserDisplay();
+}
+
+function clearAgentBrowserScreenshot() {
+  stopAgentBrowserDisplay();
+  if (agentBrowser.screenshotUrl) URL.revokeObjectURL(agentBrowser.screenshotUrl);
+  agentBrowser.screenshotUrl = null;
   const screen = document.getElementById("browser-screen");
-  screen.hidden = Boolean(view.dialog);
-  if (!view.dialog) screen.src = `${browserApiUrl("/screenshot")}&revision=${view.revision}`;
+  if (screen) {
+    screen.hidden = true;
+    screen.removeAttribute("src");
+    screen.removeAttribute("aria-busy");
+    screen.style.pointerEvents = "";
+  }
+  document.getElementById("browser-agent-pointer").hidden = true;
+}
+
+function stopAgentBrowserDisplay() {
+  const socket = agentBrowser.displaySocket;
+  agentBrowser.displaySocket = null;
+  agentBrowser.displayKey = null;
+  if (socket) socket.close();
+}
+
+function syncAgentBrowserDisplay() {
+  const view = agentBrowser.view;
+  if (!view || view.dialog || document.hidden || document.getElementById("agent-browser").hidden) {
+    stopAgentBrowserDisplay();
+    if (view?.dialog) {
+      document.getElementById("browser-screen").hidden = true;
+      document.getElementById("browser-agent-pointer").hidden = true;
+    }
+    return;
+  }
+  const key = `${view.id}:${view.activePage}`;
+  if (agentBrowser.displayKey === key && agentBrowser.displaySocket?.readyState <= WebSocket.OPEN) return;
+  stopAgentBrowserDisplay();
+  const url = new URL(browserApiUrl("/display"), location.href);
+  url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(url);
+  agentBrowser.displaySocket = socket;
+  agentBrowser.displayKey = key;
+  const current = () => !failed && agentBrowser.displaySocket === socket && agentBrowser.view?.id === view.id;
+  const screen = document.getElementById("browser-screen");
+  screen.setAttribute("aria-busy", "true");
+  screen.style.pointerEvents = "none";
+  let pending = null;
+  let decoding = false;
+  let failed = false;
+  const fail = message => {
+    if (!current() || failed) return;
+    failed = true;
+    screen.setAttribute("aria-busy", "false");
+    screen.style.pointerEvents = "none";
+    document.getElementById("browser-status").textContent = message;
+    reportToolActivity(message, "Browser");
+    socket.close();
+    refreshAgentBrowserAvailability();
+  };
+  const decode = async () => {
+    if (decoding) return;
+    decoding = true;
+    try {
+      while (pending && current()) {
+        const blob = pending;
+        pending = null;
+        const imageUrl = URL.createObjectURL(blob);
+        try {
+          const image = new Image();
+          image.src = imageUrl;
+          await image.decode();
+          if (!current()) { URL.revokeObjectURL(imageUrl); return; }
+          const previous = agentBrowser.screenshotUrl;
+          agentBrowser.screenshotUrl = imageUrl;
+          screen.src = imageUrl;
+          screen.hidden = false;
+          screen.style.pointerEvents = "";
+          screen.setAttribute("aria-busy", "false");
+          if (previous) URL.revokeObjectURL(previous);
+        } catch (error) {
+          URL.revokeObjectURL(imageUrl);
+          throw error;
+        }
+      }
+    } catch { fail("The live page image could not be decoded. Use Refresh view."); }
+    finally { decoding = false; }
+  };
+  socket.onmessage = event => {
+    if (!current()) return;
+    if (typeof event.data !== "string") {
+      pending = event.data;
+      decode();
+      return;
+    }
+    const message = JSON.parse(event.data);
+    if (message.type === "error") { fail(message.message); return; }
+    if (message.type !== "pointer") return;
+    const pointer = document.getElementById("browser-agent-pointer");
+    pointer.hidden = !message.pointer;
+    if (!message.pointer) return;
+    pointer.style.left = `${message.pointer.x / 1280 * 100}%`;
+    pointer.style.top = `${message.pointer.y / 800 * 100}%`;
+    if (pointer.dataset.sequence !== String(message.pointer.sequence)) {
+      pointer.dataset.sequence = message.pointer.sequence;
+      pointer.getAnimations().forEach(animation => animation.cancel());
+      pointer.animate([{ filter: "drop-shadow(0 0 7px #68baff)" }, { filter: "none" }], 600);
+    }
+  };
+  socket.onerror = () => fail("The live page view could not connect. Use Refresh view.");
+  socket.onclose = () => { pending = null; fail("The live page view disconnected. Use Refresh view."); };
 }

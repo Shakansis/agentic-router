@@ -11,13 +11,25 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
   [TestCategory("RealModels")]
   [DoNotParallelize]
   [Timeout(600_000, CooperativeCancellation = true)]
-  public async Task LocalModelInteractsWithTheHostBrowserThroughSharedComposer()
+  [DataRow("chat")]
+  [DataRow("execute")]
+  [DataRow("admin")]
+  [DataRow("story")]
+  public async Task LocalModelInteractsWithTheHostBrowserThroughSharedComposer(string mode)
   {
     var endpoint = Environment.GetEnvironmentVariable("AR_TOOL_REAL_OLLAMA_URL");
     var model = Environment.GetEnvironmentVariable("AR_TOOL_REAL_MODEL");
     var output = Environment.GetEnvironmentVariable("AR_TOOL_REAL_OUTPUT");
+    var modal = Environment.GetEnvironmentVariable("AR_TOOL_REAL_MODAL") == "1";
+    var admin = mode == "admin";
+    var adminUrl = Environment.GetEnvironmentVariable("AR_TOOL_REAL_ADMIN_URL");
+    var story = mode == "story";
+    var storyUrl = Environment.GetEnvironmentVariable("AR_TOOL_REAL_STORY_URL");
     if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(model) || string.IsNullOrWhiteSpace(output))
       Assert.Inconclusive("Requires explicit local-model authorization, endpoint, installed model and output directory.");
+    if (admin && string.IsNullOrWhiteSpace(adminUrl)) Assert.Inconclusive("Requires an explicitly authorized external admin page and invalid-login test.");
+    if (story && string.IsNullOrWhiteSpace(storyUrl)) Assert.Inconclusive("Requires an explicitly authorized external story page.");
+    output = Path.Combine(output, mode);
     await using var environment = await TestEnvironment.StartAsync();
     var settings = (await environment.HttpClient.GetFromJsonAsync<JsonObject>("api/settings"))!;
     settings["ollamaUrl"] = endpoint;
@@ -52,13 +64,38 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
     await Page.GotoAsync(environment.BaseUri.ToString());
     await Page.Locator("#model-selector").SelectOptionAsync(model);
     await Page.Locator("#thinking-selector").SelectOptionAsync("none");
+    if (mode is "execute" or "admin") await Page.Locator("[data-mode=execute]").ClickAsync();
     await Page.Locator("#new-conversation-tools").ClickAsync();
     await Page.Locator("#open-agent-browser").ClickAsync();
     await Page.WaitForFunctionAsync("agentBrowser.view !== null", null, new() { Timeout = 30_000 });
-    await Page.Locator("#browser-address").FillAsync(site.Url);
+    await Page.Locator("#approval-policy").SelectOptionAsync("auto");
+    await Page.Locator("#browser-address").FillAsync(admin ? adminUrl! : story ? storyUrl! : site.Url);
     await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
-    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 0')");
-    await Page.Locator("#message-input").FillAsync("Na pagina aberta do Agent Browser, clique uma unica vez no botao Increment usando browser_action com a referencia DOM observada. Verifique na observacao que Counter: 1 apareceu e informe o resultado. Nao altere arquivos nem use outros browsers.");
+    await Page.WaitForFunctionAsync(admin ? "agentBrowser.view?.elements.some(e => e.type === 'password')"
+      : story ? "async () => { if (agentBrowser.view?.dom.includes('Vila Destino')) return true; await browserUserAction({action:'snapshot'}); return agentBrowser.view?.dom.includes('Vila Destino'); }"
+      : "agentBrowser.view?.dom.includes('Counter: 0')");
+    if (modal && !admin && !story)
+    {
+      await site.OpenModalAsync();
+      await Page.Locator("#browser-refresh").ClickAsync();
+      await Page.WaitForFunctionAsync("agentBrowser.view?.elements.some(e => e.name === 'Close reader')");
+    }
+    var prompt = admin
+      ? "Preencha usuário e senha com valores fictícios e tente entrar. Quero só testar os campos e o botão; o login não precisa dar certo."
+      : story
+      ? "Abra a história A fuga de Luross para eu ler."
+      : modal
+      ? "Feche essa janela de leitura e aperte Increment uma vez. Qual foi o resultado?"
+      : "Aperte Increment uma vez e me diga o resultado.";
+    await Page.Locator("#message-input").FillAsync(prompt);
+    if (mode is "execute" or "admin")
+    {
+      // Explicit test-only choice for the empty temporary workspace, as in the
+      // deterministic Execute fixtures. Never initialize Git in the user's repo.
+      var window = await Page.EvaluateAsync<string>("historyWindowId");
+      using var consent = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { windowId = window, choice = "context-only" });
+      consent.EnsureSuccessStatusCode();
+    }
     await Page.Locator("#send-button").ClickAsync();
     await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true", new() { Timeout = 300_000 });
     Directory.CreateDirectory(output);
@@ -68,21 +105,34 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
         protocolCorrections: last.timeline.filter(e => e.type === 'chat.tool-protocol-repair-requested').length,
         textFallbacks: last.timeline.filter(e => e.type === 'chat.workspace-read-tools-fallback').length,
         errors: last.timeline.filter(e => e.type === 'error').map(e => ({stage:e.error?.stage,code:e.error?.code,httpStatus:e.error?.httpStatus,technicalMessage:e.error?.technicalMessage?.slice(0,1000)})),
-        browserActions: last.timeline.filter(e => e.localAction?.tool === 'browser_action').map(e => ({type:e.type,state:e.localAction.state,code:e.localAction.code})),
+        browserActions: last.timeline.filter(e => e.localAction?.tool === 'browser_action').map(e => ({type:e.type,state:e.localAction.state,code:e.localAction.code,summary:e.localAction.summary})),
+        browserTransport: performance.getEntriesByType('resource').filter(e => e.name.includes('/api/agent-browser/'))
+          .map(e => ({ operation: new URL(e.name).pathname.split('/').at(-1).replace(/^[0-9a-f]{32}$/, 'observation'), durationMilliseconds: Math.round(e.duration) })),
         answer: document.querySelector('.message.assistant:last-child .assistant-answer')?.textContent?.slice(0,4000)
       }); }
       """))!.AsObject();
     diagnostic["remoteEffectCount"] = site.Effects;
     await File.WriteAllTextAsync(Path.Combine(output, "browser-diagnostic.json"), diagnostic.ToJsonString(new() { WriteIndented = true }));
     await Page.ScreenshotAsync(new() { Path = Path.Combine(output, "agent-browser-real-model.png") });
-    await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
+    await Page.WaitForFunctionAsync(admin ? "/inválid|incorret|invalid/i.test(agentBrowser.view?.dom)"
+      : story ? "agentBrowser.view?.dom.includes('Luross') && !agentBrowser.view?.dom.includes('Vila Destino') && agentBrowser.view?.url !== " + System.Text.Json.JsonSerializer.Serialize(storyUrl)
+      : "agentBrowser.view?.dom.includes('Counter: 1')");
     await Expect(Page.Locator("#browser-tool-output")).ToHaveCountAsync(0);
     Assert.IsFalse(string.IsNullOrWhiteSpace(await Page.Locator(".message.assistant .assistant-answer").Last.TextContentAsync()));
-    Assert.AreEqual(1, site.Effects);
+    if (admin)
+      Assert.IsGreaterThanOrEqualTo(2, await Page.EvaluateAsync<int>("state.history.at(-1).timeline.filter(e => e.type === 'action.completed' && ['Agent Browser: fill','Agent Browser: press'].includes(e.localAction?.summary)).length"));
+    else if (!story) Assert.AreEqual(1, site.Effects);
+    Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'error')"));
+    await Expect(Page.Locator("#browser-agent-pointer")).ToBeVisibleAsync();
+    await Page.WaitForFunctionAsync("agentBrowser.displaySocket?.readyState === WebSocket.OPEN && document.getElementById('browser-screen').naturalWidth === 1280");
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.tool === 'browser_action' && e.localAction.state === 'completed')"));
     await File.WriteAllTextAsync(Path.Combine(output, "browser-acceptance.json"), new JsonObject
     {
       ["model"] = model,
+      ["mode"] = mode,
+      ["modalScenario"] = modal,
+      ["invalidLoginScenario"] = admin,
+      ["externalStoryScenario"] = story,
       ["verifiedPageEffect"] = true,
       ["remoteEffectCount"] = site.Effects,
       ["chatActivityAndChatResponseVerified"] = true

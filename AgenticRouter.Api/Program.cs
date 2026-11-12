@@ -484,6 +484,7 @@ builder.Services.AddScoped<IExecutionSpecialistTurnService>(
 var app = builder.Build();
 
 app.UseDefaultFiles();
+app.UseWebSockets();
 app.UseStaticFiles(new StaticFileOptions
 {
   OnPrepareResponse = context =>

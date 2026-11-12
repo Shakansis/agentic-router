@@ -3635,9 +3635,9 @@ public sealed partial class ChatStreamService
       await foreach (var item in StreamBrowserActionAsync(request, arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
         yield return item;
       await harness.ResolveToolCallAsync(harnessEvent.ToolCallId, browserResult.Succeeded,
-        CreateHostActionResult(harnessEvent.Tool, browserResult.Succeeded ? "completed" : "rejected", browserResult.Output,
+        CreateHostActionResult(harnessEvent.Tool, browserResult.Status, browserResult.Output,
           code: browserResult.Failure?.Stage ?? "BROWSER_OBSERVED", effectVerified: browserResult.Result?.EffectVerified == true,
-          retryUnchanged: false, evidenceId: harnessEvent.ToolCallId).Serialize(), cancellationToken);
+          retryUnchanged: false, evidenceId: harnessEvent.ToolCallId, effectState: browserResult.FailureEffectState).Serialize(), cancellationToken);
       yield break;
     }
 
@@ -6244,14 +6244,14 @@ public sealed partial class ChatStreamService
           await foreach (var item in StreamBrowserActionAsync(request, proposal.Arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
             yield return item;
           _executionSession?.RecordNativeToolCall(progress.ActiveBatchId, progress.ActiveToolCallId,
-            browserResult.Succeeded ? "completed" : "rejected", code: browserResult.Failure?.Stage);
+            browserResult.Status, code: browserResult.Failure?.Stage);
           progress.ToolMessages.Add(NativeToolResultMessage(progress, proposal.Tool,
-            browserResult.Succeeded ? "completed" : "rejected", browserResult.Output,
-            browserResult.Result?.EffectVerified == true));
-          var browserControl = CreateHostActionResult(proposal.Tool, browserResult.Succeeded ? "completed" : "rejected", browserResult.Output,
-            code: browserResult.Failure?.Stage ?? "BROWSER_OBSERVED", effectVerified: browserResult.Result?.EffectVerified == true, retryUnchanged: false);
+            browserResult.Status, browserResult.Output,
+            browserResult.Result?.EffectVerified == true, effectState: browserResult.FailureEffectState));
+          var browserControl = CreateHostActionResult(proposal.Tool, browserResult.Status, browserResult.Output,
+            code: browserResult.Failure?.Stage ?? "BROWSER_OBSERVED", effectVerified: browserResult.Result?.EffectVerified == true, retryUnchanged: false, effectState: browserResult.FailureEffectState);
           progress.Messages.Add(new ChatMessage("user", HostActionResultAdapter.LegacyCompatibleMessage(
-            proposal.Tool, browserResult.Succeeded ? "completed" : "rejected", browserControl)));
+            proposal.Tool, browserResult.Status, browserControl)));
           if (browserResult.Succeeded) planningFailures = 0;
           continue;
         }
@@ -9008,7 +9008,7 @@ public sealed partial class ChatStreamService
             yield return item;
         }
         toolMessages.Add(_toolingProtocol.CreateToolResultMessage(toolingProfile,
-          new CanonicalToolResult(call.CallId, call.Name, browserResult.Succeeded ? "completed" : "rejected",
+          new CanonicalToolResult(call.CallId, call.Name, browserResult.Status,
             browserResult.Output, browserResult.Succeeded, browserResult.Result?.EffectVerified == true)));
         continue;
       }

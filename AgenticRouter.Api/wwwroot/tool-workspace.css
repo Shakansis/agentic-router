@@ -71,6 +71,10 @@
 .agent-browser button, .agent-browser select, .agent-browser input { font: inherit; font-size: 11px; border: 1px solid var(--border); border-radius: 5px; padding: 6px; color: var(--text); background: var(--panel); min-width: 0; }
 .browser-navigation input, .browser-controls select { flex: 1; }
 .browser-reading-area { position: relative; overflow: auto; min-height: 0; flex: 1; }
+.browser-viewport { position: relative; }
+#browser-agent-pointer { position: absolute; pointer-events: none; z-index: 1; transition: left 120ms linear, top 120ms linear; }
+#browser-agent-pointer[hidden] { display: none; }
+#browser-agent-pointer small { position: absolute; left: 17px; top: 20px; padding: 2px 5px; border-radius: 4px; background: #2067b5; color: white; font-size: 10px; }
 #browser-status { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
 #browser-screen { display: block; width: 100%; height: auto; border: 1px solid var(--border); background: white; cursor: default; }
 #browser-screen[hidden] { display: none; }

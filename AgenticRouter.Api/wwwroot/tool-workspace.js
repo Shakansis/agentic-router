@@ -148,6 +148,7 @@ function renderToolWorkspace() {
   document.getElementById("composer-target-hint").textContent = toolWorkspace.active === "chat" ? "One composer for chat and tools"
     : toolWorkspace.active === "agent-browser" ? "Discuss and interact with this page in Chat"
     : "Actions appear in Chat · Explicit requests can change the destination";
+  syncAgentBrowserDisplay();
 }
 
 function captureToolWindowContext() {

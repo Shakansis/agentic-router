@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.Playwright;
@@ -171,16 +172,15 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
-  public async Task MissingContextDuringATurnOffersReopeningWithoutKeepingAStaleScreenshot()
+  public async Task ClosedLiveDisplayOffersReopeningBeforeModelInferenceAndClearsItsImage()
   {
     await using var site = new BrowserFixtureSite();
     await OpenBrowserAsync();
     await NavigateAsync(site.Url);
     var before = _view!["id"]!.GetValue<string>();
+    var calls = _environment.FakeOllama.Requests.Count;
     using var closed = await _environment.HttpClient.DeleteAsync($"api/agent-browser/{before}?browserSessionId={_owner}");
     closed.EnsureSuccessStatusCode();
-    var calls = _environment.FakeOllama.Requests.Count;
-    await SendMessageAsync("agent browser fixture");
     await Expect(Page.Locator("#browser-retry")).ToBeVisibleAsync();
     await Expect(Page.Locator("#browser-screen")).ToBeHiddenAsync();
     await Expect(Page.Locator("#send-button")).ToBeDisabledAsync();
@@ -504,6 +504,142 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
+  public async Task HtmlModalObservationContainsItsControlsInsteadOfTheInertBackground()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await site.OpenModalAsync();
+    await ActAsync(new { action = "snapshot" });
+    StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Active reader");
+    var names = _view["elements"]!.AsArray().Select(item => item!["name"]!.GetValue<string>()).ToArray();
+    CollectionAssert.AreEqual(new[] { "Close reader" }, names);
+    await Expect(Page.Locator("#browser-dialog")).ToBeHiddenAsync();
+    await ActAsync(new { action = "click", revision = Revision(), @ref = Ref("Close reader") });
+    await ActAsync(new { action = "click", revision = Revision(), @ref = Ref("Increment") });
+    Assert.AreEqual(1, site.Effects);
+  }
+
+  [TestMethod]
+  [DataRow("chat")]
+  [DataRow("execute")]
+  public async Task CoveredClickGetsFreshHostGuidanceAndRecoversWithoutAnUnchangedRetry(string mode)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    if (mode == "execute") await SetExecuteModeAsync("auto");
+    var opened = 0;
+    _environment.FakeOllama.BeforeChatResponse = async request =>
+    {
+      if (request.AvailableTools.Contains("browser_action")
+        && request.Messages.Any(message => message.Role == "user" && message.Content.Contains("modal recovery", StringComparison.Ordinal))
+        && Interlocked.Exchange(ref opened, 1) == 0) await site.OpenModalAsync();
+    };
+    try
+    {
+      await SendMessageAsync("agent browser fixture modal recovery");
+      await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("Agent browser fixture finished");
+      Assert.AreEqual(1, site.Effects);
+      await Expect(Page.Locator("#browser-agent-pointer")).ToBeVisibleAsync();
+      await Expect(Page.Locator("#browser-agent-pointer")).ToHaveAttributeAsync("data-sequence", "3");
+      Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'action.failed' && e.localAction?.code === 'browser-action-timeout')"));
+      Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'browser.recovery-observing')"));
+      Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'error')"));
+      Assert.IsTrue(_environment.FakeOllama.Requests.Any(request => request.Messages.Any(message => message.Role == "tool"
+        && message.Content.Contains("browser-action-timeout", StringComparison.Ordinal)
+        && message.Content.Contains("Close reader", StringComparison.Ordinal)
+        && message.Content.Contains("unknown", StringComparison.Ordinal)
+        && message.Content.Contains("refreshed observation", StringComparison.Ordinal))));
+    }
+    finally { _environment.FakeOllama.BeforeChatResponse = null; }
+  }
+
+  [TestMethod]
+  public async Task PageImageLoadsWhileAnExternalFontRemainsPending()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await ActAsync(new { action = "navigate", revision = Revision(), url = site.Url + "font" });
+    await site.SlowFontRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').src.startsWith('blob:') && document.getElementById('browser-screen').naturalWidth === 1280 && document.getElementById('browser-screen').getAttribute('aria-busy') === 'false'");
+    await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
+    using var image = await _environment.HttpClient.GetAsync($"api/agent-browser/{_view!["id"]}/screenshot?browserSessionId={_owner}");
+    image.EnsureSuccessStatusCode();
+    Assert.AreEqual("image/jpeg", image.Content.Headers.ContentType?.MediaType);
+    Assert.IsGreaterThan(1000, (await image.Content.ReadAsByteArrayAsync()).Length);
+    await CaptureAsync("browser-pending-font");
+  }
+
+  [TestMethod]
+  public async Task LiveViewUpdatesWithoutCommandsAndPausesWhenTheToolIsHidden()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    var watch = System.Diagnostics.Stopwatch.StartNew();
+    await Page.Locator("#browser-address").FillAsync(site.Url + "animation");
+    await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
+    await Page.WaitForFunctionAsync("agentBrowser.view?.title === 'Live animation'");
+    var commandMilliseconds = watch.ElapsedMilliseconds;
+    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').naturalWidth === 1280");
+    var firstFrame = await Page.Locator("#browser-screen").GetAttributeAsync("src");
+    var revision = await Page.EvaluateAsync<int>("agentBrowser.view.revision");
+    await Page.WaitForFunctionAsync("old => document.getElementById('browser-screen').src !== old", firstFrame);
+    Assert.AreEqual(revision, await Page.EvaluateAsync<int>("agentBrowser.view.revision"));
+    Assert.AreEqual(0, await Page.EvaluateAsync<int>("performance.getEntriesByType('resource').filter(e => e.name.includes('/screenshot?')).length"));
+    TestContext.WriteLine($"Manual navigate + DOM: {commandMilliseconds} ms; live image change observed by {watch.ElapsedMilliseconds} ms. No model was called.");
+    await Expect(Page.Locator(".tool-workspace-activity, .message.assistant")).ToHaveCountAsync(0);
+    await Page.Locator("#new-conversation-tools").ClickAsync();
+    await Page.Locator("#open-story-tool").ClickAsync();
+    await Page.WaitForFunctionAsync("agentBrowser.displaySocket === null");
+    await Page.Locator("#browser-tool-tab").ClickAsync();
+    await Page.WaitForFunctionAsync("agentBrowser.displaySocket?.readyState === WebSocket.OPEN");
+    await Page.Locator("#close-agent-browser").ClickAsync();
+    Assert.IsNull(await Page.Locator("#browser-screen").GetAttributeAsync("src"));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("agentBrowser.displaySocket === null && agentBrowser.screenshotUrl === null"));
+  }
+
+  [TestMethod]
+  public async Task LiveDisplayRejectsForeignOwnershipAndCrossOriginConnections()
+  {
+    await OpenBrowserAsync();
+    foreach (var foreignOwner in new[] { true, false })
+    {
+      using var socket = new ClientWebSocket();
+      socket.Options.SetRequestHeader("Origin", foreignOwner ? _environment.BaseUri.GetLeftPart(UriPartial.Authority) : "https://foreign.example");
+      var address = new UriBuilder(_environment.BaseUri)
+      { Scheme = "ws", Path = $"/api/agent-browser/{_view!["id"]}/display", Query = "browserSessionId=" + (foreignOwner ? "another-window" : _owner) }.Uri;
+      await Assert.ThrowsExactlyAsync<WebSocketException>(() => socket.ConnectAsync(address, CancellationToken.None));
+    }
+    await Page.WaitForFunctionAsync("agentBrowser.displaySocket?.readyState === WebSocket.OPEN");
+    await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
+  }
+
+  [TestMethod]
+  public async Task DisconnectedDisplayRetainsItsImageButBlocksStaleClicksUntilRefresh()
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
+    using var secondViewer = new ClientWebSocket();
+    secondViewer.Options.SetRequestHeader("Origin", _environment.BaseUri.GetLeftPart(UriPartial.Authority));
+    var address = new UriBuilder(_environment.BaseUri)
+    { Scheme = "ws", Path = $"/api/agent-browser/{_view!["id"]}/display", Query = "browserSessionId=" + _owner }.Uri;
+    // A real second connection for this owner replaces the first display only;
+    // the remote page and its browser context remain alive.
+    await secondViewer.ConnectAsync(address, CancellationToken.None);
+    await Expect(Page.Locator("#browser-status")).ToContainTextAsync("disconnected");
+    await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#browser-screen")).ToHaveCSSAsync("pointer-events", "none");
+    Assert.AreEqual(0, site.Effects);
+    await Page.Locator("#browser-refresh").ClickAsync();
+    await Expect(Page.Locator("#browser-screen")).ToHaveCSSAsync("pointer-events", "auto");
+    Assert.AreEqual(_view["id"]!.GetValue<string>(), await Page.EvaluateAsync<string>("agentBrowser.view.id"));
+  }
+
+  [TestMethod]
   public async Task RemoteDialogIsObservedAndHandledExplicitly()
   {
     await using var site = new BrowserFixtureSite();
@@ -561,8 +697,17 @@ internal sealed class BrowserFixtureSite : IAsyncDisposable
   public int Effects => Volatile.Read(ref _effects);
   public TaskCompletionSource SlowRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
   public TaskCompletionSource DomChanged { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  public TaskCompletionSource SlowFontRequested { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  private readonly TaskCompletionSource _modalOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+  private int _modalRequested;
   private bool _replaceRequested;
   private HttpListenerResponse? _slowResponse;
+  private HttpListenerResponse? _slowFontResponse;
+  public async Task OpenModalAsync()
+  {
+    Volatile.Write(ref _modalRequested, 1);
+    await _modalOpened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+  }
   public BrowserFixtureSite()
   {
     static int Port() { var socket = new TcpListener(IPAddress.Loopback, 0); socket.Start(); var port = ((IPEndPoint)socket.LocalEndpoint).Port; socket.Stop(); return port; }
@@ -582,6 +727,8 @@ internal sealed class BrowserFixtureSite : IAsyncDisposable
         var context = await _listener.GetContextAsync().WaitAsync(_lifetime.Token);
         var path = context.Request.Url!.AbsolutePath;
         if (path == "/slow") { _slowResponse = context.Response; SlowRequested.TrySetResult(); continue; }
+        if (path == "/slow-font") { _slowFontResponse = context.Response; SlowFontRequested.TrySetResult(); continue; }
+        if (path == "/modal-opened") { Interlocked.Exchange(ref _modalRequested, 0); _modalOpened.TrySetResult(); }
         if (path == "/replace") _replaceRequested = true;
         if (path == "/changed") DomChanged.TrySetResult();
         if (path == "/effect") Interlocked.Increment(ref _effects);
@@ -591,14 +738,19 @@ internal sealed class BrowserFixtureSite : IAsyncDisposable
             <form onsubmit="event.preventDefault();document.querySelector('#result').textContent='Entered: '+document.querySelector('input').value"><input aria-label="Write here"><button>Submit</button></form>
             <p id="result"></p><p style="top:180px" id="scroll">Scrolled: 0</p><script>addEventListener('scroll',()=>document.querySelector('#scroll').textContent='Scrolled: '+Math.round(scrollY))</script>
             """
+          : path == "/font" ? "<title>Pending font</title><style>@font-face{font-family:slow;src:url('/slow-font');font-display:swap}h1{font-family:slow,sans-serif}body{background:#346080}</style><h1>Readable while font loads</h1>"
+          : path == "/animation" ? "<title>Live animation</title><h1>Continuous updates</h1><script>let i=0;setInterval(()=>{document.body.style.background=i++%2?'#346080':'#804060';document.querySelector('h1').textContent='Frame '+i},150)</script>"
+          : path == "/modal-state" ? (Volatile.Read(ref _modalRequested) == 1 ? "open" : "wait")
           : path == "/state" ? (_replaceRequested ? "replace" : "wait")
           : path == "/second" ? "<title>Second page</title><h1>Second page</h1>"
-          : $$"""
+          : $$$"""
             <!doctype html><title>Browser fixture</title><h1>Real browser fixture</h1>
             <button onclick="document.querySelector('#counter').textContent='Counter: 1';fetch('/effect',{method:'POST'})">Increment</button><p id="counter">Counter: 0</p>
             <form onsubmit="event.preventDefault();document.querySelector('#note-result').textContent=document.querySelector('#note').value"><label>Note<input id="note" aria-label="Note"></label><label>Choice<select aria-label="Choice"><option value="one">One</option><option value="two">Two</option></select></label><button>Submit</button></form><p id="note-result"></p>
             <button onclick="document.querySelector('#dialog-result').textContent=confirm('Choose explicitly')?'Dialog accepted':'Dialog rejected'">Show dialog</button><p id="dialog-result"></p>
-            <iframe src="{{frameUrl}}frame" title="Cross-origin fixture"></iframe>
+            <iframe src="{{{frameUrl}}}frame" title="Cross-origin fixture"></iframe>
+            <dialog id="reader"><h2>Active reader</h2><button onclick="this.closest('dialog').close()">Close reader</button></dialog>
+            <script>setInterval(async()=>{if(await(await fetch('/modal-state')).text()==='open'){document.querySelector('#reader').showModal();await fetch('/modal-opened')}},50)</script>
             <script>const timer=setInterval(async()=>{if(await(await fetch('/state')).text()==='replace'){clearInterval(timer);const e=document.querySelector('button');e.replaceWith(e.cloneNode(true));await fetch('/changed')} },100)</script>
             """;
         context.Response.ContentType = "text/html; charset=utf-8";
@@ -614,6 +766,7 @@ internal sealed class BrowserFixtureSite : IAsyncDisposable
   {
     _lifetime.Cancel();
     _slowResponse?.Abort();
+    _slowFontResponse?.Abort();
     _listener.Close();
     await _server;
     _lifetime.Dispose();

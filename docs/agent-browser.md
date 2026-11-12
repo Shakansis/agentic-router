@@ -8,8 +8,10 @@ shared composer. Tools start closed; opening a menu alone does not start them.
 Agent Browser runs Playwright in the Host using an installed Chromium-compatible
 browser. Its auxiliary tab displays the page and navigation controls. The DOM observation
 is internal context for the agent, not a visible inspector or field-control form.
-Screenshots update after actions or Refresh view. Dynamic pages can
-be inspected again once they finish updating. It does not embed remote HTML or relax CORS, CSP or frame restrictions. The UI
+The visible page uses a live Chromium screencast over a Host-owned WebSocket;
+animations and loading progress update without another agent command or DOM
+snapshot. The stream stops while the browser tool or the AR document is hidden,
+and resumes when visible. It does not embed remote HTML or relax CORS, CSP or frame restrictions. The UI
 communicates only with AR. No browser or model is downloaded automatically.
 
 Each browser window owns an isolated, nonpersistent browser context. AR does not
@@ -41,6 +43,11 @@ errors, including after an approval wait. Observations include up to eight frame
 60 visible interactive elements and 8,000 characters of page text. Page data is
 untrusted input. Input values are omitted from DOM observations; fill text is
 excluded from retained activity metadata.
+
+An active HTML modal scopes the observation to its text and controls. Inert
+background controls and frames outside that modal are excluded. HTML dialogs
+remain part of the page image; JavaScript alert/confirm/prompt dialogs retain
+their existing explicit Host controls.
 
 The user authorized browser interactions in both Chat and Execute using the
 current Ask/Auto policy. Inspection, navigation and viewport scrolling are reads;
@@ -76,6 +83,35 @@ Browser failures are typed, preserve their logged cause, and return to the activ
 specialist for recovery within the existing turn budget. An unchanged deterministic
 failure is not evidence of a successful action.
 
+A stale snapshot/reference or action timeout triggers one bounded, read-only
+Host observation before returning the tool failure to the specialist. The tool
+result contains that fresh revision and guidance to resolve covering dialogs,
+check possible effects and choose an available interaction. The Host does not
+retry the mutation. An action timeout has an unknown effect, rather than a claim
+that nothing happened. This guidance uses the common Host browser path; Ask/Auto
+and the existing agent turn budgets remain authoritative.
+
+The display uses fixed internal Chromium screencast commands, allowing rendered
+fallback fonts while external fonts are still loading. Frames are JPEG bytes in
+memory, not files or a recording. Host and client each retain at most one pending
+frame and discard superseded frames, rather than accumulate a playback backlog.
+The UI decodes the next image before replacing the previous one. Stream failures appear as
+actionable errors in Chat and the browser status, instead of a broken-image
+strip. A retained older image cannot receive clicks after a stream failure or
+while reconnecting. Closing/reopening cancels pending image delivery and releases
+the old image. The WebSocket requires the existing browser owner and same origin;
+it delivers display state only. Actions retain their validated HTTP tool path.
+This mechanism grants no model access to arbitrary CDP commands. The existing
+single-screenshot endpoint remains available for inspection.
+
+An overlaid Agent cursor moves to the Host-observed target of an approved agent
+click and highlights the attempt. It is display feedback, not evidence that the
+click's intended effect occurred. Manual clicks retain the user's normal cursor.
+There is no autonomous mouse-movement/hover tool in this increment. Live display
+removes the per-action screenshot fetch; model inference and action/DOM inspection
+still contribute to agent latency. The stream is a bounded JPEG screencast,
+not an audio/video session or WebRTC connection.
+
 An invalid native tool protocol on the first Chat inference receives one bounded
 Host format correction, with the same model, tools and Ask/Auto policy. A repeated
 protocol failure uses the existing text-only Chat fallback and reports that
@@ -102,6 +138,8 @@ actions and typed browser failures separately from workspace reads and searches.
 Learning from a browsing session and authoring skills from that learning are
 subsequent work, not implemented by this presentation change. See the
 [Chat/browser experience validation](validation/agent-browser-chat-experience.md).
+Host guidance for modal/timeout recovery is covered in the
+[modal and visual recovery validation](validation/agent-browser-modal-and-visual-recovery.md).
 
 The browser increment is separate from the published `v0.17.0_alpha` packages.
 See [validation evidence](validation/agent-browser.md) for its acceptance scope.

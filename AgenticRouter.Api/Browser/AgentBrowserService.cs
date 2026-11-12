@@ -18,7 +18,7 @@ public sealed record AgentBrowserView(string Id, int Revision, string Url, strin
 public sealed record BrowserActionResult(AgentBrowserView View, string Evidence, bool EffectVerified);
 public sealed record BrowserActionPlan(BrowserCommand Command, ValidatedLocalAction Action);
 
-public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : IAsyncDisposable
+public sealed partial class AgentBrowserService(ILogger<AgentBrowserService> logger) : IAsyncDisposable
 {
   public const string ToolName = "browser_action";
   private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -185,7 +185,7 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
     finally { session.Gate.Release(); }
   }
 
-  public async Task<BrowserActionResult> ExecuteAsync(string id, string owner, BrowserCommand command, CancellationToken cancellationToken)
+  public async Task<BrowserActionResult> ExecuteAsync(string id, string owner, BrowserCommand command, CancellationToken cancellationToken, bool agentInteraction = false)
   {
     var session = Require(id, owner);
     await session.Gate.WaitAsync(cancellationToken);
@@ -219,8 +219,21 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
           case "forward": await page.GoForwardAsync(new() { WaitUntil = WaitUntilState.DOMContentLoaded }); break;
           case "reload": await page.ReloadAsync(new() { WaitUntil = WaitUntilState.DOMContentLoaded }); break;
           case "click":
-            if (command.Ref is not null) await (await LiveElementAsync()).ClickAsync();
-            else await page.Mouse.ClickAsync(command.X!.Value, command.Y!.Value);
+            if (command.Ref is not null)
+            {
+              var target = await LiveElementAsync();
+              if (agentInteraction)
+              {
+                await target.ScrollIntoViewIfNeededAsync();
+                if (await target.BoundingBoxAsync() is { } box) session.ShowPointer(box.X + box.Width / 2, box.Y + box.Height / 2);
+              }
+              await target.ClickAsync();
+            }
+            else
+            {
+              if (agentInteraction) session.ShowPointer(command.X!.Value, command.Y!.Value);
+              await page.Mouse.ClickAsync(command.X!.Value, command.Y!.Value);
+            }
             break;
           case "fill":
             var field = await LiveElementAsync();
@@ -290,6 +303,11 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
       logger.LogWarning(exception, "Agent Browser operation failed for action {Action}.", command.Action);
       throw new LocalActionException("browser-operation-failed", "The page changed, rejected the interaction or did not become ready. Take a new snapshot and choose a different action.", exception);
     }
+    catch (TimeoutException exception)
+    {
+      logger.LogWarning(exception, "Agent Browser action {Action} timed out.", command.Action);
+      throw new LocalActionException("browser-action-timeout", "The browser action timed out; its result is unverified. Take a new snapshot, check for a covering dialog and choose an available interaction before retrying.", exception);
+    }
     finally { session.Gate.Release(); }
   }
 
@@ -297,6 +315,7 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
   {
     try { await operation; }
     catch (PlaywrightException exception) { logger.LogDebug(exception, "A dialog-interrupted browser operation ended."); }
+    catch (TimeoutException exception) { logger.LogDebug(exception, "A browser operation timed out."); }
     catch (LocalActionException exception) { logger.LogDebug(exception, "A pending browser operation was rejected."); }
   }
 
@@ -304,15 +323,31 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
   {
     var session = Require(id, owner);
     await session.Gate.WaitAsync(cancellationToken);
+    ICDPSession? captureSession = null;
     try
     {
       if (session.Dialog is not null) throw Failure("browser-dialog-pending", "Resolve the pending browser dialog before refreshing the screenshot.");
       if (session.Page?.Url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) == true)
         throw Failure("browser-url-invalid", "Browser file navigation does not grant filesystem access.");
-      return await session.Page!.ScreenshotAsync(new() { Type = ScreenshotType.Jpeg, Quality = 75, Timeout = 5_000 }).WaitAsync(cancellationToken);
+      // Capture the rendered Chromium viewport, including fallback fonts, instead
+      // of waiting for document.fonts.ready as the testing screenshot API does.
+      captureSession = await session.Context.NewCDPSessionAsync(session.Page!);
+      var capture = captureSession.SendAsync("Page.captureScreenshot", new Dictionary<string, object>
+      { ["format"] = "jpeg", ["quality"] = 75, ["fromSurface"] = true, ["captureBeyondViewport"] = false });
+      _ = ObservePendingOperationAsync(capture);
+      var image = await capture.WaitAsync(TimeSpan.FromSeconds(5), cancellationToken);
+      if (image is null || !image.Value.TryGetProperty("data", out var data) || data.GetString() is not { } encoded)
+        throw Failure("browser-screenshot-failed", "The browser returned no page image. Refresh view to capture it again.");
+      return Convert.FromBase64String(encoded);
     }
     catch (PlaywrightException exception) { throw new LocalActionException("browser-screenshot-failed", "The page screenshot is unavailable. Refresh the browser observation.", exception); }
-    finally { session.Gate.Release(); }
+    catch (TimeoutException exception) { throw new LocalActionException("browser-screenshot-timeout", "The page image did not become ready. Refresh view to capture it again.", exception); }
+    finally
+    {
+      try { if (captureSession is not null) await captureSession.DetachAsync(); }
+      catch (PlaywrightException exception) { logger.LogDebug(exception, "The screenshot capture session was already detached."); }
+      finally { session.Gate.Release(); }
+    }
   }
 
   private async Task<AgentBrowserView> ObserveAsync(Session session, CancellationToken cancellationToken)
@@ -346,10 +381,23 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-          text.AppendLine(await frame.EvaluateAsync<string>("() => (document.body?.innerText || '').slice(0, 8000)"));
-          await using var nodes = await frame.EvaluateHandleAsync("""
-            () => Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]'))
-              .filter(e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden').slice(0, 60)
+          var blocked = false;
+          for (var ancestor = frame; ancestor.ParentFrame is not null; ancestor = ancestor.ParentFrame)
+          {
+            await using var frameElement = await ancestor.FrameElementAsync();
+            if (!await frameElement.EvaluateAsync<bool>("""
+              e => { const modal = document.activeElement?.closest('dialog:modal') || Array.from(document.querySelectorAll('dialog:modal')).at(-1);
+                return !e.closest('[inert]') && (!modal || modal.contains(e)); }
+              """)) { blocked = true; break; }
+          }
+          if (blocked) { frameIndex++; continue; }
+          await using var root = await frame.EvaluateHandleAsync("""
+            () => document.activeElement?.closest('dialog:modal') || Array.from(document.querySelectorAll('dialog:modal')).at(-1) || document.body || document.documentElement
+            """);
+          text.AppendLine(await root.EvaluateAsync<string>("root => (root.innerText || '').slice(0, 8000)"));
+          await using var nodes = await root.EvaluateHandleAsync("""
+            root => Array.from(root.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[contenteditable="true"]'))
+              .filter(e => !e.closest('[inert]') && e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden').slice(0, 60)
             """);
           var metadata = await nodes.EvaluateAsync<JsonElement>("""
             nodes => nodes.map(e => ({ tag:e.tagName.toLowerCase(), role:e.getAttribute('role') || '',
@@ -424,6 +472,15 @@ public sealed class AgentBrowserService(ILogger<AgentBrowserService> logger) : I
     public string Owner { get; } = owner;
     public IBrowserContext Context { get; } = context;
     public SemaphoreSlim Gate { get; } = new(1, 1);
+    public SemaphoreSlim DisplayGate { get; } = new(1, 1);
+    public CancellationTokenSource? DisplayCancellation;
+    public BrowserPointer? Pointer { get; private set; }
+    public event Action? PointerChanged;
+    public void ShowPointer(float x, float y)
+    {
+      Pointer = new(x, y, (Pointer?.Sequence ?? 0) + 1);
+      PointerChanged?.Invoke();
+    }
     public IPage? Page { get; set; }
     public IDialog? Dialog { get; set; }
     public TaskCompletionSource DialogOpened { get; set; } = new(TaskCreationOptions.RunContinuationsAsynchronously);

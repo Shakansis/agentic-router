@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Net.WebSockets;
 using AgenticRouter.Api.Browser;
 using AgenticRouter.Api.Execution;
 using Microsoft.AspNetCore.Mvc;
@@ -47,6 +48,68 @@ public sealed class AgentBrowserController(AgentBrowserService browser, ILogger<
   {
     try { await browser.CloseAsync(id, browserSessionId, token); return NoContent(); }
     catch (LocalActionException exception) { return Failure(exception); }
+  }
+  [HttpGet("{id}/display")]
+  public async Task<IActionResult> Display(string id, string browserSessionId, CancellationToken token)
+  {
+    if (!HttpContext.WebSockets.IsWebSocketRequest) return BadRequest(new { code = "browser-display-upgrade-required" });
+    // Preserve the same-origin browser API boundary for the WebSocket upgrade.
+    var origin = Request.Headers.Origin.ToString();
+    if (origin.Length > 0 && (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)
+      || !string.Equals(uri.GetLeftPart(UriPartial.Authority), $"{Request.Scheme}://{Request.Host}", StringComparison.OrdinalIgnoreCase)))
+      return StatusCode(403, new { code = "browser-display-origin-invalid" });
+    try { browser.ValidateDisplaySession(id, browserSessionId); }
+    catch (LocalActionException exception) { return Failure(exception); }
+    using var socket = await HttpContext.WebSockets.AcceptWebSocketAsync();
+    using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+    var disconnected = WaitForDisplayDisconnectAsync(socket, lifetime);
+    try
+    {
+      await foreach (var update in browser.StreamDisplayAsync(id, browserSessionId, lifetime.Token))
+      {
+        var pointer = JsonSerializer.SerializeToUtf8Bytes(new { type = "pointer", pointer = update.Pointer }, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        await socket.SendAsync(new ArraySegment<byte>(pointer), WebSocketMessageType.Text, true, lifetime.Token).WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token);
+        if (update.Image is not null)
+          await socket.SendAsync(new ArraySegment<byte>(update.Image), WebSocketMessageType.Binary, true, lifetime.Token).WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token);
+      }
+    }
+    catch (OperationCanceledException) { }
+    catch (WebSocketException exception) { logger.LogDebug(exception, "The browser display viewer disconnected."); }
+    catch (TimeoutException exception) { logger.LogWarning(exception, "The browser display viewer stopped receiving frames."); }
+    catch (LocalActionException exception)
+    {
+      logger.LogWarning(exception, "The live browser display failed: {Code}.", exception.Stage);
+      if (socket.State == WebSocketState.Open)
+      {
+        try
+        {
+          var error = JsonSerializer.SerializeToUtf8Bytes(new { type = "error", code = exception.Stage, message = exception.Message });
+          await socket.SendAsync(new ArraySegment<byte>(error), WebSocketMessageType.Text, true, lifetime.Token).WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token);
+        }
+        catch (Exception closed) when (closed is WebSocketException or OperationCanceledException or TimeoutException)
+        { logger.LogDebug(closed, "The browser display closed before its error could be delivered."); }
+      }
+    }
+    finally
+    {
+      lifetime.Cancel();
+      socket.Abort();
+      await disconnected;
+    }
+    return new EmptyResult();
+  }
+
+  private static async Task WaitForDisplayDisconnectAsync(WebSocket socket, CancellationTokenSource lifetime)
+  {
+    try
+    {
+      var buffer = new byte[1];
+      // This connection only delivers display state. Inputs retain the existing
+      // validated action API; no input command is accepted through the socket.
+      while ((await socket.ReceiveAsync(new ArraySegment<byte>(buffer), lifetime.Token)).MessageType != WebSocketMessageType.Close) { }
+    }
+    catch (Exception exception) when (exception is WebSocketException or OperationCanceledException) { }
+    finally { await lifetime.CancelAsync(); }
   }
   private ObjectResult Failure(LocalActionException exception)
   {

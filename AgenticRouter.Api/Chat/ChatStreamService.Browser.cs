@@ -15,9 +15,23 @@ public sealed partial class ChatStreamService
   {
     public BrowserActionResult? Result { get; set; }
     public LocalActionException? Failure { get; set; }
+    public AgentBrowserView? RecoveryObservation { get; set; }
+    public string? RecoveryObservationError { get; set; }
     public bool Succeeded => Result is not null && Failure is null;
+    public string Status => Succeeded ? "completed" : Failure?.Stage == "browser-action-timeout" ? "failed" : "rejected";
+    public string? FailureEffectState => Failure?.Stage == "browser-action-timeout" ? HostActionEffectStates.Unknown : null;
+    public string FailureSummary => $"{Failure!.Stage}: {Failure.Message}";
     public string Output => Failure is null ? JsonSerializer.Serialize(Result, new JsonSerializerOptions(JsonSerializerDefaults.Web))
-      : $"{Failure.Stage}: {Failure.Message}";
+      : RecoveryObservation is null ? FailureSummary + (RecoveryObservationError is null ? "" : $" Observation unavailable: {RecoveryObservationError}.")
+      : JsonSerializer.Serialize(new
+      {
+        error = Failure.Stage,
+        message = Failure.Message,
+        effectState = FailureEffectState ?? HostActionEffectStates.None,
+        observation = RecoveryObservation,
+        guidance = "Use this refreshed observation and its revision. Resolve any active page dialog before interacting with the background. Inspect the action's effect before retrying; choose an available action instead of repeating the rejected request unchanged."
+      },
+        new JsonSerializerOptions(JsonSerializerDefaults.Web));
   }
 
   private async IAsyncEnumerable<ChatStreamEvent> StreamBrowserActionAsync(ChatRequest request, JsonElement arguments,
@@ -34,7 +48,8 @@ public sealed partial class ChatStreamService
     if (plan is null)
     {
       _executionSession?.RecordToolFailure();
-      yield return Event(requestId, "browser.action-rejected", result.Output, stopwatch, model, intention);
+      yield return Event(requestId, "browser.action-rejected", result.FailureSummary, stopwatch, model, intention);
+      await foreach (var item in StreamBrowserRecoveryObservationAsync(request, requestId, model, intention, stopwatch, result, cancellationToken)) yield return item;
       yield break;
     }
     var action = plan.Action;
@@ -67,7 +82,7 @@ public sealed partial class ChatStreamService
     yield return Activity("action.executing", "executing");
     try
     {
-      result.Result = await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), plan.Command, cancellationToken);
+      result.Result = await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), plan.Command, cancellationToken, agentInteraction: true);
     }
     catch (LocalActionException exception) { result.Failure = exception; }
     if (result.Succeeded)
@@ -84,7 +99,28 @@ public sealed partial class ChatStreamService
     {
       _executionSession?.RecordToolFailure();
       _executionSession?.RecordAction(action, "failed", result.Failure!.Message);
-      yield return Activity("action.failed", "failed", result.Output);
+      yield return Activity("action.failed", "failed", result.FailureSummary);
+      await foreach (var item in StreamBrowserRecoveryObservationAsync(request, requestId, model, intention, stopwatch, result, cancellationToken)) yield return item;
     }
+  }
+
+  private async IAsyncEnumerable<ChatStreamEvent> StreamBrowserRecoveryObservationAsync(ChatRequest request,
+    string requestId, string model, string? intention, Stopwatch stopwatch, BrowserToolResult result,
+    [EnumeratorCancellation] CancellationToken cancellationToken)
+  {
+    if (!HasBrowserTool || result.Failure?.Stage is not ("browser-action-timeout" or "browser-snapshot-stale" or "browser-reference-stale")) yield break;
+    yield return Event(requestId, "browser.recovery-observing", "Host refreshing the page observation after the unsuccessful interaction.", stopwatch, model, intention);
+    try
+    {
+      result.RecoveryObservation = (await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!,
+        ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), new BrowserCommand("snapshot"), cancellationToken)).View;
+    }
+    catch (LocalActionException exception) { result.RecoveryObservationError = exception.Stage; }
+    if (result.RecoveryObservation is { } view)
+      yield return Event(requestId, "browser.updated", "Host recovery observation updated; no interaction was retried.", stopwatch, model, intention) with
+      {
+        ToolWindow = new ToolWindowOutput("agent-browser", "Host observation after a rejected interaction.", view.Revision, Browser: view)
+      };
+    else yield return Event(requestId, "browser.recovery-unavailable", $"Host observation unavailable: {result.RecoveryObservationError}.", stopwatch, model, intention);
   }
 }

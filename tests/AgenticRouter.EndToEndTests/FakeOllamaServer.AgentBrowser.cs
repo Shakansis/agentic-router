@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AgenticRouter.EndToEndTests;
 
@@ -65,6 +66,39 @@ internal sealed partial class FakeOllamaServer
     {
       await WriteStreamingToolResponseAsync(response, model, "Request the browser capability.", null,
         new[] { new { id = "browser-schema", function = new { name = "request_toolset", arguments = new { tools = new[] { "browser_action" }, reason = "Interact with the attached browser." } } } }, 0, token);
+      return;
+    }
+    if (prompt.Contains("modal recovery", StringComparison.Ordinal))
+    {
+      JsonObject? observed = null;
+      foreach (var message in messages.Reverse().Where(message => message.Role == "tool"))
+      {
+        try
+        {
+          var raw = message.Content;
+          var outputIndex = raw.IndexOf("\nOutput:\n", StringComparison.Ordinal);
+          if (outputIndex >= 0) raw = raw[(outputIndex + "\nOutput:\n".Length)..];
+          var result = JsonNode.Parse(raw);
+          if (result?["output"]?.GetValue<string>() is { } output) result = JsonNode.Parse(output);
+          if (result?["facts"] is JsonArray facts)
+            result = JsonNode.Parse(facts.First(item => item?["name"]?.GetValue<string>() == "message")!["value"]!.GetValue<string>());
+          observed = (result?["observation"] ?? result?["view"]) as JsonObject;
+          if (observed is not null) break;
+        }
+        catch (JsonException) { }
+      }
+      var dom = observed?["dom"]?.GetValue<string>() ?? view.GetProperty("Dom").GetString()!;
+      if (dom.Contains("Counter: 1", StringComparison.Ordinal))
+      {
+        await WriteStreamingToolResponseAsync(response, model, "Agent browser fixture finished from Host evidence.", null, null, 0, token);
+        return;
+      }
+      var observedElements = observed?["elements"]?.AsArray() ?? JsonNode.Parse(view.GetProperty("Elements").GetRawText())!.AsArray();
+      var close = observedElements.FirstOrDefault(item => (item?["name"] ?? item?["Name"])?.GetValue<string>() == "Close reader");
+      var element = close ?? observedElements.First(item => (item?["name"] ?? item?["Name"])?.GetValue<string>() == "Increment");
+      await WriteStreamingToolResponseAsync(response, model, close is null ? "Click the available button." : "Close the active reader before using the background.", null,
+        new[] { new { id = $"modal-{messages.Count}", function = new { name = "browser_action", arguments = new
+        { action = "click", revision = observed?["revision"]?.GetValue<int>() ?? view.GetProperty("Revision").GetInt32(), @ref = (element!["ref"] ?? element["Ref"])!.GetValue<string>() } } } }, 0, token);
       return;
     }
     var browserTarget = messages.Any(message => message.Role == "user" && message.Content.Contains("browser target", StringComparison.Ordinal));
