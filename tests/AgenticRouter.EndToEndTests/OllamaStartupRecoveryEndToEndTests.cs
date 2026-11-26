@@ -257,6 +257,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
       {
         Content = JsonContent.Create(new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           model = "beta:code",
           message = "Report runtime configuration without modifying files.",
           interactionMode = "chat",

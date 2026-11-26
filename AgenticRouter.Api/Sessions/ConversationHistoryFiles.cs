@@ -34,7 +34,7 @@ public sealed record HistoryRewindResult(ConversationSessionRecord? Session, str
   string Mode, IReadOnlyList<ChatImageAttachment> Images, int MessageIndex, string BrowserSessionId);
 public sealed record HostFileOperationRequest(string OperationId, string WindowId);
 public sealed record HistoryOpenFileRequest(string FileId);
-public sealed record HistoryGitDecision(string WindowId, string Choice);
+public sealed record HistoryGitDecision(string WindowId, string Choice, string WorkspaceId);
 
 public sealed class ConversationHistoryFiles(
   HistoryContentStore content, IWorkspaceProfileService profiles, IPersistentSessionStore sessions,
@@ -161,7 +161,7 @@ public sealed class ConversationHistoryFiles(
 
   public async Task<object> GitDecisionAsync(HistoryGitDecision request, CancellationToken token)
   {
-    var workspace = await ActiveAsync(token);
+    var workspace = await profiles.ResolveTargetAsync(request.WorkspaceId, token);
     HistoryContentStore.RequireId(request.WindowId);
     var overview = await git.GetWorkspaceOverviewAsync(workspace.Id, workspace.Path, [], token);
     if (request.Choice == "context-only")

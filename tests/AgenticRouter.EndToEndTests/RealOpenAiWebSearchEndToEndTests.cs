@@ -45,7 +45,7 @@ public sealed class RealOpenAiWebSearchEndToEndTests : PageTest
     await Page.Locator("#thinking-selector").SelectOptionAsync("high");
     var window = await Page.EvaluateAsync<string>("historyWindowId");
     using (var consent = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision",
-      new { windowId = window, choice = "context-only" })) consent.EnsureSuccessStatusCode();
+      new { workspaceId = await Page.EvaluateAsync<string>("activeWorkspaceProfile().id"), windowId = window, choice = "context-only" })) consent.EnsureSuccessStatusCode();
     await Page.Locator("#message-input").FillAsync("Use read_file to read validation-marker.txt, then report the exact marker. Read only. Do not search the web.");
     var response = await Page.RunAndWaitForResponseAsync(() => Page.Locator("#send-button").ClickAsync(),
       result => result.Url.EndsWith("/api/chat/stream", StringComparison.Ordinal), new() { Timeout = 120_000 });

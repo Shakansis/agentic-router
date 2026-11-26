@@ -98,7 +98,7 @@ public sealed class RealNativeMultiToolBenchmarkEndToEndTests : PageTest
             ? "Emit at most ONE tool call per response. Wait for each result before issuing the next call."
             : "Group independent inspections in the SAME response, up to four tool calls. Wait for earlier results when needed to determine the next arguments.");
         var window = await Page.EvaluateAsync<string>("historyWindowId");
-        using var consent = await client.PostAsJsonAsync("api/history-files/git-decision", new { windowId = window, choice = "context-only" });
+        using var consent = await client.PostAsJsonAsync("api/history-files/git-decision", new { workspaceId = await Page.EvaluateAsync<string>("activeWorkspaceProfile().id"), windowId = window, choice = "context-only" });
         consent.EnsureSuccessStatusCode();
         var responseTask = Page.WaitForResponseAsync(response => response.Url.EndsWith("/api/chat/stream", StringComparison.Ordinal), new() { Timeout = turnTimeout });
         var elapsed = Stopwatch.StartNew();

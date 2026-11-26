@@ -204,6 +204,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
           message,
           autoModelHarness ? "auto" : "alpha:latest",
           [],
+          await ActiveWorkspaceIdAsync(),
           "execute",
           autoModelHarness ? "auto-model-harness" : HarnessIds.Native,
           "auto",
@@ -7211,6 +7212,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
         }
         """, new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message,
         history,
         browserSessionId,

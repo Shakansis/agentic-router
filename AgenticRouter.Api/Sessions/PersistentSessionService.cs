@@ -32,6 +32,8 @@ public interface IPersistentSessionService
     CancellationToken cancellationToken
   );
 
+  Task EnsureSessionIdAvailableAsync(string activeWorkspaceId, string sessionId, CancellationToken cancellationToken);
+
   Task<ConversationSessionRecord?> BeginTurnAsync(
     string? sessionId,
     string turnId,
@@ -1450,6 +1452,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
         snapshot,
         browserSessionId,
         active.Path,
+        active.Id,
         settings.Execution
       );
       reviews = MergeReview(
@@ -1764,12 +1767,15 @@ public sealed class PersistentSessionService : IPersistentSessionService
     );
   }
 
-  private async Task EnsureSessionIdAvailableAsync(
+  public async Task EnsureSessionIdAvailableAsync(
     string activeWorkspaceId,
     string sessionId,
     CancellationToken cancellationToken
   )
   {
+    if (_chatRuns.BelongsToAnotherWorkspace(sessionId, activeWorkspaceId))
+      throw new WorkspaceProfileException("duplicate-session-id", "session-persistence",
+        "The conversation identifier is already used by another workspace.", false);
     var profiles = await _profiles.GetAllAsync(
       cancellationToken
     );
@@ -1782,11 +1788,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
       )
     ))
     {
-      if (await _store.ReadAsync(
-        profile.Id,
-        sessionId,
-        cancellationToken
-      ) is not null)
+      if (_store.Contains(profile.Id, sessionId))
       {
         throw new WorkspaceProfileException(
           "duplicate-session-id",

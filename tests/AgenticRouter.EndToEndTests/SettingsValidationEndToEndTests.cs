@@ -8,6 +8,30 @@ namespace AgenticRouter.EndToEndTests;
 public sealed class SettingsValidationEndToEndTests : ChatEndToEndTestBase<SettingsValidationEndToEndTests>
 {
   [TestMethod]
+  public async Task ChatTimeLimitsAreValidatedAtomicallyAndPersistThroughTheSettingsUi()
+  {
+    await Page.GotoAsync("/");
+    await OpenSettingsAsync();
+    await Page.Locator("[data-settings-target=harnesses]").ClickAsync();
+    await Expect(Page.Locator("#chat-conclusion-after-seconds")).ToHaveValueAsync("300");
+    await Expect(Page.Locator("#chat-response-timeout-seconds")).ToHaveValueAsync("600");
+    var before = await _environment.HttpClient.GetStringAsync("api/settings");
+    await Page.Locator("#chat-conclusion-after-seconds").FillAsync("900");
+    await Page.Locator("#save-settings").ClickAsync();
+    await Expect(Page.Locator("[data-settings-error-field='runtime.chatResponseTimeoutSeconds']")).ToBeVisibleAsync();
+    Assert.AreEqual(before, await _environment.HttpClient.GetStringAsync("api/settings"));
+    await Page.Locator("#chat-conclusion-after-seconds").FillAsync("480");
+    await Page.Locator("#chat-response-timeout-seconds").FillAsync("900");
+    await Page.Locator("#save-settings").ClickAsync();
+    await Page.WaitForFunctionAsync("state.settings.runtime.chatConclusionAfterSeconds === 480 && state.settings.runtime.chatResponseTimeoutSeconds === 900");
+    await Page.ReloadAsync();
+    await OpenSettingsAsync();
+    await Page.Locator("[data-settings-target=harnesses]").ClickAsync();
+    await Expect(Page.Locator("#chat-conclusion-after-seconds")).ToHaveValueAsync("480");
+    await Expect(Page.Locator("#chat-response-timeout-seconds")).ToHaveValueAsync("900");
+  }
+
+  [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task ErrorLinksSelectTheExactProfileFocusItsFieldAndPreserveDrafts()
   {

@@ -7,6 +7,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace AgenticRouter.Api.Controllers;
 
 public sealed record BrowserOwnerRequest(string BrowserSessionId);
+public sealed record BrowserViewportRequest(string BrowserSessionId, int Width, int Height);
 public sealed record BrowserUserActionRequest(string BrowserSessionId, JsonElement Command);
 
 [ApiController]
@@ -34,6 +35,12 @@ public sealed class AgentBrowserController(AgentBrowserService browser, ILogger<
       var plan = await browser.PrepareAsync(id, request.BrowserSessionId, request.Command, token);
       return Ok(await browser.ExecuteAsync(id, request.BrowserSessionId, plan.Command, token));
     }
+    catch (LocalActionException exception) { return Failure(exception); }
+  }
+  [HttpPut("{id}/viewport")]
+  public async Task<ActionResult<AgentBrowserView>> Resize(string id, BrowserViewportRequest request, CancellationToken token)
+  {
+    try { return Ok(await browser.ResizeAsync(id, request.BrowserSessionId, request.Width, request.Height, token)); }
     catch (LocalActionException exception) { return Failure(exception); }
   }
   [HttpGet("{id}/screenshot")]

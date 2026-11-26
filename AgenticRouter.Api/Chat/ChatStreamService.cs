@@ -32,7 +32,6 @@ public sealed partial class ChatStreamService
 {
   private const string GeneralChat = "general-chat";
   private const int MaximumToolsetRequestsPerTurn = 4;
-  private const int MaximumChatReadToolCalls = 8;
   private static readonly TimeSpan ExtremeInactivityCeiling = TimeSpan.FromHours(12);
   private const string ChatReadOnlyWorkspaceMarker =
     "CHAT_READ_ONLY_WORKSPACE_V1";
@@ -105,6 +104,7 @@ public sealed partial class ChatStreamService
   private Action<ExecutionInferenceMetrics>? _chatInferenceObserver;
   public ChatTurnSummary? CurrentChatSummary { get; private set; }
   private Action<InferenceProgressView>? _inferenceProgressObserver;
+  private HostChatResponseBudget? _chatResponseBudget;
   private Func<bool, CancellationToken, Task<bool>>? _requestProviderRetry;
   private ExecutionSession? _executionSession;
   private ExecutionContextRecoveryBudget? _contextRecoveryBudget;
@@ -308,6 +308,9 @@ public sealed partial class ChatStreamService
     var warningAfter = TimeSpan.FromSeconds(
       settings.Runtime.GenerationTimeoutSeconds
     );
+    _chatResponseBudget = request.InteractionMode == "chat"
+      ? new HostChatResponseBudget(settings.Runtime.ChatConclusionAfterSeconds, settings.Runtime.ChatResponseTimeoutSeconds)
+      : null;
     using var requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(
       cancellationToken
     );
@@ -406,6 +409,7 @@ public sealed partial class ChatStreamService
       var usageWorkspace = runPreflight is null
         ? await _workspaceProfiles.GetActiveDataAsync(cancellationToken)
         : null;
+      if (usageWorkspace is not null) settings = usageWorkspace.ApplyTo(settings);
       _usageWorkspaceId = runPreflight?.WorkspaceId ?? usageWorkspace?.Id;
       _usageConversationId = request.ConversationSessionId;
       _usageTurnId = requestId;
@@ -1093,6 +1097,7 @@ public sealed partial class ChatStreamService
           request.Message,
           request.ApprovalPolicy,
           workspace.Path,
+          request.WorkspaceId,
           selectedModel,
           selectedModel,
           "resolving",
@@ -1132,9 +1137,9 @@ public sealed partial class ChatStreamService
         _executionSession.ApplyInstructions(
           rootInstructions
         );
-        var activeValidationProfile = runPreflight?.ValidationProfile
-          ?? usageWorkspace?.ValidationProfile
-          ?? settings.ValidationProfile;
+        var activeValidationProfile = runPreflight is null
+          ? usageWorkspace?.ValidationProfile
+          : runPreflight.ValidationProfile;
         _executionSession.SelectValidationProfile(
           activeValidationProfile
         );
@@ -6262,8 +6267,15 @@ public sealed partial class ChatStreamService
             code: browserResult.Failure?.Stage ?? "BROWSER_OBSERVED", effectVerified: browserResult.Result?.EffectVerified == true, retryUnchanged: false, effectState: browserResult.FailureEffectState);
           progress.Messages.Add(new ChatMessage("user", HostActionResultAdapter.LegacyCompatibleMessage(
             proposal.Tool, browserResult.Status, browserControl)));
-          if (browserResult.Succeeded) planningFailures = 0;
-          continue;
+          if (browserResult.Succeeded)
+          {
+            planningFailures = 0;
+            noProgressAttempts = 0;
+            _executionSession?.ResetPlanningFailures();
+          }
+          // This was an executed Host action, not another planning proposal.
+          toolsetHandled = true;
+          break;
         }
 
         if (proposal.Tool == ToolWindowTurn.ToolName)
@@ -7921,6 +7933,7 @@ public sealed partial class ChatStreamService
     var criticalDelay = Task.Delay(criticalAfter, activityLifetime.Token);
     var heartbeatDelay = Task.Delay(heartbeatInterval, activityLifetime.Token);
     var safetyDelay = Task.Delay(ExtremeInactivityCeiling, activityLifetime.Token);
+    var chatBudgetDelay = Task.Delay(_chatResponseBudget?.UntilNextTransition ?? Timeout.InfiniteTimeSpan, requestLifetime.Token);
 
     await using var enumerator = source.GetAsyncEnumerator(requestLifetime.Token);
     Task<bool>? moveNext = null;
@@ -7929,7 +7942,7 @@ public sealed partial class ChatStreamService
       moveNext = enumerator.MoveNextAsync().AsTask();
       while (true)
       {
-        var candidates = new List<Task> { recoveryReady, moveNext, heartbeatDelay, safetyDelay, progressReady };
+        var candidates = new List<Task> { recoveryReady, chatBudgetDelay, moveNext, heartbeatDelay, safetyDelay, progressReady };
         if (pendingSteering is not null) candidates.Insert(0, pendingSteering);
         if (!warningSent)
         {
@@ -7940,10 +7953,34 @@ public sealed partial class ChatStreamService
           candidates.Add(criticalDelay);
         }
         var completed = await Task.WhenAny(candidates);
+        if (completed == chatBudgetDelay && !cancellationToken.IsCancellationRequested && _chatResponseBudget is { } chatBudget)
+        {
+          if (chatBudget.Expired)
+          {
+            requestLifetime.Cancel();
+            throw new ChatStageException("chat-response-deadline",
+              "The Chat time limit was reached. The available answer and recorded activity have been preserved; unfinished work was stopped.",
+              $"The configured Chat active-time deadline was reached after {chatBudget.ElapsedMilliseconds} ms.",
+              selectedModel, null, 504, true);
+          }
+          if (chatBudget.ConclusionRequested && !chatBudget.ConclusionAnnounced)
+          {
+            chatBudget.ConclusionAnnounced = true;
+            yield return Event(requestId, "chat.conclusion-requested",
+              "The Host requested a final answer from the evidence collected so far. The current call may finish; no further Host tools will start.",
+              stopwatch, selectedModel);
+          }
+          chatBudgetDelay = Task.Delay(chatBudget.UntilNextTransition, requestLifetime.Token);
+          continue;
+        }
         if (completed == recoveryReady)
         {
           if (await recoveryReady && recoveryEvents.Reader.TryRead(out var recoveryEvent))
+          {
+            if (_chatResponseBudget?.Observe(recoveryEvent.Type) == true)
+              chatBudgetDelay = Task.Delay(_chatResponseBudget.UntilNextTransition, requestLifetime.Token);
             yield return recoveryEvent;
+          }
           recoveryReady = recoveryEvents.Reader.WaitToReadAsync(requestLifetime.Token).AsTask();
           continue;
         }
@@ -8064,6 +8101,8 @@ public sealed partial class ChatStreamService
           yield break;
         }
         var streamEvent = enumerator.Current;
+        if (_chatResponseBudget?.Observe(streamEvent.Type) == true)
+          chatBudgetDelay = Task.Delay(_chatResponseBudget.UntilNextTransition, requestLifetime.Token);
         selectedModel = streamEvent.SelectedModel ?? selectedModel;
         const string harnessPrefix = "harness.";
         const string harnessSuffix = "-selected";
@@ -8646,9 +8685,14 @@ public sealed partial class ChatStreamService
 
     var completionRequired = false;
     var protocolRepairAttempted = false;
-    var maximumAttempts = MaximumChatReadToolCalls + 2;
-    for (var attempt = 1; attempt <= maximumAttempts; attempt++)
+    for (var attempt = 1; ; attempt++)
     {
+      cancellationToken.ThrowIfCancellationRequested();
+      if (!completionRequired && _chatResponseBudget?.ConclusionRequested == true)
+      {
+        toolMessages.Add(new OllamaToolMessage("system", HostChatResponseBudget.ConclusionInstruction));
+        completionRequired = true;
+      }
       var bufferedContent = new StringBuilder();
       var streamed = Channel.CreateUnbounded<ChatReadStreamDelta>(
         new UnboundedChannelOptions
@@ -8699,7 +8743,7 @@ public sealed partial class ChatStreamService
               ),
               false,
               generationProfile: options.EffectiveGenerationProfile,
-              options: options
+              options: completionRequired ? options with { WebSearchEnabled = false } : options
             ),
             null
           );
@@ -8857,7 +8901,7 @@ public sealed partial class ChatStreamService
       {
         progress.Failure = new LocalActionException(
           "chat-read-finalization",
-          "The selected model requested another workspace tool after the Host closed the bounded Chat read phase."
+          "The selected model requested another tool after the Host requested a final Chat answer."
         );
         yield break;
       }
@@ -8917,7 +8961,6 @@ public sealed partial class ChatStreamService
                 + "using only the evidence already returned, and state any remaining evidence limitation."
             ));
             completionRequired = true;
-            maximumAttempts = Math.Max(maximumAttempts, attempt + 1);
             yield return Event(
               requestId,
               "chat.read-only-empty-response-finalization",
@@ -9004,19 +9047,22 @@ public sealed partial class ChatStreamService
         )
       );
 
+      if (_chatResponseBudget?.ConclusionRequested == true)
+      {
+        foreach (var pendingCall in turn.ToolCalls)
+          toolMessages.Add(_toolingProtocol.CreateToolResultMessage(toolingProfile,
+            new CanonicalToolResult(pendingCall.CallId, pendingCall.Name, "rejected",
+              HostChatResponseBudget.ConclusionInstruction, false, false)));
+        toolMessages.Add(new OllamaToolMessage("system", HostChatResponseBudget.ConclusionInstruction));
+        completionRequired = true;
+        continue;
+      }
+
       if (call.Name == AgenticRouter.Api.Browser.AgentBrowserService.ToolName && HasBrowserTool)
       {
         var browserResult = new BrowserToolResult();
-        if (attempt > MaximumChatReadToolCalls)
-        {
-          browserResult.Failure = new LocalActionException("browser-turn-budget", "The Chat tool budget was reached. Complete from observed evidence or state the remaining work.");
-          completionRequired = true;
-        }
-        else
-        {
-          await foreach (var item in StreamBrowserActionAsync(request, call.Arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
-            yield return item;
-        }
+        await foreach (var item in StreamBrowserActionAsync(request, call.Arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
+          yield return item;
         toolMessages.Add(_toolingProtocol.CreateToolResultMessage(toolingProfile,
           new CanonicalToolResult(call.CallId, call.Name, browserResult.Status,
             browserResult.Output, browserResult.Succeeded, browserResult.Result?.EffectVerified == true)));
@@ -9059,34 +9105,6 @@ public sealed partial class ChatStreamService
             requestId,
             "web.search-unavailable",
             unavailable,
-            stopwatch,
-            model,
-            intention
-          );
-          continue;
-        }
-
-        if (attempt > MaximumChatReadToolCalls)
-        {
-          const string budget = "The bounded Chat read/search tool budget was reached. Complete from the evidence already returned.";
-          toolMessages.Add(
-            _toolingProtocol.CreateToolResultMessage(
-              toolingProfile,
-              new CanonicalToolResult(
-                call.CallId,
-                call.Name,
-                "rejected",
-                budget,
-                false,
-                false
-              )
-            )
-          );
-          completionRequired = true;
-          yield return Event(
-            requestId,
-            "chat.read-only-budget-reached",
-            budget,
             stopwatch,
             model,
             intention
@@ -9257,35 +9275,6 @@ public sealed partial class ChatStreamService
         continue;
       }
 
-      if (attempt > MaximumChatReadToolCalls)
-      {
-        var budgetMessage = $"The Host read limit of {MaximumChatReadToolCalls} workspace tool calls was reached. "
-          + "No more workspace tools are available in this turn. Complete the user-facing answer now using only the evidence already returned, and state any remaining evidence limitation.";
-        toolMessages.Add(
-          _toolingProtocol.CreateToolResultMessage(
-            toolingProfile,
-            new CanonicalToolResult(
-              call.CallId,
-              call.Name,
-              "rejected",
-              budgetMessage,
-              false,
-              false
-            )
-          )
-        );
-        completionRequired = true;
-        yield return Event(
-          requestId,
-          "chat.workspace-read-budget-reached",
-          $"Chat reached the bounded read limit of {MaximumChatReadToolCalls}; read tools were closed and final response synthesis was requested.",
-          stopwatch,
-          model,
-          intention
-        );
-        continue;
-      }
-
       var action = validation.Action;
       var readContextFit = _fileReads.FitContextForRead(toolMessages, toolDefinitions, readContextLimit, readOutputReserve);
       if (readContextFit.Compacted)
@@ -9356,14 +9345,6 @@ public sealed partial class ChatStreamService
       };
     }
 
-    progress.Failure ??= new LocalActionException(
-      completionRequired
-        ? "chat-read-finalization"
-        : "chat-read-budget",
-      completionRequired
-        ? "The selected model did not return a final Chat response after the bounded workspace read phase closed."
-        : $"Chat exhausted the bounded read budget of {MaximumChatReadToolCalls} tool calls."
-    );
   }
 
   private async IAsyncEnumerable<ChatStreamEvent> StreamAttemptAsync(
@@ -9379,6 +9360,11 @@ public sealed partial class ChatStreamService
     [EnumeratorCancellation] CancellationToken cancellationToken
   )
   {
+    if (_chatResponseBudget?.ConclusionRequested == true)
+    {
+      messages = messages.Append(new ChatMessage("system", HostChatResponseBudget.ConclusionInstruction)).ToArray();
+      options = options with { WebSearchEnabled = false };
+    }
     long liveOutputCharacters = 0;
     long lastLiveOutputTokens = 0;
     var lastLiveContextUpdate = TimeSpan.MinValue;

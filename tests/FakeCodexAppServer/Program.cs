@@ -631,13 +631,43 @@ async Task RunTurnAsync(
       var endpoint = Environment.GetEnvironmentVariable("CODEX_OSS_BASE_URL");
       var path = currentRequest.Contains("cloud wrong path", StringComparison.Ordinal) ? "/models" : "/responses";
       var selected = currentRequest.Contains("cloud wrong model", StringComparison.Ordinal) ? "gpt-unselected" : model;
-      using var response = await http.PostAsJsonAsync(endpoint + path, new
+      var streamingFixture = currentRequest.Contains("cloud transport fixture streaming", StringComparison.Ordinal);
+      using var cloudRequest = new HttpRequestMessage(HttpMethod.Post, endpoint + path)
       {
-        model = selected,
-        input = new[] { new { role = "user", content = currentRequest } },
-        stream = false
-      }, cancellationToken);
-      var answer = await response.Content.ReadAsStringAsync(cancellationToken);
+        Content = JsonContent.Create(new
+        {
+          model = selected,
+          input = new[] { new { role = "user", content = currentRequest } },
+          stream = streamingFixture
+        })
+      };
+      using var response = await http.SendAsync(cloudRequest, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+      var answer = "";
+      if (streamingFixture)
+      {
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellationToken));
+        while (await reader.ReadLineAsync(cancellationToken) is { } line)
+        {
+          if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
+          using var frame = JsonDocument.Parse(line[6..]);
+          if (frame.RootElement.GetProperty("type").GetString() == "response.completed")
+          {
+            answer = "final provider response observed";
+            break;
+          }
+          if (currentRequest.Contains("cancel before completion", StringComparison.Ordinal))
+          {
+            await SendAsync(new
+            {
+              method = "item/agentMessage/delta",
+              @params = new
+              { threadId, turnId, itemId = "cloud-partial", delta = "Partial cloud response; waiting for cancellation." }
+            });
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+          }
+        }
+      }
+      else answer = await response.Content.ReadAsStringAsync(cancellationToken);
       await File.WriteAllTextAsync(Path.Combine(codexHome!, "fake-cloud-transport.json"),
         JsonSerializer.Serialize(new
         {
@@ -683,14 +713,14 @@ async Task RunTurnAsync(
       var succeeded = recovering && !input.Contains("always fail", StringComparison.Ordinal);
       using var response = await http.PostAsJsonAsync(
         Environment.GetEnvironmentVariable("CODEX_OSS_BASE_URL") + "/" + protocol,
-        new { model, fixture = input, call = succeeded ? 1 : 0 }, cancellationToken);
+        InferenceFixture.Request(model, input, succeeded ? 1 : 0, protocol), cancellationToken);
       response.EnsureSuccessStatusCode();
       await response.Content.ReadAsStringAsync(cancellationToken);
       if (!recovering && input.Contains("native recovery", StringComparison.Ordinal))
       {
         using var continued = await http.PostAsJsonAsync(
           Environment.GetEnvironmentVariable("CODEX_OSS_BASE_URL") + "/" + protocol,
-          new { model, fixture = input, call = 1 }, cancellationToken);
+          InferenceFixture.Request(model, input, 1, protocol), cancellationToken);
         continued.EnsureSuccessStatusCode();
         await continued.Content.ReadAsStringAsync(cancellationToken);
         succeeded = true;
@@ -857,13 +887,8 @@ async Task RunTurnAsync(
         using var request = new HttpRequestMessage(HttpMethod.Post,
           Environment.GetEnvironmentVariable("CODEX_OSS_BASE_URL") + "/" + protocol)
         {
-          Content = new StringContent(JsonSerializer.Serialize(new
-          {
-            model = "alpha:latest",
-            fixture = currentRequest,
-            prompt = currentRequest.Contains("large input", StringComparison.Ordinal) ? new string('a', 60_000) : "probe",
-            call
-          }), System.Text.Encoding.UTF8, "application/json")
+          Content = JsonContent.Create(InferenceFixture.Request("alpha:latest", currentRequest, call, protocol,
+            currentRequest.Contains("large input", StringComparison.Ordinal) ? new string('a', 60_000) : null))
         };
         using var response = await http.SendAsync(request, cancellationToken);
         if (!allRejected && (!rejected || call < 2)) response.EnsureSuccessStatusCode();

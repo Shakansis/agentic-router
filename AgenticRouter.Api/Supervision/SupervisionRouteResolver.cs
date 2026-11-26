@@ -164,9 +164,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       );
     }
 
-    var settings = await _settings.GetAsync(
-      cancellationToken
-    );
+    var settings = active.ApplyTo(await _settings.GetAsync(cancellationToken));
     if (!Uri.TryCreate(
       settings.OllamaUrl,
       UriKind.Absolute,
@@ -207,7 +205,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     if (useAutoModel)
     {
       var routing = _intentionRouter.Route(
-        new ChatRequest(objective, "auto", [], InteractionMode: "execute", Specialist: request.Specialist)
+        new ChatRequest(objective, "auto", [], request.WorkspaceId, InteractionMode: "execute", Specialist: request.Specialist)
       );
       var resolution = _modelResolver.Resolve(
         settings,
@@ -336,12 +334,6 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       conversationSessionId,
       "conversation session"
     );
-    var canonicalWorkspace = Path.GetFullPath(
-      active.Path
-    ).TrimEnd(
-      Path.DirectorySeparatorChar,
-      Path.AltDirectorySeparatorChar
-    );
     ModelGpuAffinityResolution workerGpu;
     ModelGpuAffinityResolution supervisorGpu;
     try
@@ -404,11 +396,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         NormalizeEndpoint(
           workerEndpoint
         ),
-        SupervisionRequestPolicy.Hash(
-          OperatingSystem.IsWindows()
-            ? canonicalWorkspace.ToUpperInvariant()
-            : canonicalWorkspace
-        ),
+        SupervisionRequestPolicy.WorkspacePathHash(active.Path),
         workerGpu.GpuSelection,
         workerGpu.DeviceId,
         workerGpu.DeviceName,
@@ -484,17 +472,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         );
       }
 
-      var canonicalWorkspace = Path.GetFullPath(
-        active.Path
-      ).TrimEnd(
-        Path.DirectorySeparatorChar,
-        Path.AltDirectorySeparatorChar
-      );
-      var pathHash = SupervisionRequestPolicy.Hash(
-        OperatingSystem.IsWindows()
-          ? canonicalWorkspace.ToUpperInvariant()
-          : canonicalWorkspace
-      );
+      var pathHash = SupervisionRequestPolicy.WorkspacePathHash(active.Path);
       if (!string.Equals(
         pathHash,
         checkpoint.Route.WorkspacePathSha256,

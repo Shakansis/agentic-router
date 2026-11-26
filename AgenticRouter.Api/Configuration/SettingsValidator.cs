@@ -168,6 +168,10 @@ public sealed class SettingsValidator : ISettingsValidator
       1,
       1_800
     );
+    ValidateInterval(errors, "runtime.chatConclusionAfterSeconds", settings.Runtime.ChatConclusionAfterSeconds, 1, int.MaxValue);
+    ValidateInterval(errors, "runtime.chatResponseTimeoutSeconds", settings.Runtime.ChatResponseTimeoutSeconds, 1, int.MaxValue);
+    if (settings.Runtime.ChatConclusionAfterSeconds >= settings.Runtime.ChatResponseTimeoutSeconds)
+      AddError(errors, "runtime.chatResponseTimeoutSeconds", "Chat response timeout must be greater than the conclusion threshold.");
     ValidateOllamaRuntime(
       errors,
       settings.OllamaRuntime

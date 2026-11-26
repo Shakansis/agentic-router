@@ -131,6 +131,7 @@ public sealed class InferenceProfileExecutionEndToEndTests : ChatEndToEndTestBas
       })).text()
       """, new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message,
       model,
       interactionMode = mode,

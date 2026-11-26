@@ -13,6 +13,25 @@ public sealed partial class AgentBrowserService
 {
   public void ValidateDisplaySession(string id, string owner) => _ = Require(id, owner);
 
+  public async Task<AgentBrowserView> ResizeAsync(string id, string owner, int width, int height, CancellationToken token)
+  {
+    if (width is < 1 or > 4096 || height is < 1 or > 4096)
+      throw Failure("browser-viewport-invalid", "Browser viewport dimensions must be between 1 and 4096 pixels.");
+    var session = Require(id, owner);
+    await session.Gate.WaitAsync(token);
+    try
+    {
+      _ = Require(id, owner);
+      if (session.Page!.ViewportSize is { } current && current.Width == width && current.Height == height)
+        return session.View!;
+      await session.Page.SetViewportSizeAsync(width, height).WaitAsync(token);
+      return await ObserveAsync(session, token);
+    }
+    catch (PlaywrightException exception)
+    { throw new LocalActionException("browser-resize-failed", "The browser viewport could not be resized. Refresh the view.", exception); }
+    finally { session.Gate.Release(); }
+  }
+
   public async IAsyncEnumerable<BrowserDisplayFrame> StreamDisplayAsync(string id, string owner,
     [EnumeratorCancellation] CancellationToken cancellationToken)
   {
@@ -91,7 +110,7 @@ public sealed partial class AgentBrowserService
     try
     {
       await display.SendAsync("Page.startScreencast", new Dictionary<string, object>
-      { ["format"] = "jpeg", ["quality"] = 75, ["maxWidth"] = 1280, ["maxHeight"] = 800, ["everyNthFrame"] = 2 })
+      { ["format"] = "jpeg", ["quality"] = 75, ["everyNthFrame"] = 2 })
         .WaitAsync(TimeSpan.FromSeconds(5), token);
     }
     catch (Exception exception) when (exception is PlaywrightException or TimeoutException)

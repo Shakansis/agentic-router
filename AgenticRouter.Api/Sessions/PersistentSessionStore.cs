@@ -26,6 +26,8 @@ public interface IPersistentSessionStore
     CancellationToken cancellationToken
   );
 
+  bool Contains(string workspaceId, string sessionId);
+
   Task<ConversationSessionRecord?> ReadAsync(
     string workspaceId,
     string sessionId,
@@ -321,6 +323,14 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
     }
 
     return sessions;
+  }
+
+  public bool Contains(string workspaceId, string sessionId)
+  {
+    ValidateId(workspaceId);
+    ValidateId(sessionId);
+    var path = SessionPath(workspaceId, sessionId);
+    return File.Exists(path) || File.Exists(path + ".gz");
   }
 
   public async Task<ConversationSessionRecord?> ReadAsync(

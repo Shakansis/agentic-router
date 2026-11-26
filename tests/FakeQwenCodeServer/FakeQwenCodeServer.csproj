@@ -10,5 +10,6 @@
 
   <ItemGroup>
     <Compile Include="../SupervisionSessionFixture.cs" Link="SupervisionSessionFixture.cs" />
+    <Compile Include="../InferenceFixture.cs" Link="InferenceFixture.cs" />
   </ItemGroup>
 </Project>

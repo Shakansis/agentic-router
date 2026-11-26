@@ -74,10 +74,10 @@ async function runHistoryFileOperation(path, payload) {
   } finally { stopped = true; clearTimeout(timer); }
 }
 
-async function ensureExecuteSnapshotDecision() {
+async function ensureExecuteSnapshotDecision(workspaceId) {
   const ready = await fetchJson("/api/history-files/git-decision", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ windowId: historyWindowId, choice: "inspect" })
+    body: JSON.stringify({ workspaceId, windowId: historyWindowId, choice: "inspect" })
   });
   if (ready.ready) return true;
   const dialog = document.querySelector("#snapshot-git-dialog");
@@ -92,7 +92,7 @@ async function ensureExecuteSnapshotDecision() {
   if (choice === "cancel") return false;
   const result = await fetchJson("/api/history-files/git-decision", {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ windowId: historyWindowId, choice })
+    body: JSON.stringify({ workspaceId, windowId: historyWindowId, choice })
   });
   if (!result.ready) throw new Error(result.diagnostic || "Git could not be prepared.");
   if (choice === "context-only") showToast("Context-only rollback saved for this project in this window. Closing or reloading resets this choice.", "success");

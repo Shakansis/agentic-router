@@ -65,8 +65,7 @@ public sealed class ValidationProfileService : IValidationProfileService
       cancellationToken
     );
     return new ValidationProfileState(
-      active?.ValidationProfile
-        ?? settings.ValidationProfile,
+      active is null ? settings.ValidationProfile : active.ValidationProfile,
       project.DetectedValidationProfile
     );
   }
@@ -137,8 +136,7 @@ public sealed class ValidationProfileService : IValidationProfileService
     var active = await _workspaceProfiles.GetActiveDataAsync(
       cancellationToken
     );
-    var profile = active?.ValidationProfile
-      ?? settings.ValidationProfile;
+    var profile = active is null ? settings.ValidationProfile : active.ValidationProfile;
     session.SelectValidationProfile(
       profile
     );

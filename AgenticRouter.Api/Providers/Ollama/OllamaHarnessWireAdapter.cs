@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Runtime.CompilerServices;
 using AgenticRouter.Api.Execution;
 using AgenticRouter.Api.Runtime;
 
@@ -217,7 +218,7 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
     _ => node.ToJsonString()
   };
 
-  public async Task ForwardAsync(Stream input, Stream output, Action<byte[]> observe, CancellationToken token)
+  public async Task ForwardAsync(Stream input, Stream output, Action<byte[], double> observe, Func<double> elapsedMilliseconds, CancellationToken token)
   {
     var id = "msg_" + Guid.NewGuid().ToString("N");
     var model = original["model"]?.GetValue<string>() ?? "";
@@ -285,14 +286,9 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
       { ["id"] = id, ["type"] = "message", ["role"] = "assistant", ["model"] = model, ["content"] = new JsonArray(), ["stop_reason"] = null, ["usage"] = Usage() }
     });
     if (streaming && protocol == "/v1/responses") await Emit("response.created", new() { ["response"] = Response("in_progress") });
-    using var reader = new StreamReader(input, Encoding.UTF8, leaveOpen: true);
-    while (await reader.ReadLineAsync(token) is { } line)
+    await foreach (var frame in ReadFramesAsync(input, streaming, observe, elapsedMilliseconds, token))
     {
-      if (line.Length == 0) continue;
-      if (line.Length > 2_097_152) throw new JsonException("Native inference frame exceeds the transport limit.");
-      var frame = JsonNode.Parse(line)?.AsObject() ?? throw new JsonException("Invalid native inference frame.");
       if (frame["error"] is not null) throw new JsonException("Native Ollama inference failed.");
-      observe(Encoding.UTF8.GetBytes(line));
       final = frame;
       var message = frame["message"];
       foreach (var (field, buffer) in new[] { ("thinking", reasoning), ("content", text) })
@@ -438,6 +434,45 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
       }
     }
     await output.FlushAsync(token);
+  }
+
+  private static async IAsyncEnumerable<JsonObject> ReadFramesAsync(Stream input, bool streaming,
+    Action<byte[], double> observe, Func<double> elapsedMilliseconds, [EnumeratorCancellation] CancellationToken token)
+  {
+    using var pending = new MemoryStream();
+    var buffer = new byte[16_384];
+    double receivedAt = 0;
+    int count;
+    JsonObject ReadFrame()
+    {
+      var bytes = pending.ToArray();
+      pending.SetLength(0);
+      var frame = JsonNode.Parse(bytes)?.AsObject() ?? throw new JsonException("Invalid native inference frame.");
+      observe(bytes, receivedAt);
+      return frame;
+    }
+    while ((count = await input.ReadAsync(buffer, token)) > 0)
+    {
+      receivedAt = elapsedMilliseconds();
+      var frames = new List<JsonObject>();
+      for (var index = 0; index < count; index++)
+      {
+        var value = buffer[index];
+        if (streaming && value == (byte)'\n')
+        {
+          if (pending.Length > 0) frames.Add(ReadFrame());
+        }
+        else
+        {
+          if (pending.Length == 2_097_152) throw new JsonException("Native inference frame exceeds the transport limit.");
+          pending.WriteByte(value);
+        }
+      }
+      // Observe the whole received batch before translation and downstream flushes.
+      // Frames from one read have no measurable generation interval between them.
+      foreach (var frame in frames) yield return frame;
+    }
+    if (pending.Length > 0) yield return ReadFrame();
   }
 
   private static string CallId(JsonNode call)

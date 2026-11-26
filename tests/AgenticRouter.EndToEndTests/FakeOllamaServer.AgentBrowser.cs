@@ -47,6 +47,39 @@ internal sealed partial class FakeOllamaServer
         || message.Content.Contains("browser-snapshot-stale", StringComparison.Ordinal)
         || message.Content.Contains("browser-reference-stale", StringComparison.Ordinal)));
     var structured = messages.Any(message => message.Role == "system" && message.Content.StartsWith("EXPERT_EXECUTION_GUIDANCE_V1", StringComparison.Ordinal));
+    if (prompt.Contains("long browser sequence", StringComparison.Ordinal))
+    {
+      if (!structured && !tools.Contains("browser_action") && tools.Contains("request_toolset"))
+      {
+        await WriteStreamingToolResponseAsync(response, model, "Request the attached browser tool.", null,
+          new[] { new { id = "long-browser-schema", function = new { name = "request_toolset", arguments = new { tools = new[] { "browser_action" }, reason = "Inspect successive page states." } } } }, 0, token);
+        return;
+      }
+      var latest = LastBrowserPayload(messages);
+      var observed = (latest?["view"] ?? latest?["observation"]) as JsonObject;
+      var url = observed?["url"]?.GetValue<string>() ?? view.GetProperty("Url").GetString()!;
+      var uri = new Uri(url);
+      var step = uri.Query.StartsWith("?step=", StringComparison.Ordinal) && int.TryParse(uri.Query[6..], out var parsed) ? parsed : 0;
+      var done = latest?["verification"]?["state"]?.GetValue<string>() == "passed";
+      object next = step < 25
+        ? new { action = "navigate", revision = observed?["revision"]?.GetValue<int>() ?? view.GetProperty("Revision").GetInt32(), url = uri.GetLeftPart(UriPartial.Path) + "?step=" + (step + 1) }
+        : new { action = "verify", expectText = "Counter: 0", expectUrl = url };
+      var answer = done ? "Long browser sequence completed and verified from Host evidence." : "Inspect the next page state.";
+      if (structured)
+      {
+        var guidance = JsonSerializer.Serialize(new
+        {
+          objective = answer,
+          actionRequired = !done,
+          actions = done ? Array.Empty<object>() : new object[] { new { title = "Inspect successive browser states", tool = "browser_action", arguments = next } },
+          completionCriteria = new[] { "The final page is independently verified." }
+        });
+        await WriteJsonAsync(response, HttpStatusCode.OK, new { model, message = new { role = "assistant", content = guidance }, done = true }, token);
+      }
+      else await WriteStreamingToolResponseAsync(response, model, answer, null,
+        done ? null : new[] { new { id = $"long-browser-{messages.Count}", function = new { name = "browser_action", arguments = next } } }, 0, token);
+      return;
+    }
     object arguments = messages.Any(message => message.Role == "user" && message.Content.Contains("routine scroll", StringComparison.Ordinal))
       ? new { action = "scroll", revision = view.GetProperty("Revision").GetInt32(), deltaY = 400 }
       : new { action = "click", revision = view.GetProperty("Revision").GetInt32(), @ref = reference };

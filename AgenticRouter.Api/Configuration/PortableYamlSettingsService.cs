@@ -264,6 +264,8 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
       "generation_timeout_seconds",
       settings.Runtime.GenerationTimeoutSeconds
     );
+    Scalar(yaml, 1, "chat_conclusion_after_seconds", settings.Runtime.ChatConclusionAfterSeconds);
+    Scalar(yaml, 1, "chat_response_timeout_seconds", settings.Runtime.ChatResponseTimeoutSeconds);
     ExportOllamaRuntime(
       yaml,
       settings.OllamaRuntime
@@ -1761,7 +1763,9 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
       "resident_model_verification_interval_seconds",
       "status_idle_refresh_seconds",
       "status_active_refresh_seconds",
-      "generation_timeout_seconds"
+      "generation_timeout_seconds",
+      "chat_conclusion_after_seconds",
+      "chat_response_timeout_seconds"
     };
     ValidateKeys(
       section,
@@ -1808,7 +1812,9 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
           current.GenerationTimeoutSeconds,
           $"runtime.{keys[4]}",
           errors
-        )
+        ),
+        ChatConclusionAfterSeconds = ReadInt(section, keys[5], current.ChatConclusionAfterSeconds, $"runtime.{keys[5]}", errors),
+        ChatResponseTimeoutSeconds = ReadInt(section, keys[6], current.ChatResponseTimeoutSeconds, $"runtime.{keys[6]}", errors)
       }
     };
   }

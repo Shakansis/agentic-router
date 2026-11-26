@@ -398,6 +398,8 @@ function bindElements() {
     "phase-effort-recovery",
     "max-tool-output-tokens",
     "generation-timeout-seconds",
+    "chat-conclusion-after-seconds",
+    "chat-response-timeout-seconds",
     "max-conversation-messages",
     "usage-selected-window",
     "usage-pinned-windows",

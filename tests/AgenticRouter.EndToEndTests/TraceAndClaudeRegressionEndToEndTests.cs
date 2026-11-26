@@ -139,6 +139,7 @@ public sealed class TraceAndClaudeRegressionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = $"Incident journal index probe {marker}.",
         model = "alpha:latest",
         history = Array.Empty<object>(),

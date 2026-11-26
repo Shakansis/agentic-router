@@ -5,6 +5,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace AgenticRouter.Api.Controllers;
 
 [ApiController]
+[TypeFilter<WorkspaceRequestExceptionFilter>]
 [Route("api/supervision/runs")]
 public sealed class SupervisionRunsController : ControllerBase
 {

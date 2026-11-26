@@ -17,7 +17,7 @@ public sealed class MemoryRetentionEndToEndTests : ChatEndToEndTestBase<MemoryRe
     var workspace = await ActiveWorkspaceIdAsync();
     using (var enabled = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true })) enabled.EnsureSuccessStatusCode();
     var window = Guid.NewGuid().ToString("N");
-    using (var decision = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { windowId = window, choice = "context-only" })) decision.EnsureSuccessStatusCode();
+    using (var decision = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { workspaceId = await ActiveWorkspaceIdAsync(), windowId = window, choice = "context-only" })) decision.EnsureSuccessStatusCode();
     using var created = await _environment.HttpClient.PostAsJsonAsync("api/sessions/new", new { browserSessionId = window });
     created.EnsureSuccessStatusCode();
     var id = JsonNode.Parse(await created.Content.ReadAsStringAsync())!["sessionId"]!.GetValue<string>();
@@ -28,6 +28,7 @@ public sealed class MemoryRetentionEndToEndTests : ChatEndToEndTestBase<MemoryRe
     {
       using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "codex incident reasoning flood",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),

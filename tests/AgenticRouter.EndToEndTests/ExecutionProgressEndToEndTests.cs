@@ -177,14 +177,14 @@ public sealed class ExecutionProgressEndToEndTests : ChatEndToEndTestBase<Execut
     var marker = Marker("qwen-code");
     if (File.Exists(marker)) File.Delete(marker);
     var events = ParseSseEvents(await Page.EvaluateAsync<string>("""
-      async () => await (await fetch('/api/chat/stream', {
+      async workspaceId => await (await fetch('/api/chat/stream', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({message: 'Create a file: global output fixture always fail',
+        body: JSON.stringify({ workspaceId, message: 'Create a file: global output fixture always fail',
           model: 'qwen3.8:27b-gpu0', harness: 'qwen-code', history: [],
           interactionMode: 'execute', approvalPolicy: 'auto', executionStrategy: 'supervised',
           browserSessionId: 'supervisor-output-policy'})
       })).text()
-      """));
+      """, await ActiveWorkspaceIdAsync()));
     Assert.HasCount(1, events.Where(IsTerminalStreamEvent));
     var prompts = await File.ReadAllLinesAsync(marker);
     Assert.HasCount(2, prompts);
@@ -205,17 +205,17 @@ public sealed class ExecutionProgressEndToEndTests : ChatEndToEndTestBase<Execut
     if (File.Exists(marker)) File.Delete(marker);
     if (File.Exists(cancelled)) File.Delete(cancelled);
     await Page.EvaluateAsync("""
-      () => {
+      workspaceId => {
         window.outputAbort = new AbortController();
         window.outputRequest = fetch('/api/chat/stream', {
           method: 'POST', headers: {'Content-Type': 'application/json'}, signal: window.outputAbort.signal,
-          body: JSON.stringify({message: 'Create a file: global output fixture pause recovery',
+          body: JSON.stringify({ workspaceId, message: 'Create a file: global output fixture pause recovery',
             model: 'qwen3.8:27b-gpu0', harness: 'qwen-code', history: [],
             interactionMode: 'execute', approvalPolicy: 'auto', executionStrategy: 'direct',
             browserSessionId: 'cancel-output-policy'})
         }).then(response => response.text()).catch(error => error.name);
       }
-      """);
+      """, await ActiveWorkspaceIdAsync());
     var deadline = DateTime.UtcNow.AddSeconds(15);
     while ((!File.Exists(marker) || (await File.ReadAllLinesAsync(marker)).Length < 2) && DateTime.UtcNow < deadline)
       await Task.Delay(100);
@@ -296,6 +296,7 @@ public sealed class ExecutionProgressEndToEndTests : ChatEndToEndTestBase<Execut
       }
       """, new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       harness,
       message,
       model,

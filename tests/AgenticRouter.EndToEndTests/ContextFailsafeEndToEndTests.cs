@@ -198,16 +198,16 @@ public sealed class ContextFailsafeEndToEndTests : ChatEndToEndTestBase<ContextF
     if (File.Exists(marker)) File.Delete(marker);
     if (File.Exists(cancelled)) File.Delete(cancelled);
     await Page.EvaluateAsync("""
-      () => {
+      workspaceId => {
         window.failsafeAbort = new AbortController();
         window.failsafeRequest = fetch('/api/chat/stream', {
           method: 'POST', headers: {'Content-Type': 'application/json'}, signal: window.failsafeAbort.signal,
-          body: JSON.stringify({message: 'reactive context fixture pause recovery', history: [],
+          body: JSON.stringify({ workspaceId, message: 'reactive context fixture pause recovery', history: [],
             harness: 'qwen-code', model: 'qwen3.8:27b-gpu0', browserSessionId: 'context-failsafe-e2e',
             interactionMode: 'execute', approvalPolicy: 'auto', executionStrategy: 'direct'})
         }).then(response => response.text()).catch(error => error.name);
       }
-      """);
+      """, await ActiveWorkspaceIdAsync());
     var deadline = DateTime.UtcNow.AddSeconds(15);
     while ((!File.Exists(marker) || (await File.ReadAllLinesAsync(marker)).Length < 2) && DateTime.UtcNow < deadline)
       await Task.Delay(100);
@@ -235,6 +235,7 @@ public sealed class ContextFailsafeEndToEndTests : ChatEndToEndTestBase<ContextF
       }
       """, new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message,
       history,
       harness,

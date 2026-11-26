@@ -104,7 +104,10 @@ try {
   if (!$ready) { throw 'Isolated Host did not become ready. Inspect host.log.' }
   if ($BenchmarkTask -eq 'investigation') {
     # Warm through the same Host/runtime resolver: preserve DEV GPU, F16, context and MTP settings.
-    $warmup = @{ model=$Model; message='Software development: inspect README.md and report ready. Use one read_file call with a short introduction. Do not modify files or run commands.';
+    $projects = (Invoke-RestMethod -Uri ($endpoint+'api/workspaces')).profiles
+    $target = @($projects | Where-Object { $_.path -eq $workspaceRoot })
+    if ($target.Count -ne 1) { throw 'The isolated benchmark workspace is unavailable.' }
+    $warmup = @{ workspaceId=$target[0].id; model=$Model; message='Software development: inspect README.md and report ready. Use one read_file call with a short introduction. Do not modify files or run commands.';
       interactionMode='execute'; harness='native'; approvalPolicy='auto'; executionStrategy='direct'; thinking=$task.thinking; browserSessionId=[guid]::NewGuid().ToString('N') }
     $warmupResult = (Invoke-WebRequest -Method Post -Uri ($endpoint+'api/chat/stream') -ContentType application/json -Body ($warmup|ConvertTo-Json) -TimeoutSec 900).Content
     $warmupResult | Set-Content (Join-Path $outputRoot 'warmup.sse') -Encoding utf8

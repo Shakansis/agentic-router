@@ -31,6 +31,7 @@ public sealed class HistoryFilesEndToEndTests : ChatEndToEndTestBase<HistoryFile
   {
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message,
       model = selectedModel ?? (mode == "execute" ? "qwen3-coder:30b" : "alpha:latest"),
       history = Array.Empty<object>(),
@@ -325,7 +326,7 @@ public sealed class HistoryFilesEndToEndTests : ChatEndToEndTestBase<HistoryFile
     await GitAsync("config", "user.email", "ar-e2e@example.invalid");
     var window = Guid.NewGuid().ToString("N");
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision",
-      new { windowId = window, choice = "initialize" });
+      new { workspaceId = await ActiveWorkspaceIdAsync(), windowId = window, choice = "initialize" });
     response.EnsureSuccessStatusCode();
     var decision = JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
     Assert.IsTrue(decision["ready"]!.GetValue<bool>());
@@ -348,6 +349,7 @@ public sealed class HistoryFilesEndToEndTests : ChatEndToEndTestBase<HistoryFile
       FileMode.Open, FileAccess.Read, FileShare.None);
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "Recover this original prompt",
       model = "alpha:latest",
       interactionMode = "execute",
@@ -455,11 +457,11 @@ public sealed class HistoryFilesEndToEndTests : ChatEndToEndTestBase<HistoryFile
   {
     await SetHistoryAsync(false);
     var window = Guid.NewGuid().ToString("N");
-    using var choice = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { windowId = window, choice = "context-only" });
+    using var choice = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { workspaceId = await ActiveWorkspaceIdAsync(), windowId = window, choice = "context-only" });
     choice.EnsureSuccessStatusCode();
     var session = await NewSessionAsync(window);
     var events = await TurnAsync(session, window, "Describe the attached pixel.", image: true);
-    using var different = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { windowId = Guid.NewGuid().ToString("N"), choice = "inspect" });
+    using var different = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { workspaceId = await ActiveWorkspaceIdAsync(), windowId = Guid.NewGuid().ToString("N"), choice = "inspect" });
     Assert.IsFalse(JsonNode.Parse(await different.Content.ReadAsStringAsync())!["ready"]!.GetValue<bool>());
     using var released = await _environment.HttpClient.PostAsync($"api/history-files/release-window/{window}", null);
     released.EnsureSuccessStatusCode();

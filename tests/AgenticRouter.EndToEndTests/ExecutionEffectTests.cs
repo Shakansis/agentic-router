@@ -1180,6 +1180,7 @@ public sealed class ExecutionEffectTests
     objective,
     "ask",
     workspace ?? Path.GetTempPath(),
+    "test-workspace",
     "specialist",
     "functiongemma:270m",
     "resident-action",

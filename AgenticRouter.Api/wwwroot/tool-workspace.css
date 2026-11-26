@@ -70,13 +70,13 @@
 .browser-toolbar strong { flex: 1; font-size: 13px; }
 .agent-browser button, .agent-browser select, .agent-browser input { font: inherit; font-size: 11px; border: 1px solid var(--border); border-radius: 5px; padding: 6px; color: var(--text); background: var(--panel); min-width: 0; }
 .browser-navigation input, .browser-controls select { flex: 1; }
-.browser-reading-area { position: relative; overflow: auto; min-height: 0; flex: 1; }
-.browser-viewport { position: relative; }
+.browser-reading-area { position: relative; overflow: hidden; min-height: 0; flex: 1; }
+.browser-viewport { position: absolute; inset: 0; }
 #browser-agent-pointer { position: absolute; pointer-events: none; z-index: 1; transition: left 120ms linear, top 120ms linear; }
 #browser-agent-pointer[hidden] { display: none; }
 #browser-agent-pointer small { position: absolute; left: 17px; top: 20px; padding: 2px 5px; border-radius: 4px; background: #2067b5; color: white; font-size: 10px; }
 #browser-status { margin: 0; font-size: 11px; overflow-wrap: anywhere; }
-#browser-screen { display: block; width: 100%; height: auto; border: 1px solid var(--border); background: white; cursor: default; }
+#browser-screen { display: block; width: 100%; height: 100%; object-fit: contain; border: 1px solid var(--border); background: white; cursor: default; }
 #browser-screen[hidden] { display: none; }
 .browser-keyboard { position: absolute; width: 1px; height: 1px; padding: 0; border: 0; clip-path: inset(50%); overflow: hidden; }
 .browser-reading-area:focus-within { outline: 1px solid var(--accent); outline-offset: -1px; }

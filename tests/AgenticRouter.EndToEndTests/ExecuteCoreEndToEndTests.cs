@@ -17,6 +17,117 @@ namespace AgenticRouter.EndToEndTests;
 public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreEndToEndTests>
 {
   [TestMethod]
+  public async Task ExplicitWorkspaceRejectsInvalidTargetsBeforeAdmission()
+  {
+    await Page.GotoAsync("/");
+    var directory = _environment.WorkspaceDirectory;
+    var log = Path.Combine(directory, "important.log");
+    await File.WriteAllTextAsync(log, "keep this log");
+    var baselineCalls = _environment.FakeOllama.AllRequests.Count;
+    foreach (var route in new[] { "api/chat/stream", "api/supervision/runs/prepare" })
+    {
+      foreach (var target in new string?[] { null, " ", Guid.NewGuid().ToString("N") })
+      {
+        var runId = Guid.NewGuid().ToString("N");
+        var request = new JsonObject
+        {
+          ["message"] = "Create hello.txt containing hello.",
+          ["objective"] = "Create hello.txt containing hello.",
+          ["model"] = "qwen3-coder:30b",
+          ["interactionMode"] = "execute",
+          ["harness"] = "native",
+          ["chatRunId"] = runId,
+          ["clientRunId"] = runId,
+          ["browserSessionId"] = "workspace-admission"
+        };
+        if (target is not null) request["workspaceId"] = target;
+        using var rejected = await _environment.HttpClient.PostAsJsonAsync(route, request);
+        Assert.AreEqual(string.IsNullOrWhiteSpace(target) ? HttpStatusCode.BadRequest : HttpStatusCode.NotFound, rejected.StatusCode);
+        var runRoute = route == "api/chat/stream" ? "api/chat/runs/" : "api/supervision/runs/";
+        using var run = await _environment.HttpClient.GetAsync(runRoute + runId);
+        Assert.AreEqual(HttpStatusCode.NotFound, run.StatusCode);
+      }
+    }
+    Assert.HasCount(baselineCalls, _environment.FakeOllama.AllRequests);
+    Assert.AreEqual("keep this log", await File.ReadAllTextAsync(log));
+    Assert.IsFalse(File.Exists(Path.Combine(directory, "hello.txt")));
+  }
+
+  [TestMethod]
+  public async Task ExplicitWorkspaceExecutesAndUndoesInBWhileARemainsSelected()
+  {
+    var projectA = await ActiveWorkspaceIdAsync();
+    using var validationA = await _environment.HttpClient.PutAsJsonAsync("api/workspace/validation-profile", new
+    {
+      name = "Only for A",
+      source = "user",
+      steps = new[] { new { id = "build",
+      label = "Build A",
+      executable = "dotnet",
+        arguments = new[] { "build", "only-in-a.csproj" }, workingDirectory = ".", timeoutSeconds = 30, required = true } }
+    });
+    validationA.EnsureSuccessStatusCode();
+    var directoryB = _environment.CreateWorkspaceDirectory("explicit-b");
+    using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces", new { name = "Project B", path = directoryB });
+    created.EnsureSuccessStatusCode();
+    var projectB = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    using var enabled = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{projectB}/history", new { enabled = true });
+    enabled.EnsureSuccessStatusCode();
+    var original = Path.Combine(_environment.WorkspaceDirectory, "hello.txt");
+    await File.WriteAllTextAsync(original, "preserve A");
+    var sessionId = Guid.NewGuid().ToString("N");
+    await Page.GotoAsync("/");
+    var stream = await Page.EvaluateAsync<string>("""
+      async body => {
+        const response = await fetch("/api/chat/stream", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+        });
+        return await response.text();
+      }
+      """, new
+    {
+      workspaceId = projectB,
+      message = "Create hello.txt containing \"hello\".",
+      model = "qwen3-coder:30b",
+      interactionMode = "execute",
+      executionStrategy = "direct",
+      harness = "native",
+      approvalPolicy = "auto",
+      browserSessionId = "workspace-isolation",
+      conversationSessionId = sessionId
+    });
+    var terminal = ParseSseEvents(stream).Last();
+    Assert.AreEqual("response.completed", terminal["type"]?.ToString(), terminal.ToString());
+    Assert.AreEqual("hello", await File.ReadAllTextAsync(Path.Combine(directoryB, "hello.txt")));
+    var id = terminal["executionSession"]!["id"]!.GetValue<string>();
+    using var history = await _environment.HttpClient.GetAsync($"api/sessions/{sessionId}?workspaceId={projectB}");
+    history.EnsureSuccessStatusCode();
+    Assert.AreEqual(projectB, (await history.Content.ReadFromJsonAsync<JsonObject>())!["workspaceId"]?.ToString());
+    var aHistory = Path.Combine(_environment.DataDirectory, "workspaces", projectA, "sessions");
+    Assert.IsFalse(File.Exists(Path.Combine(aHistory, sessionId + ".json")));
+    Assert.IsFalse(File.Exists(Path.Combine(aHistory, sessionId + ".json.gz")));
+    using var crossed = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
+    {
+      workspaceId = projectA,
+      conversationSessionId = sessionId,
+      message = "Continue",
+      model = "qwen3-coder:30b"
+    });
+    Assert.AreEqual(HttpStatusCode.Conflict, crossed.StatusCode);
+    Assert.AreEqual(projectA, await ActiveWorkspaceIdAsync());
+    using var validation = await _environment.HttpClient.PostAsJsonAsync($"api/execution-sessions/{id}/validate",
+      new { browserSessionId = "workspace-isolation", confirmed = true });
+    validation.EnsureSuccessStatusCode();
+    var validationResult = await validation.Content.ReadFromJsonAsync<JsonObject>();
+    Assert.AreEqual("not-configured", validationResult!["state"]?.ToString(), validationResult.ToString());
+    using var undo = await _environment.HttpClient.PostAsJsonAsync($"api/execution-sessions/{id}/undo",
+      new { browserSessionId = "workspace-isolation", confirmed = true });
+    undo.EnsureSuccessStatusCode();
+    Assert.IsFalse(File.Exists(Path.Combine(directoryB, "hello.txt")));
+    Assert.AreEqual("preserve A", await File.ReadAllTextAsync(original));
+  }
+
+  [TestMethod]
   [DataRow("quero testar os campos, só descreva o relatório", "inspected-no-files-changed")]
   [DataRow("não há perfil de validação; descreva o relatório", "inspected-no-files-changed")]
   [DataRow("do not run tests; inspect the report", "inspected-no-files-changed")]
@@ -50,6 +161,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "MISSING_ACTION_INTRODUCTION_V1 inspect the report source",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -94,6 +206,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "RELATORIO_PROJETO_VISIVEL_V1 analise o projeto e me entregue um relatório",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -260,6 +373,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "AUTONOMOUS_EXISTING_DOWNLOAD_V1",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -585,6 +699,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     {
       Content = JsonContent.Create(new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "codex presentation control bypass codex incident reasoning flood",
         model = "alpha:latest",
         history = Array.Empty<object>(),
@@ -1235,6 +1350,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "do not run this cloud request",
         model = "groq::openai/gpt-oss-120b",
         history = Array.Empty<object>(),
@@ -1805,6 +1921,8 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "fallback:"
     );
     StringAssert.Contains(exported, "supervisor:");
+    StringAssert.Contains(exported, "chat_conclusion_after_seconds: 300");
+    StringAssert.Contains(exported, "chat_response_timeout_seconds: 600");
     StringAssert.Contains(exported, "model_affinities:");
     StringAssert.Contains(
       exported,
@@ -1874,6 +1992,8 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
             gpu: device:GPU-nvidia-4090-fixture
       runtime:
         generation_timeout_seconds: 222
+        chat_conclusion_after_seconds: 240
+        chat_response_timeout_seconds: 444
       execution:
         plan_effort: low
         work_effort: high
@@ -1945,6 +2065,8 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         )
         .GetInt32()
     );
+    Assert.AreEqual(240, imported.GetProperty("runtime").GetProperty("chatConclusionAfterSeconds").GetInt32());
+    Assert.AreEqual(444, imported.GetProperty("runtime").GetProperty("chatResponseTimeoutSeconds").GetInt32());
     var importedEffort = imported.GetProperty("execution").GetProperty("phaseEffort");
     Assert.AreEqual("low", importedEffort.GetProperty("plan").GetString());
     Assert.AreEqual("high", importedEffort.GetProperty("work").GetString());
@@ -5682,6 +5804,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = new string(
           'a',
           88_000
@@ -5711,6 +5834,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = new string(
           'b',
           132_000
@@ -6200,6 +6324,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "chat workspace read request with mixed content: read chat-readable.txt",
         model = "alpha:latest",
         history = Array.Empty<object>(),
@@ -6256,9 +6381,9 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task ChatFinalizesFromCollectedEvidenceWhenReadBudgetIsReached()
+  public async Task ChatCanReadMoreThanEightFilesBeforeAnswering()
   {
-    foreach (var index in Enumerable.Range(1, 9))
+    foreach (var index in Enumerable.Range(1, 12))
     {
       await File.WriteAllTextAsync(
         Path.Combine(
@@ -6281,21 +6406,21 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         ".message.assistant .assistant-answer"
       ).Last
     ).ToContainTextAsync(
-      "completed from the eight trusted-workspace reads"
+      "completed from twelve trusted-workspace reads"
     );
     await Expect(
       Page.Locator(
         "[data-event-type=\"chat.workspace-read-completed\"]"
       )
     ).ToHaveCountAsync(
-      8
+      12
     );
     await Expect(
       Page.Locator(
         "[data-event-type=\"chat.workspace-read-budget-reached\"]"
       )
     ).ToHaveCountAsync(
-      1
+      0
     );
     await Expect(
       Page.Locator(
@@ -6311,6 +6436,55 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     ).ToHaveCountAsync(
       0
     );
+  }
+
+  [TestMethod]
+  [DataRow(false, false)]
+  [DataRow(true, false)]
+  [DataRow(true, true)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ChatConcludesOrStopsAtConfiguredActiveTimeLimit(bool hardDeadline, bool cloud)
+  {
+    using var saved = await _environment.PutSettingsAsync(_environment.BaselineSettings with
+    {
+      Runtime = _environment.BaselineSettings.Runtime with
+      {
+        ChatConclusionAfterSeconds = 2,
+        ChatResponseTimeoutSeconds = hardDeadline ? 4 : 10
+      }
+    });
+    saved.EnsureSuccessStatusCode();
+    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "chat-readable.txt"), "timed evidence");
+    if (cloud) await ConnectFakeCloudAsync("openai", "sk-chat-time-budget-fixture");
+    await Page.GotoAsync("/");
+    if (cloud) await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
+    await StartMessageAsync("chat workspace read request timed " + (hardDeadline ? "hard deadline" : "late tool"));
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    var timeline = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(state.history.at(-1).timeline)"))!.AsArray()
+      .Select(item => item!.AsObject()).ToArray();
+    Assert.HasCount(1, timeline.Where(item => item["type"]!.GetValue<string>() == "chat.conclusion-requested").ToArray());
+    Assert.HasCount(1, timeline.Where(IsTerminalStreamEvent).ToArray());
+    Assert.HasCount(hardDeadline ? 0 : 1,
+      timeline.Where(item => item["type"]!.GetValue<string>() == "chat.workspace-read-completed").ToArray());
+    if (hardDeadline)
+    {
+      var error = timeline.Single(item => item["type"]!.GetValue<string>() == "error");
+      Assert.AreEqual("chat-response-deadline", error["error"]!["stage"]!.GetValue<string>());
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).Not.ToContainTextAsync("still considering");
+    }
+    else
+    {
+      await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("Timed Chat answered from collected evidence");
+      var finalRequest = _environment.FakeOllama.Requests.Last(request => request.Messages.Any(message =>
+        message.Content.Contains("chat workspace read request timed", StringComparison.Ordinal)));
+      Assert.IsFalse(finalRequest.HasTools);
+      Assert.IsTrue(finalRequest.Messages.Any(message => message.Role == "tool" && message.Content.Contains("Do not start more tool actions.", StringComparison.Ordinal)));
+    }
+    // A timed-out request must not poison the next turn.
+    if (cloud) await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
+    await SendMessageAsync("Continuity after the timed Chat request.");
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'response.completed')"));
   }
 
   [TestMethod]
@@ -6347,7 +6521,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync(
         expectedError == "chat-read-completion"
           ? "neither a read request nor a final Chat response"
-          : "after the Host closed the bounded Chat read phase"
+          : "after the Host requested a final Chat answer"
       );
     }
 

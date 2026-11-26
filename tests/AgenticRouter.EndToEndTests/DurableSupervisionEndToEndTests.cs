@@ -62,6 +62,7 @@ public sealed class DurableSupervisionEndToEndTests
       await Page.GotoAsync("/");
       var prepared = await PostFromBrowserAsync("/api/supervision/runs/prepare", new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "Build the complete local application in bounded steps",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -102,16 +103,16 @@ public sealed class DurableSupervisionEndToEndTests
     _environment.FakeOllama.Reset();
     await Page.GotoAsync("/");
     var result = await Page.EvaluateAsync<string>("""
-      async () => {
+      async workspaceId => {
         const response = await fetch('/api/supervision/runs/prepare', {
           method: 'POST', headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({objective: 'Keep all specified requirements.', model: 'qwen3-coder:30b',
+          body: JSON.stringify({ workspaceId, objective: 'Keep all specified requirements.', model: 'qwen3-coder:30b',
             harness: 'native', browserSessionId: 'oversized-required-context',
             history: [{role: 'user', content: 'Mandatory constraint '.repeat(20000)}]})
         });
         return JSON.stringify({status: response.status, error: await response.json()});
       }
-      """);
+      """, await ActiveWorkspaceIdAsync());
     var error = JsonNode.Parse(result)!;
     Assert.AreEqual(413, error["status"]!.GetValue<int>());
     Assert.AreEqual("supervision-history-too-large", error["error"]!["code"]!.GetValue<string>());
@@ -143,6 +144,7 @@ public sealed class DurableSupervisionEndToEndTests
         })).text()
         """, new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "Inspect the existing workspace.",
         history = messages,
         model = "qwen3.8:27b-gpu0",
@@ -192,6 +194,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "/supervisor build the complete local application",
         model = "alpha:latest",
         history = Array.Empty<object>(),
@@ -216,6 +219,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "Build the complete application",
         model = "groq::openai/gpt-oss-120b",
         harness = "native",
@@ -239,6 +243,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "Build the complete application",
         model = "groq::openai/gpt-oss-120b",
         harness = "native",
@@ -292,6 +297,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = fiveItemObjective,
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -367,6 +373,7 @@ public sealed class DurableSupervisionEndToEndTests
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = objective,
           model = "gpt-oss:20b",
           history = Array.Empty<object>(),
@@ -434,6 +441,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "/direct " + directObjective,
         model = "gpt-oss:20b",
         history = Array.Empty<object>(),
@@ -479,6 +487,7 @@ public sealed class DurableSupervisionEndToEndTests
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = "automatic plan takeover create file hello.txt with exact text hello world today",
           model = "qwen3-coder:30b",
           history = Array.Empty<object>(),
@@ -554,6 +563,7 @@ public sealed class DurableSupervisionEndToEndTests
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = "late automatic plan takeover create file hello.txt with exact text hello world today",
           model = "qwen3-coder:30b",
           history = Array.Empty<object>(),
@@ -617,6 +627,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "automatic resource timeout takeover create file hello.txt with exact text hello world today",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -676,6 +687,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "autonomous explicit delete obsolete.txt and resolve ordinary ambiguity yourself",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -754,6 +766,7 @@ public sealed class DurableSupervisionEndToEndTests
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = "autonomous hard boundary",
           model = "qwen3-coder:30b",
           history = Array.Empty<object>(),
@@ -796,6 +809,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "do not execute",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -1292,6 +1306,7 @@ public sealed class DurableSupervisionEndToEndTests
         "api/supervision/runs/prepare",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           objective = "create file hello.txt with exact text hello world today",
           model = "gpt-oss:20b",
           thinking = none ? "none" : (string?)null,
@@ -1484,6 +1499,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "write documentation supervision first pass success",
         model = "auto",
         harness = "native",
@@ -1559,6 +1575,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "write documentation supervision first pass success",
         model = "auto",
         harness = "native",
@@ -1605,6 +1622,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "supervision auto affinity compatibility",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -1969,6 +1987,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "create file hello.txt with exact text hello world today",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -2076,6 +2095,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "/supervisor create file hello.txt with exact text hello world today",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -2618,6 +2638,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "malformed supervision decision",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -2828,6 +2849,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = toolLoop ? "qwen supervision tool loop recovery" : "qwen supervision empty response recovery",
         model = "qwen3.8:27b-gpu0",
         harness = "qwen-code",
@@ -2910,6 +2932,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "claude supervision canonical after tool preamble",
         model = "qwen3-coder:30b",
         harness = "claude-code",
@@ -2975,6 +2998,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "claude supervision canonical after tool preamble",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -3033,6 +3057,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "claude supervision recovers output ceiling",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -3093,6 +3118,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "claude supervision repeats output ceiling",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -3149,6 +3175,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "supervision fourteen evidence paths",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -3208,6 +3235,7 @@ public sealed class DurableSupervisionEndToEndTests
         "api/supervision/runs/prepare",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           objective = "supervision independent periodic status create file hello.txt",
           model = "qwen3-coder:30b",
           harness = "native",
@@ -3284,6 +3312,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "no progress supervision",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -3575,6 +3604,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "supervision restart boundary",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -3659,6 +3689,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "create file hello.txt with exact text hello world today",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -3732,6 +3763,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "supervision restart boundary",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -4135,6 +4167,7 @@ public sealed class DurableSupervisionEndToEndTests
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         objective = "Build the complete local application in bounded steps",
         model = "qwen3-coder:30b",
         harness = "native",
@@ -4154,12 +4187,35 @@ public sealed class DurableSupervisionEndToEndTests
     )!.AsObject();
   }
 
-  private static async Task<string> StartNativeSupervisionAsync(string objective)
+  [TestMethod]
+  public async Task ExplicitWorkspaceSupervisionStartsInBWhileARemainsSelected()
+  {
+    await Page.GotoAsync("/");
+    var projectA = await ActiveWorkspaceIdAsync();
+    var directoryB = _environment.CreateWorkspaceDirectory("supervised-b");
+    using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces", new { name = "Supervised B", path = directoryB });
+    created.EnsureSuccessStatusCode();
+    var projectB = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    using var enabled = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{projectB}/history", new { enabled = true });
+    enabled.EnsureSuccessStatusCode();
+    var original = Path.Combine(_environment.WorkspaceDirectory, "hello.txt");
+    await File.WriteAllTextAsync(original, "preserve A");
+    var runId = await StartNativeSupervisionAsync("supervision first pass success", projectB);
+    var completed = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(30));
+    Assert.AreEqual("completed", completed["state"]?.ToString(), completed.ToString());
+    Assert.AreEqual(projectB, completed["workspaceId"]?.ToString());
+    StringAssert.Contains(await File.ReadAllTextAsync(Path.Combine(directoryB, "hello.txt")), "hello");
+    Assert.AreEqual("preserve A", await File.ReadAllTextAsync(original));
+    Assert.AreEqual(projectA, await ActiveWorkspaceIdAsync());
+  }
+
+  private static async Task<string> StartNativeSupervisionAsync(string objective, string? workspaceId = null)
   {
     using var prepareResponse = await _environment.HttpClient.PostAsJsonAsync(
       "api/supervision/runs/prepare",
       new
       {
+        workspaceId = workspaceId ?? await ActiveWorkspaceIdAsync(),
         objective,
         model = "qwen3-coder:30b",
         harness = "native",

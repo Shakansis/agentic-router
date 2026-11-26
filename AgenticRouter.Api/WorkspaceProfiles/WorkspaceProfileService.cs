@@ -19,6 +19,8 @@ public interface IWorkspaceProfileService
     CancellationToken cancellationToken
   );
 
+  Task<WorkspaceProfileData> ResolveTargetAsync(string workspaceId, CancellationToken cancellationToken);
+
   Task<WorkspaceProfileView> CreateAsync(
     string name,
     string path,
@@ -218,7 +220,7 @@ public sealed class WorkspaceProfileService : IWorkspaceProfileService
     var scoped = _executionContext.Current;
     if (scoped is not null)
     {
-      return scoped;
+      return await ResolveTargetAsync(scoped.Id, cancellationToken);
     }
     await InitializeAsync(
       cancellationToken
@@ -230,6 +232,20 @@ public sealed class WorkspaceProfileService : IWorkspaceProfileService
     ).Profiles.SingleOrDefault(
       profile => profile.Active
     );
+  }
+
+  public async Task<WorkspaceProfileData> ResolveTargetAsync(string workspaceId, CancellationToken cancellationToken)
+  {
+    if (string.IsNullOrWhiteSpace(workspaceId))
+      throw new WorkspaceProfileException("workspace-id-required", "workspace-target", "An explicit workspaceId is required.", false);
+    var scoped = _executionContext.Current;
+    if (scoped is not null && scoped.Id != workspaceId)
+      throw new WorkspaceProfileException("workspace-mismatch", "workspace-target", "The requested project differs from the bound workspace.", false);
+    var profile = scoped is { Transient: true } ? scoped : Find(await _store.ReadAsync(cancellationToken), workspaceId);
+    var canonical = RequirePath(profile.Path);
+    if (scoped is not null && !string.Equals(canonical, scoped.Path, FileSystemPathSemantics.Comparison))
+      throw new WorkspaceProfileException("workspace-mismatch", "workspace-target", "The bound workspace path has changed.", false);
+    return profile;
   }
 
   public async Task<WorkspaceProfileView> CreateAsync(
@@ -389,16 +405,7 @@ public sealed class WorkspaceProfileService : IWorkspaceProfileService
         cancellationToken
       );
       var save = await _settings.SaveAsync(
-        settings with
-        {
-          TrustedWorkspacePath = active.Path,
-          ValidationProfile = active.ValidationProfile,
-          DefaultModel = string.IsNullOrWhiteSpace(
-            active.DefaultModel
-          )
-            ? settings.DefaultModel
-            : active.DefaultModel
-        },
+        active.ApplyTo(settings),
         cancellationToken
       );
 
@@ -616,7 +623,7 @@ public sealed class WorkspaceProfileService : IWorkspaceProfileService
 
     if (active is not null)
     {
-      if (_executionContext.TryUpdate(
+      if (active.Transient && _executionContext.TryUpdate(
         active.Id,
         current => current with { ProjectProfile = profile }
       ))

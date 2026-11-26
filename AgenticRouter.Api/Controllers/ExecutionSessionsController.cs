@@ -6,6 +6,8 @@ using Microsoft.AspNetCore.Mvc;
 namespace AgenticRouter.Api.Controllers;
 
 [ApiController]
+[TypeFilter<WorkspaceRequestExceptionFilter>]
+[TypeFilter<ExecutionWorkspaceFilter>]
 [Route("api/execution-sessions")]
 public sealed class ExecutionSessionsController : ControllerBase
 {

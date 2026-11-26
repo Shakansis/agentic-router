@@ -167,6 +167,10 @@ internal sealed record TestRuntimeSettings
   public int RuntimeStatusActiveRefreshSeconds { get; init; } = 2;
 
   public int GenerationTimeoutSeconds { get; init; } = 300;
+
+  public int ChatConclusionAfterSeconds { get; init; } = 300;
+
+  public int ChatResponseTimeoutSeconds { get; init; } = 600;
 }
 
 internal sealed record TestOllamaRuntimeSettings

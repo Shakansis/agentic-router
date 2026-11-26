@@ -29,6 +29,12 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     }
     if (TestContext.CurrentTestOutcome == UnitTestOutcome.Failed)
     {
+      TestContext.WriteLine(await Page.EvaluateAsync<string>("""
+        JSON.stringify({view: agentBrowser.view && {width: agentBrowser.view.viewportWidth, height: agentBrowser.view.viewportHeight},
+          image: {width: document.getElementById('browser-screen').naturalWidth, height: document.getElementById('browser-screen').naturalHeight,
+            busy: document.getElementById('browser-screen').getAttribute('aria-busy'), pointer: document.getElementById('browser-screen').style.pointerEvents},
+          area: {width: document.querySelector('.browser-viewport').clientWidth, height: document.querySelector('.browser-viewport').clientHeight}})
+        """));
       TestContext.WriteLine(await Page.Locator("#browser-status").TextContentAsync());
       if (await Page.Locator(".activity-list").CountAsync() > 0)
         TestContext.WriteLine(await Page.Locator(".activity-list").Last.TextContentAsync(new() { Timeout = 1000 }));
@@ -76,11 +82,11 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await OpenBrowserAsync();
     await NavigateAsync(site.Url);
     await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
-    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').naturalWidth === 1280");
+    await WaitForBrowserFrameAsync();
     Assert.AreEqual(0, await Page.Locator("#agent-browser iframe").CountAsync());
     var screen = Page.Locator("#browser-screen");
     var bounds = (await screen.BoundingBoxAsync())!;
-    await screen.ClickAsync(new() { Position = new() { X = 30 * bounds.Width / 1280, Y = 90 * bounds.Height / 800 } });
+    await screen.ClickAsync(new() { Position = new() { X = 30 * bounds.Width / _view!["viewportWidth"]!.GetValue<int>(), Y = 90 * bounds.Height / _view["viewportHeight"]!.GetValue<int>() } });
     await Page.WaitForFunctionAsync("agentBrowser.view?.dom.includes('Counter: 1')");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
     StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Counter: 1");
@@ -103,6 +109,66 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     StringAssert.Contains(_view!["dom"]!.GetValue<string>(), "Second page");
     await ActAsync(new { action = "reload", revision = Revision() });
     await CaptureAsync("browser-desktop");
+  }
+
+  [TestMethod]
+  public async Task BrowserViewportFillsAvailableHeightAndTracksPanelAndWindowResize()
+  {
+    await Page.SetViewportSizeAsync(1280, 1000);
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await WaitForBrowserFrameAsync();
+    var initialWidth = _view!["viewportWidth"]!.GetValue<int>();
+    var initialHeight = _view["viewportHeight"]!.GetValue<int>();
+    Assert.IsGreaterThan(500, initialHeight);
+    // Check actual page pixels as well as DOM/geometry; a stale blank frame is insufficient.
+    await Page.WaitForFunctionAsync("""
+      () => { const image = document.getElementById('browser-screen'); if (!image.complete || !image.naturalWidth) return false;
+        const canvas = document.createElement('canvas'); canvas.width = image.naturalWidth; canvas.height = Math.min(150, image.naturalHeight);
+        const context = canvas.getContext('2d'); context.drawImage(image, 0, 0);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        for (let index = 0; index < pixels.length; index += 4) if (pixels[index] < 100 && pixels[index + 1] < 100 && pixels[index + 2] < 100) return true;
+        return false; }
+      """);
+    await CaptureAsync("browser-responsive-tall");
+    await Page.Locator("#tool-divider").PressAsync("End");
+    await WaitForBrowserFrameAsync();
+    Assert.IsLessThan(initialWidth, _view!["viewportWidth"]!.GetValue<int>());
+    var area = (await Page.Locator(".browser-reading-area").BoundingBoxAsync())!;
+    var image = (await Page.Locator("#browser-screen").BoundingBoxAsync())!;
+    Assert.AreEqual(area.Height, image.Height, 1);
+    Assert.AreEqual(area.Width, image.Width, 1);
+    await Page.SetViewportSizeAsync(1500, 720);
+    await WaitForBrowserFrameAsync();
+    Assert.IsLessThan(initialHeight, _view!["viewportHeight"]!.GetValue<int>());
+    using var denied = await _environment.HttpClient.PutAsJsonAsync($"api/agent-browser/{_view["id"]}/viewport",
+      new { browserSessionId = "another-window", width = 600, height = 800 });
+    Assert.AreEqual(HttpStatusCode.NotFound, denied.StatusCode);
+    using var invalid = await _environment.HttpClient.PutAsJsonAsync($"api/agent-browser/{_view["id"]}/viewport",
+      new { browserSessionId = _owner, width = 4097, height = 800 });
+    Assert.AreEqual(HttpStatusCode.Conflict, invalid.StatusCode);
+    StringAssert.Contains(await invalid.Content.ReadAsStringAsync(), "browser-viewport-invalid");
+  }
+
+  [TestMethod]
+  [DataRow("qwen3-coder:30b")]
+  [DataRow("alpha:latest")]
+  public async Task BrowserActionsWithProgressCanExceedThePlanningCycleLimit(string model)
+  {
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync(model);
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("agent browser fixture long browser sequence: inspect successive pages and verify the final page");
+    await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("Long browser sequence completed and verified");
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("""
+      state.history.at(-1).timeline.filter(e => e.type === 'action.completed' && e.localAction?.tool === 'browser_action').length === 26
+      """));
+    Assert.IsFalse(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'error')"));
+    Assert.AreEqual("browser-result-verified", await Page.EvaluateAsync<string>("state.history.at(-1).timeline.findLast(e => e.executionSession).executionSession.completionStatus"));
+    Assert.AreEqual(0, site.Effects);
   }
 
   [TestMethod]
@@ -345,6 +411,32 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
+  public async Task ChatTimeBudgetExcludesTimeWaitingForBrowserApproval()
+  {
+    using var saved = await _environment.PutSettingsAsync(_environment.BaselineSettings with
+    {
+      Runtime = _environment.BaselineSettings.Runtime with
+      { ChatConclusionAfterSeconds = 5, ChatResponseTimeoutSeconds = 8 }
+    });
+    saved.EnsureSuccessStatusCode();
+    await using var site = new BrowserFixtureSite();
+    await OpenBrowserAsync();
+    await NavigateAsync(site.Url);
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await Page.Locator("#approval-policy").SelectOptionAsync("ask");
+    await StartMessageAsync("agent browser fixture");
+    var approval = Page.Locator(".action-approval");
+    await Expect(approval).ToBeVisibleAsync();
+    await Task.Delay(TimeSpan.FromSeconds(9), TestContext.CancellationToken);
+    await Expect(approval).ToBeVisibleAsync();
+    await Expect(Page.Locator("[data-event-type='chat.conclusion-requested'], [data-event-type='error']")).ToHaveCountAsync(0);
+    await approval.GetByRole(AriaRole.Button, new() { Name = "Approve", Exact = true }).ClickAsync();
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    Assert.AreEqual(1, site.Effects);
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.type === 'response.completed')"));
+  }
+
+  [TestMethod]
   [DataRow("codex", "browser host bridge codex")]
   [DataRow("claude-code", "browser host bridge claude code")]
   [DataRow("opencode", "browser host bridge opencode")]
@@ -356,6 +448,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await NavigateAsync(site.Url);
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = prompt,
       model = "qwen3.8:27b-gpu0",
       history = Array.Empty<object>(),
@@ -402,9 +495,9 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
     await Page.WaitForFunctionAsync("agentBrowser.view?.title === 'Direct interaction'");
     var screen = Page.Locator("#browser-screen");
-    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').naturalWidth === 1280");
+    await WaitForBrowserFrameAsync();
     var bounds = (await screen.BoundingBoxAsync())!;
-    await screen.ClickAsync(new() { Position = new() { X = 100 * bounds.Width / 1280, Y = 55 * bounds.Height / 800 } });
+    await screen.ClickAsync(new() { Position = new() { X = 100 * bounds.Width / _view!["viewportWidth"]!.GetValue<int>(), Y = 55 * bounds.Height / _view["viewportHeight"]!.GetValue<int>() } });
     await Page.Keyboard.TypeAsync("Olá, navegação normal!");
     await Page.Keyboard.PressAsync("Backspace");
     await Page.Keyboard.PressAsync("Enter");
@@ -502,6 +595,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     var before = _environment.FakeOllama.Requests.Count;
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "Inspect this browser",
       model = "qwen3-coder:30b",
       browserSessionId = explicitOwner ? _owner : "another-window",
@@ -572,7 +666,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await OpenBrowserAsync();
     await ActAsync(new { action = "navigate", revision = Revision(), url = site.Url + "font" });
     await site.SlowFontRequested.Task.WaitAsync(TimeSpan.FromSeconds(10));
-    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').src.startsWith('blob:') && document.getElementById('browser-screen').naturalWidth === 1280 && document.getElementById('browser-screen').getAttribute('aria-busy') === 'false'");
+    await WaitForBrowserFrameAsync();
     await Expect(Page.Locator("#browser-screen")).ToBeVisibleAsync();
     using var image = await _environment.HttpClient.GetAsync($"api/agent-browser/{_view!["id"]}/screenshot?browserSessionId={_owner}");
     image.EnsureSuccessStatusCode();
@@ -591,7 +685,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await Page.Locator("#browser-navigation button[type=submit]").ClickAsync();
     await Page.WaitForFunctionAsync("agentBrowser.view?.title === 'Live animation'");
     var commandMilliseconds = watch.ElapsedMilliseconds;
-    await Page.WaitForFunctionAsync("document.getElementById('browser-screen').naturalWidth === 1280");
+    await WaitForBrowserFrameAsync();
     var firstFrame = await Page.Locator("#browser-screen").GetAttributeAsync("src");
     var revision = await Page.EvaluateAsync<int>("agentBrowser.view.revision");
     await Page.WaitForFunctionAsync("old => document.getElementById('browser-screen').src !== old", firstFrame);
@@ -749,12 +843,25 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     if (!recover) await Expect(Page.Locator(".message.assistant").Last).ToContainTextAsync("expected page result could not be verified");
   }
 
+  private async Task WaitForBrowserFrameAsync()
+  {
+    await Page.WaitForFunctionAsync("""
+      () => { const image = document.getElementById('browser-screen'); const viewport = document.querySelector('.browser-viewport');
+        return agentBrowser.view && agentBrowser.view.viewportWidth === Math.min(4096, viewport.clientWidth)
+          && agentBrowser.view.viewportHeight === Math.min(4096, viewport.clientHeight)
+          && image.naturalWidth === agentBrowser.view.viewportWidth && image.naturalHeight === agentBrowser.view.viewportHeight
+          && image.style.pointerEvents !== 'none' && image.getAttribute('aria-busy') === 'false'; }
+      """);
+    _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
+  }
+
   private async Task OpenBrowserAsync(bool navigate = true)
   {
     if (navigate) await Page.GotoAsync("/");
     await Page.Locator("#new-conversation-tools").ClickAsync();
     await Page.Locator("#open-agent-browser").ClickAsync();
     await Page.WaitForFunctionAsync("agentBrowser.view !== null", null, new() { Timeout = 30_000 });
+    await WaitForBrowserFrameAsync();
     _owner = await Page.EvaluateAsync<string>("state.browserSessionId");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
   }

@@ -533,6 +533,8 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
       output_tokens_details = new { reasoning_tokens = 5 }
     };
     var input = root.GetProperty("input");
+    if (body.Contains("chat workspace read request timed hard deadline", StringComparison.Ordinal))
+      await Task.Delay(15_000, cancellationToken);
     if (body.Contains("chat workspace read request", StringComparison.OrdinalIgnoreCase)
       && input.EnumerateArray().Any(item => item.TryGetProperty("type", out var type) && type.GetString() == "function_call_output"))
     {
@@ -640,8 +642,12 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
         foreach (var item in output.Take(2))
           await WriteSseAsync(context.Response, new { type = "response.output_item.done", item }, cancellationToken);
       await WriteSseAsync(context.Response, new { type = "response.output_text.delta", delta = text }, cancellationToken);
-      if (!body.Contains("trigger-openai-truncated", StringComparison.Ordinal))
+      if (!body.Contains("trigger-openai-truncated", StringComparison.Ordinal)
+        && !body.Contains("cancel before completion", StringComparison.Ordinal))
         await WriteSseAsync(context.Response, new { type = $"response.{status}", response }, cancellationToken);
+      // Codex ends its turn after the terminal frame, before the provider closes HTTP.
+      if (body.Contains("cloud transport fixture streaming", StringComparison.Ordinal))
+        await Task.Delay(TimeSpan.FromSeconds(20), cancellationToken);
       context.Response.Close();
       return;
     }

@@ -113,6 +113,7 @@ public sealed record PrepareSupervisionRunRequest(
   string Model,
   string Harness,
   string BrowserSessionId,
+  string WorkspaceId,
   string? ConversationSessionId = null,
   string ApprovalPolicy = "auto",
   string ResumePolicy = SupervisionResumePolicies.Manual,
@@ -739,6 +740,12 @@ public static class SupervisionRequestPolicy
     }
 
     return normalized;
+  }
+
+  public static string WorkspacePathHash(string path)
+  {
+    var canonical = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+    return Hash(OperatingSystem.IsWindows() ? canonical.ToUpperInvariant() : canonical);
   }
 
   public static string Hash(string value)

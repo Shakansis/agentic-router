@@ -7,6 +7,9 @@ namespace AgenticRouter.Api.WorkspaceProfiles;
 
 public sealed record WorkspaceProfileData
 {
+  [System.Text.Json.Serialization.JsonIgnore]
+  public bool Transient { get; init; }
+
   public string Id { get; init; } = string.Empty;
 
   public string Name { get; init; } = string.Empty;
@@ -32,6 +35,13 @@ public sealed record WorkspaceProfileData
   public IReadOnlyList<WorkspaceProcessPermissionData> ProcessPermissions { get; init; } = [];
 
   public ProjectKnowledgeSettings Knowledge { get; init; } = new();
+
+  public ApplicationSettings ApplyTo(ApplicationSettings settings) => settings with
+  {
+    TrustedWorkspacePath = Path,
+    ValidationProfile = ValidationProfile,
+    DefaultModel = string.IsNullOrWhiteSpace(DefaultModel) ? settings.DefaultModel : DefaultModel
+  };
 }
 
 public sealed record WorkspaceProfileDocument

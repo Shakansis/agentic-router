@@ -318,113 +318,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
           await HandleInstalledHarnessProbeAsync(context, document.RootElement, cancellationToken);
           return;
         }
-        var fixture = document.RootElement.GetProperty("fixture").GetString()!;
-        if (fixture == "codex interrupted reasoning fixture")
-        {
-          ResponsesReasoningRequests.Enqueue(JsonNode.Parse(document.RootElement.GetRawText())!.AsObject());
-          await WriteJsonAsync(context.Response, HttpStatusCode.OK,
-            new { status = "completed", output = Array.Empty<object>(), usage = new { output_tokens = 1 } }, cancellationToken);
-          return;
-        }
-        var limitNames = new[] { "max_tokens", "max_completion_tokens", "max_output_tokens" };
-        var limits = limitNames.Where(name => document.RootElement.TryGetProperty(name, out _)).ToArray();
-        CompatibilityRequests.Enqueue((fixture, path, limits.Length == 1
-          ? document.RootElement.GetProperty(limits[0]).GetInt32()
-          : path == "/api/generate" ? document.RootElement.GetProperty("options").GetProperty("num_predict").GetInt32()
-          : null, limits.Length, context.Request.ContentType));
-        var call = document.RootElement.GetProperty("call").GetInt32();
-        if (fixture.Contains("all rejected", StringComparison.Ordinal)
-          || call == 2 && (fixture.Contains("rejected last", StringComparison.Ordinal)
-            || fixture.Contains("server failure last", StringComparison.Ordinal)))
-        {
-          await WriteJsonAsync(context.Response, fixture.Contains("rejected last", StringComparison.Ordinal)
-            || fixture.Contains("all rejected", StringComparison.Ordinal)
-            ? HttpStatusCode.BadRequest : HttpStatusCode.InternalServerError,
-            new { error = "Deterministic provider failure." }, cancellationToken);
-          return;
-        }
-        var output = call == 0 ? 40 : 60;
-        var usage = path == "/v1/chat/completions"
-          ? new JsonObject { ["completion_tokens"] = output }
-          : new JsonObject { ["output_tokens"] = output };
-        var final = new JsonObject();
-        if (fixture.Contains("global output fixture", StringComparison.Ordinal))
-        {
-          var reason = call == 0 ? "length" : "stop";
-          if (path == "/v1/chat/completions")
-            final["choices"] = new JsonArray(new JsonObject { ["finish_reason"] = reason });
-          else if (path == "/v1/messages")
-          {
-            final["type"] = "message_delta";
-            final["delta"] = new JsonObject { ["stop_reason"] = call == 0 ? "max_tokens" : "end_turn" };
-          }
-          else
-          {
-            final["status"] = call == 0 ? "incomplete" : "completed";
-            if (call == 0) final["incomplete_details"] = new JsonObject { ["reason"] = "max_output_tokens" };
-          }
-        }
-        if (!fixture.Contains("missing usage", StringComparison.Ordinal)) final["usage"] = usage;
-        if (fixture.Contains("null delta", StringComparison.Ordinal))
-        {
-          final["choices"] = new JsonArray(new JsonObject { ["delta"] = null, ["finish_reason"] = "stop" });
-          final["message"] = null;
-        }
-        if (!fixture.Contains("stream only", StringComparison.Ordinal))
-          final["timings"] = new JsonObject { ["predicted_ms"] = call == 0 ? 1000 : 3000 };
-        if (path == "/api/generate")
-        {
-          final.Remove("usage");
-          final.Remove("timings");
-          final["response"] = "";
-          final["done"] = true;
-          final["eval_count"] = output;
-          final["eval_duration"] = call == 0 ? 1_000_000_000L : 3_000_000_000L;
-        }
-        if (fixture.Contains("nonstream first", StringComparison.Ordinal) && call == 0)
-        {
-          await WriteJsonAsync(context.Response, HttpStatusCode.OK, final, cancellationToken);
-          return;
-        }
-        context.Response.ContentType = path == "/api/generate" ? "application/x-ndjson" : "text/event-stream";
-        context.Response.SendChunked = true;
-        async Task FrameAsync(object value)
-        {
-          var bytes = Encoding.UTF8.GetBytes((path == "/api/generate" ? "" : "data: ") + JsonSerializer.Serialize(value) + "\n\n");
-          await context.Response.OutputStream.WriteAsync(bytes, cancellationToken);
-          await context.Response.OutputStream.FlushAsync(cancellationToken);
-        }
-        await FrameAsync(new { type = "metadata" });
-        await Task.Delay(call == 0 ? 240 : 70, cancellationToken);
-        object Delta(string value) => path switch
-        {
-          "/api/generate" => new { response = value, done = false },
-          "/v1/responses" => new { type = "response.reasoning_summary_text.delta", delta = value },
-          "/v1/messages" => new { type = "content_block_delta", delta = new { thinking = value } },
-          _ => new { choices = new[] { new { delta = new { reasoning = value } } } }
-        };
-        if (fixture.Contains("buffered", StringComparison.Ordinal))
-        {
-          var bytes = Encoding.UTF8.GetBytes(string.Join("", new object[]
-          {
-            Delta("first"), Delta("last"),
-            new JsonObject { ["type"] = "response.completed", ["response"] = final }
-          }.Select(value => "data: " + JsonSerializer.Serialize(value) + "\n\n")));
-          await context.Response.OutputStream.WriteAsync(bytes, cancellationToken);
-          context.Response.Close();
-          return;
-        }
-        await FrameAsync(Delta("first"));
-        if (path == "/api/generate" && fixture.Contains("malformed metadata", StringComparison.Ordinal))
-        {
-          await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes("{bad-metadata}\n\n"), cancellationToken);
-          await context.Response.OutputStream.FlushAsync(cancellationToken);
-        }
-        await Task.Delay(150, cancellationToken);
-        await FrameAsync(Delta("last"));
-        await FrameAsync(path == "/v1/responses"
-          ? new JsonObject { ["type"] = "response.completed", ["response"] = final } : final);
-        context.Response.Close();
+        await HandleInferenceFixtureAsync(context, document.RootElement, path!, cancellationToken);
         return;
       }
 
@@ -752,6 +646,124 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     );
   }
 
+  private async Task HandleInferenceFixtureAsync(HttpListenerContext context, JsonElement root, string path, CancellationToken cancellationToken)
+  {
+    var fixture = root.GetProperty("fixture").GetString()!;
+    if (fixture == "codex interrupted reasoning fixture")
+    {
+      ResponsesReasoningRequests.Enqueue(JsonNode.Parse(root.GetRawText())!.AsObject());
+      await WriteJsonAsync(context.Response, HttpStatusCode.OK,
+        new { status = "completed", output = Array.Empty<object>(), usage = new { output_tokens = 1 } }, cancellationToken);
+      return;
+    }
+    var limitNames = new[] { "max_tokens", "max_completion_tokens", "max_output_tokens" };
+    var limits = limitNames.Where(name => root.TryGetProperty(name, out _)).ToArray();
+    CompatibilityRequests.Enqueue((fixture, path, limits.Length == 1
+      ? root.GetProperty(limits[0]).GetInt32()
+      : path is "/api/generate" or "/api/chat" ? root.GetProperty("options").GetProperty("num_predict").GetInt32()
+      : null, path is "/api/generate" or "/api/chat" ? 1 : limits.Length, context.Request.ContentType));
+    var call = root.GetProperty("call").GetInt32();
+    if (fixture.Contains("all rejected", StringComparison.Ordinal)
+      || call == 2 && (fixture.Contains("rejected last", StringComparison.Ordinal)
+        || fixture.Contains("server failure last", StringComparison.Ordinal)))
+    {
+      await WriteJsonAsync(context.Response, fixture.Contains("rejected last", StringComparison.Ordinal)
+        || fixture.Contains("all rejected", StringComparison.Ordinal)
+        ? HttpStatusCode.BadRequest : HttpStatusCode.InternalServerError,
+        new { error = "Deterministic provider failure." }, cancellationToken);
+      return;
+    }
+    var output = call == 0 ? 40 : 60;
+    var usage = path == "/v1/chat/completions"
+      ? new JsonObject { ["completion_tokens"] = output }
+      : new JsonObject { ["output_tokens"] = output };
+    var final = new JsonObject();
+    if (fixture.Contains("global output fixture", StringComparison.Ordinal))
+    {
+      var reason = call == 0 ? "length" : "stop";
+      if (path == "/v1/chat/completions")
+        final["choices"] = new JsonArray(new JsonObject { ["finish_reason"] = reason });
+      else if (path == "/v1/messages")
+      {
+        final["type"] = "message_delta";
+        final["delta"] = new JsonObject { ["stop_reason"] = call == 0 ? "max_tokens" : "end_turn" };
+      }
+      else
+      {
+        final["status"] = call == 0 ? "incomplete" : "completed";
+        if (call == 0) final["incomplete_details"] = new JsonObject { ["reason"] = "max_output_tokens" };
+      }
+    }
+    if (!fixture.Contains("missing usage", StringComparison.Ordinal)) final["usage"] = usage;
+    if (fixture.Contains("null delta", StringComparison.Ordinal))
+    {
+      final["choices"] = new JsonArray(new JsonObject { ["delta"] = null, ["finish_reason"] = "stop" });
+      final["message"] = null;
+    }
+    if (!fixture.Contains("stream only", StringComparison.Ordinal))
+      final["timings"] = new JsonObject { ["predicted_ms"] = call == 0 ? 1000 : 3000 };
+    if (path is "/api/generate" or "/api/chat")
+    {
+      final.Remove("usage");
+      final.Remove("timings");
+      final.Remove("status");
+      final.Remove("incomplete_details");
+      if (path == "/api/chat") final["message"] = new JsonObject { ["role"] = "assistant", ["content"] = "" };
+      else final["response"] = "";
+      final["done"] = true;
+      final["done_reason"] = fixture.Contains("global output fixture", StringComparison.Ordinal) && call == 0 ? "length" : "stop";
+      if (!fixture.Contains("missing usage", StringComparison.Ordinal)) final["eval_count"] = output;
+      if (!fixture.Contains("stream only", StringComparison.Ordinal)) final["eval_duration"] = call == 0 ? 1_000_000_000L : 3_000_000_000L;
+    }
+    if (fixture.Contains("nonstream first", StringComparison.Ordinal) && call == 0)
+    {
+      await WriteJsonAsync(context.Response, HttpStatusCode.OK, final, cancellationToken);
+      return;
+    }
+    var native = path is "/api/generate" or "/api/chat";
+    context.Response.ContentType = native ? "application/x-ndjson" : "text/event-stream";
+    context.Response.SendChunked = true;
+    async Task FrameAsync(object value)
+    {
+      var bytes = Encoding.UTF8.GetBytes((native ? "" : "data: ") + JsonSerializer.Serialize(value) + "\n\n");
+      await context.Response.OutputStream.WriteAsync(bytes, cancellationToken);
+      await context.Response.OutputStream.FlushAsync(cancellationToken);
+    }
+    await FrameAsync(new { type = "metadata" });
+    await Task.Delay(call == 0 ? 240 : 70, cancellationToken);
+    object Delta(string value) => path switch
+    {
+      "/api/generate" => new { response = value, done = false },
+      "/api/chat" => new { message = new { role = "assistant", thinking = value, content = "" }, done = false },
+      "/v1/responses" => new { type = "response.reasoning_summary_text.delta", delta = value },
+      "/v1/messages" => new { type = "content_block_delta", delta = new { thinking = value } },
+      _ => new { choices = new[] { new { delta = new { reasoning = value } } } }
+    };
+    if (fixture.Contains("buffered", StringComparison.Ordinal))
+    {
+      var bytes = Encoding.UTF8.GetBytes(string.Join("", new object[]
+      {
+            Delta("first"), Delta("last"),
+            native ? final : new JsonObject { ["type"] = "response.completed", ["response"] = final }
+      }.Select(value => (native ? "" : "data: ") + JsonSerializer.Serialize(value) + "\n\n")));
+      await context.Response.OutputStream.WriteAsync(bytes, cancellationToken);
+      context.Response.Close();
+      return;
+    }
+    await FrameAsync(Delta("first"));
+    if (path == "/api/generate" && fixture.Contains("malformed metadata", StringComparison.Ordinal))
+    {
+      await context.Response.OutputStream.WriteAsync(Encoding.UTF8.GetBytes("{bad-metadata}\n\n"), cancellationToken);
+      await context.Response.OutputStream.FlushAsync(cancellationToken);
+    }
+    await Task.Delay(150, cancellationToken);
+    await FrameAsync(Delta("last"));
+    await FrameAsync(path == "/v1/responses"
+      ? new JsonObject { ["type"] = "response.completed", ["response"] = final } : final);
+    context.Response.Close();
+    return;
+  }
+
   private async Task HandleChatAsync(
     HttpListenerContext context,
     CancellationToken cancellationToken
@@ -762,6 +774,20 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       cancellationToken: cancellationToken
     );
     var root = document.RootElement;
+    if (root.TryGetProperty("messages", out var fixtureMessages))
+      foreach (var message in fixtureMessages.EnumerateArray())
+        if (message.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String
+          && content.GetString() is { } text && text.StartsWith("AR_INFERENCE_FIXTURE\n", StringComparison.Ordinal))
+        {
+          var metadata = JsonNode.Parse(text["AR_INFERENCE_FIXTURE\n".Length..])!;
+          var request = JsonNode.Parse(root.GetRawText())!.AsObject();
+          request["fixture"] = metadata["fixture"]!.DeepClone();
+          request["call"] = metadata["call"]!.DeepClone();
+          using var fixtureDocument = JsonDocument.Parse(request.ToJsonString());
+          await HandleInferenceFixtureAsync(context, fixtureDocument.RootElement, "/api/chat", cancellationToken);
+          return;
+        }
+
     var model = root.GetProperty(
       "model"
     ).GetString() ?? string.Empty;
@@ -7323,6 +7349,20 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     CancellationToken cancellationToken
   )
   {
+    var timedPrompt = messages.LastOrDefault(message => message.Role == "user");
+    if (timedPrompt?.Content.Contains("chat workspace read request timed", StringComparison.Ordinal) == true)
+    {
+      var concluding = messages.Any(message => message.Role == "system"
+        && message.Content.Contains("The time available for gathering evidence has ended.", StringComparison.Ordinal));
+      var resultCount = messages.Count(message => message.Role == "tool");
+      var hardDeadline = timedPrompt.Content.Contains("hard deadline", StringComparison.Ordinal);
+      await WriteStreamingToolResponseAsync(response, model,
+        concluding ? "Timed Chat answered from collected evidence, with remaining work disclosed." : string.Empty,
+        hardDeadline || resultCount > 0 && !concluding ? "The provider is still considering the collected evidence." : null,
+        concluding ? null : new[] { new { function = new { name = "read_file", arguments = new { path = "chat-readable.txt" } } } },
+        hardDeadline ? 15_000 : 3_000, cancellationToken);
+      return;
+    }
     var adaptiveRead = messages.LastOrDefault(message => message.Role == "user"
       && message.Content.Contains("READ_ARGUMENTS:", StringComparison.Ordinal));
     if (adaptiveRead is not null)
@@ -7409,9 +7449,9 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       );
       return;
     }
-    var budgetFinalization = budgetAttempt && toolResultCount > 8;
+    var budgetFinalization = budgetAttempt && toolResultCount >= 12;
     var content = budgetFinalization
-      ? "Chat completed from the eight trusted-workspace reads already collected."
+      ? "Chat completed from twelve trusted-workspace reads already collected."
       : toolResult is null
         ? mixedContentAttempt
           ? "This non-terminal preamble must never become visible."

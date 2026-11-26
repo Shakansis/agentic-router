@@ -159,6 +159,7 @@ public sealed class SupervisionSessionIsolationEndToEndTests
   {
     var prepared = await PostAsync("/api/supervision/runs/prepare", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       objective = "session isolation fixture: create isolation-001.txt and isolation-002.txt containing isolated."
         + (resume ? " pause for resume" : "")
         + (correction ? " corrective worker" : ""),
@@ -181,6 +182,7 @@ public sealed class SupervisionSessionIsolationEndToEndTests
       })).text()
       """, new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "Inspect the workspace: session isolation fixture direct.",
       model = Model(harness),
       harness,

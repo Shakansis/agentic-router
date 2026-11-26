@@ -107,6 +107,7 @@ public sealed class BenchmarkProductionExecuteRunner : IBenchmarkProductionExecu
       prompt,
       model,
       [],
+      WorkspaceId: $"benchmark-{workspace.Id}",
       InteractionMode: "execute",
       Harness: harness,
       ApprovalPolicy: "auto",

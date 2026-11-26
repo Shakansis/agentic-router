@@ -11,6 +11,16 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
   [TestMethod]
   [DataRow("codex")]
   [DataRow("claude-code")]
+  [DataRow("opencode")]
+  [DataRow("qwen-code")]
+  [DoNotParallelize]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public Task InstalledHarnessAppliesHostContextWithoutPerformanceOptions(string harness) =>
+    VerifyAsync(harness, false, contextOnly: true);
+
+  [TestMethod]
+  [DataRow("codex")]
+  [DataRow("claude-code")]
   [DoNotParallelize]
   [Timeout(120_000, CooperativeCancellation = true)]
   public Task InstalledNativeMutationPersistsOriginalBeforeApprovalAndRollsBack(string harness) =>
@@ -103,7 +113,7 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
   [Timeout(120_000, CooperativeCancellation = true)]
   public Task InstalledCodexPatchRejectsMoveDestinationEscape() => VerifyAsync("codex", true, moveOutside: true);
 
-  private async Task VerifyAsync(string harness, bool patch, bool outside = false, bool ask = false, bool moveOutside = false, bool reads = false, bool disconnect = false, bool json = false, bool jsonError = false, string? contentType = null, int? draft = null, bool nativeMutation = false, bool disableThinking = false)
+  private async Task VerifyAsync(string harness, bool patch, bool outside = false, bool ask = false, bool moveOutside = false, bool reads = false, bool disconnect = false, bool json = false, bool jsonError = false, string? contentType = null, int? draft = null, bool nativeMutation = false, bool disableThinking = false, bool contextOnly = false)
   {
     if (Environment.GetEnvironmentVariable("AGENTIC_ROUTER_INSTALLED_HARNESS_E2E") != "1")
       Assert.Inconclusive("Opt in with real executable overrides; provider remains deterministic and local.");
@@ -111,8 +121,8 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
     await File.WriteAllTextAsync(Path.Combine(environment.WorkspaceDirectory, "fixture-baseline.txt"),
       "Baseline for the isolated harness integration workspace.\n");
     environment.FakeOllama.InstalledHarnessProbe = true;
-    environment.FakeOllama.InstalledNativeCompatibilityProbe = draft is not null || disableThinking;
-    if (disableThinking) await File.WriteAllTextAsync(Path.Combine(environment.WorkspaceDirectory, "initial.txt"), "NATIVE_COMPATIBILITY_READ_OK");
+    environment.FakeOllama.InstalledNativeCompatibilityProbe = draft is not null || disableThinking || contextOnly;
+    if (disableThinking || contextOnly) await File.WriteAllTextAsync(Path.Combine(environment.WorkspaceDirectory, "initial.txt"), "NATIVE_COMPATIBILITY_READ_OK");
     environment.FakeOllama.InstalledNativeReadPath = Path.Combine(environment.WorkspaceDirectory, nativeMutation ? "crlf-probe.txt" : "initial.txt");
     byte[]? originalBytes = null;
     if (nativeMutation)
@@ -162,7 +172,7 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       await Page.GotoAsync(environment.BaseUri.ToString());
       await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
       using (var initialized = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision",
-        new { windowId = Guid.NewGuid().ToString("N"), choice = "initialize" }))
+        new { workspaceId = await Page.EvaluateAsync<string>("activeWorkspaceProfile().id"), windowId = Guid.NewGuid().ToString("N"), choice = "initialize" }))
       {
         Assert.IsTrue(initialized.IsSuccessStatusCode, await initialized.Content.ReadAsStringAsync());
       }
@@ -178,6 +188,7 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       await Page.Locator("#approval-policy").SelectOptionAsync(ask ? "ask" : "auto");
       await Page.Locator("#harness-selector").SelectOptionAsync(harness);
       if (disableThinking) await Page.Locator("#thinking-selector").SelectOptionAsync("none");
+      else if (contextOnly) await Page.Locator("#thinking-selector").SelectOptionAsync("low");
       await Page.Locator("#message-input").FillAsync(patch
         ? "Replace OLD_VALUE with NEW_VALUE in crlf-probe.txt using apply_patch, preserve other bytes, then respond INSTALLED_HARNESS_OK."
         : reads ? "Inspect index.html using the Host read-only tools, then respond INSTALLED_HARNESS_OK. Do not modify files."
@@ -212,6 +223,20 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       var review = JsonNode.Parse(await environment.HttpClient.GetStringAsync($"api/execution-sessions/{id}/review"))!;
       if (!outside && !moveOutside) Assert.IsTrue(review["summary"]!["state"]!.GetValue<string>().StartsWith("completed", StringComparison.Ordinal));
       Assert.IsNotEmpty(environment.FakeOllama.InstalledHarnessRequests);
+      if (contextOnly)
+      {
+        foreach (var request in environment.FakeOllama.InstalledHarnessRequests)
+        {
+          var options = request.GetProperty("options");
+          Assert.AreEqual(32_768, options.GetProperty("num_ctx").GetInt32());
+          Assert.IsFalse(options.TryGetProperty("draft_num_predict", out _));
+          Assert.IsFalse(options.TryGetProperty("num_batch", out _));
+          Assert.IsTrue(request.TryGetProperty("keep_alive", out _));
+        }
+        Assert.IsTrue(environment.FakeOllama.InstalledHarnessRequests.Any(request => request.GetProperty("messages").EnumerateArray()
+          .Any(message => message.GetProperty("role").GetString() == "tool" && message.GetProperty("content").GetString()!.Contains("NATIVE_COMPATIBILITY_READ_OK", StringComparison.Ordinal))),
+          "Context enforcement must preserve the tool continuation without performance options.");
+      }
       if (disableThinking)
       {
         Assert.IsNotEmpty(environment.FakeOllama.InstalledHarnessRequests);

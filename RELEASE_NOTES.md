@@ -1,3 +1,21 @@
+# Agentic Router v0.18.0 alpha
+
+**Breaking API change.** Obtain a registered project ID from `GET /api/workspaces`
+and include it as `workspaceId` in the JSON body for:
+
+- `POST /api/chat/stream` (Chat and Execute)
+- `POST /api/supervision/runs/prepare`
+- `POST /api/story-editor/proposals`
+- `POST /api/history-files/git-decision`
+
+Missing or blank IDs return HTTP 400 and unknown IDs return HTTP 404. The Host
+binds the run, approvals, validation, history and undo to the requested project.
+The browser and bundled benchmark client send the ID explicitly.
+
+Agent Browser adds an interactive browser pane, visible activity and manual
+input. This version also includes Codex OpenAI transport, hybrid supervision
+routes and a configurable Chat response time budget that pauses for user decisions.
+
 # Agentic Router v0.17.0 alpha
 
 Shared-composer tool tabs, a compact Storytelling Editor and OpenAI Responses.

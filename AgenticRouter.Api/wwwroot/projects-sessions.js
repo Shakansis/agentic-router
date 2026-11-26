@@ -1742,6 +1742,7 @@ async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id) 
         state.browserSessionId = session.activeChatRun?.browserSessionId ?? nextBrowserSessionId;
         persistBrowserSessionId(state.browserSessionId);
         state.conversationSessionId = session.id;
+        state.conversationWorkspaceId = session.workspaceId;
         restoreSpecialistControl(session);
         renderSupervisionRecovery();
         state.history = session.messages.map(
@@ -2204,9 +2205,10 @@ async function restoreLiveChatRun() {
       null
     );
     if (run.conversationSessionId && run.historyAvailable) {
-      await openConversation(run.conversationSessionId, saved.workspaceId);
+      await openConversation(run.conversationSessionId, run.workspaceId);
     } else {
       state.browserSessionId = run.browserSessionId;
+      state.conversationWorkspaceId = run.workspaceId;
       state.conversationSessionId = run.conversationSessionId;
       persistBrowserSessionId(state.browserSessionId);
       state.interactionMode = run.interactionMode;
@@ -2265,7 +2267,7 @@ function rememberLiveChatRun(id, conversationSessionId = state.conversationSessi
   localStorage.setItem("agentic-router.live-chat-run", JSON.stringify({
     id,
     conversationSessionId,
-    workspaceId: activeWorkspaceProfile()?.id,
+    workspaceId: previous?.workspaceId ?? state.conversationWorkspaceId ?? activeWorkspaceProfile()?.id,
     supervisionRunId: supervisionRunId ?? previous?.supervisionRunId ?? null,
     supervisionSequence: supervisionSequence ?? previous?.supervisionSequence ?? 0
   }));

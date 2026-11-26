@@ -11,6 +11,7 @@ public sealed record StoryEditorRequest(
   string Document,
   int SelectionStart,
   int SelectionEnd,
+  string WorkspaceId,
   string Model = "auto",
   string? Instruction = null,
   string? Thinking = null
@@ -100,7 +101,7 @@ public sealed class StoryEditorService(IChatStreamService chat, IMarkdownRendere
     string? model = null;
     try
     {
-      await foreach (var item in chat.StreamAsync(new ChatRequest(message, request.Model, [],
+      await foreach (var item in chat.StreamAsync(new ChatRequest(message, request.Model, [], request.WorkspaceId,
         BrowserSessionId: "story-editor-" + id, Specialist: "rpg-storytelling", Thinking: request.Thinking)
       { MinimumKeepAliveSeconds = 1800 }, id, token))
       {

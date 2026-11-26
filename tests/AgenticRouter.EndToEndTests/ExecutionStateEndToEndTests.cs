@@ -171,6 +171,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     var savedRun = await Page.EvaluateAsync<string>("JSON.parse(localStorage.getItem('agentic-router.live-chat-run')).id");
     using var duplicate = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       chatRunId = savedRun,
       message = "Must not be submitted twice",
       model = "qwen3.8:27b-gpu0"
@@ -2918,6 +2919,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     );
     using (var invalid = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "execute create file",
       model = "missing-replacement-model:latest",
       interactionMode = "execute",
@@ -2937,6 +2939,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "execute create file",
         model = "auto",
         history = Array.Empty<object>(),
@@ -4798,6 +4801,49 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         Exact = true
       }
     ).ClickAsync();
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ExplicitWorkspaceApprovalPersistsOnlyInB()
+  {
+    var projectA = await ActiveWorkspaceIdAsync();
+    var directory = _environment.CreateWorkspaceDirectory("permission-b");
+    using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces", new { name = "Permission B", path = directory });
+    created.EnsureSuccessStatusCode();
+    var projectB = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    await Page.GotoAsync("/");
+    var approved = await Page.EvaluateAsync<bool>("""
+      async workspaceId => {
+        const browserSessionId = "explicit-approval";
+        const response = await fetch("/api/chat/stream", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ workspaceId, browserSessionId, message: "execute powershell process",
+            model: "auto", interactionMode: "execute", approvalPolicy: "ask", executionStrategy: "direct" })
+        });
+        let remembered = false;
+        for await (const event of readStreamEvents(response.body)) {
+          if (event.type === "action.awaiting-approval") {
+            const action = event.localAction;
+            const decision = await fetch(`/api/actions/${action.actionId}/decision`, {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ browserSessionId, executionSessionId: action.executionSessionId,
+                approved: true, rememberForWorkspace: true })
+            });
+            if (!decision.ok) throw new Error(await decision.text());
+            remembered = (await decision.json()).rememberedForWorkspace;
+          }
+          if (event.type === "error") throw new Error(event.error.message);
+        }
+        return remembered;
+      }
+      """, projectB);
+    Assert.IsTrue(approved);
+    var projects = await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/workspaces");
+    Assert.AreEqual(projectA, projects!["activeWorkspaceId"]?.ToString());
+    var profiles = projects["profiles"]!.AsArray();
+    Assert.IsEmpty(profiles.Single(profile => profile!["id"]?.ToString() == projectA)!["processPermissions"]!.AsArray());
+    Assert.HasCount(1, profiles.Single(profile => profile!["id"]?.ToString() == projectB)!["processPermissions"]!.AsArray());
   }
 
   [TestMethod]
@@ -8449,6 +8495,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "Return exact provider usage after trimming.",
         model = "alpha:latest",
         history = new[]
@@ -9709,6 +9756,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = secretMarker + new string('x', 132_000),
         model = "alpha:latest",
         history = Array.Empty<object>(),
@@ -9826,6 +9874,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "TRACE_DIAGNOSTIC_INVESTIGATION_V1\n"
           + $"Trace ID: {canonicalTrace}\n"
           + "Analyze only the sanitized Host evidence.",
@@ -9893,6 +9942,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = "Answer using the retained recent turn.",
           model = "alpha:latest",
           history,
@@ -10117,6 +10167,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "TRACE_DIAGNOSTIC_INVESTIGATION_V1\n"
           + $"Trace ID: {traceId}\n"
           + "Analyze only the sanitized Host evidence.",
@@ -10206,6 +10257,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "execute read file",
         model = "command-r:latest",
         history,
@@ -10249,6 +10301,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "execute " + new string('q', 30_000),
         model = "command-r:latest",
         history = Array.Empty<object>(),
@@ -10394,6 +10447,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = "vertical two host bridge opencode",
           model = "qwen3.8:27b-gpu0",
           history = Array.Empty<object>(),
@@ -10483,6 +10537,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "vertical two process host bridge opencode",
         model = "qwen3.8:27b-gpu0",
         history = Array.Empty<object>(),
@@ -10581,6 +10636,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = $"Concurrent trace request {index}.",
           model = "alpha:latest",
           history = Array.Empty<object>(),
@@ -10635,6 +10691,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "execute create file",
         model = "alpha:latest",
         history,
@@ -10677,6 +10734,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "api/chat/stream",
         new
         {
+          workspaceId = await ActiveWorkspaceIdAsync(),
           message = "",
           model = "alpha:latest",
           history = Array.Empty<object>(),

@@ -14,6 +14,22 @@ snapshot. The stream stops while the browser tool or the AR document is hidden,
 and resumes when visible. It does not embed remote HTML or relax CORS, CSP or frame restrictions. The UI
 communicates only with AR. No browser or model is downloaded automatically.
 
+The page viewport follows the available tool-pane width and height, including
+split-divider, composer and window resizing. The Host changes the actual Chromium
+viewport; it does not stretch a fixed 1280 x 800 image. Resize notifications are
+coalesced and serialized with manual inputs. Mouse coordinates and the agent
+pointer use the current viewport dimensions. The display streams viewport-sized
+frames in memory, without adding screenshot files or a frame backlog. A resize
+refreshes the DOM observation and revision, so existing stale-action recovery
+continues to protect interactions. The owner-checked `/viewport` endpoint accepts
+dimensions from 1 to 4096 pixels per axis to bound frame memory; it grants no new
+agent action or arbitrary evaluation capability.
+Static pages receive a fresh display connection after resize, including a priming
+frame at the new dimensions. E2E coverage checks real page pixels as well as pane
+geometry, window/divider resizing, coordinate input and ownership rejection.
+See the [2026-11-12 validation](chat-response-time-budget.md#validation-on-2026-11-12)
+for this increment's build and browser/API evidence.
+
 Each browser window owns an isolated, nonpersistent browser context. AR does not
 attach to the user's personal browser/profile. Closing the tool or resetting the
 conversation requests context closure. Leaving the page sends a best-effort close
@@ -53,6 +69,11 @@ The user authorized browser interactions in both Chat and Execute using the
 current Ask/Auto policy. Inspection, navigation and viewport scrolling are reads;
 clicks, fill, select, keys and accepting dialogs use the common approval service.
 Direct user interaction in the browser pane is already an explicit user action.
+After each Native Execute browser result, the Host closes that planning cycle.
+A successful page action/observation records progress before asking the specialist
+for the next action. Useful browsing therefore does not exhaust a counter intended
+for planning proposals. Unsuccessful actions still consume the existing bounded
+no-progress/recovery budget; Ask/Auto and browser ownership/revision checks remain.
 Click a page field and type directly; text/composition input and key commands
 are serialized so an in-flight request does not discard keystrokes. Escape sends
 the page its Escape key and returns local focus to the address bar. Manual wheel

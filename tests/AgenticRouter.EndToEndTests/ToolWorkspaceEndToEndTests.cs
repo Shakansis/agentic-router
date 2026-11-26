@@ -159,14 +159,14 @@ public sealed class ToolWorkspaceEndToEndTests : ChatEndToEndTestBase<ToolWorksp
     await OpenEditorAsync();
     await Page.Locator("#story-document").FillAsync("Keep this auxiliary draft.");
     var raw = await Page.EvaluateAsync<string>("""
-      async harness => {
+      async ({ harness, workspaceId }) => {
         const response = await fetch('/api/chat/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: 'Inspect the workspace and summarize.', model: 'qwen3.8:27b-gpu0', history: [],
+          body: JSON.stringify({ workspaceId, message: 'Inspect the workspace and summarize.', model: 'qwen3.8:27b-gpu0', history: [],
             interactionMode: 'execute', executionStrategy: 'direct', harness, approvalPolicy: 'auto',
             browserSessionId: `tool-window-${harness}`, specialist: 'rpg-storytelling', toolWindow: captureToolWindowContext() }) });
         return await response.text();
       }
-      """, harness);
+      """, new { harness, workspaceId = await ActiveWorkspaceIdAsync() });
     var events = ParseSseEvents(raw);
     Assert.IsEmpty(events.Where(item => item["type"]!.GetValue<string>() == "error"));
     Assert.HasCount(1, events.Where(item => item["type"]!.GetValue<string>() == "response.completed"));
@@ -234,6 +234,7 @@ public sealed class ToolWorkspaceEndToEndTests : ChatEndToEndTestBase<ToolWorksp
     var count = _environment.FakeOllama.Requests.Count;
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "Invalid context",
       model = "alpha:latest",
       history = Array.Empty<object>(),

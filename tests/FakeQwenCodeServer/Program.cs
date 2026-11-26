@@ -560,12 +560,12 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
   if (text.Contains("global output fixture", StringComparison.Ordinal))
   {
     var recovering = text.Contains("HOST_OUTPUT_LIMIT_RECOVERY_V1", StringComparison.Ordinal);
-    using var providerSettings = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(runtime, "settings.json")));
+    using var providerSettings = JsonDocument.Parse(await File.ReadAllTextAsync(settingsPath));
     var inferenceUrl = providerSettings.RootElement.GetProperty("modelProviders").GetProperty("openai")[0]!
       .GetProperty("baseUrl").GetString();
     using var inferenceClient = new HttpClient();
     using var inferenceResponse = await inferenceClient.PostAsJsonAsync(inferenceUrl + "/chat/completions",
-      new { model = session.Model, fixture = text, call = recovering ? 1 : 0, max_completion_tokens = 4096 });
+      InferenceFixture.Request(session.Model, text, recovering ? 1 : 0, "chat/completions"));
     inferenceResponse.EnsureSuccessStatusCode();
     await inferenceResponse.Content.ReadAsStringAsync();
     await File.AppendAllTextAsync(Path.Combine(runtime, "fake-output-recovery.jsonl"),

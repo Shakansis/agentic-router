@@ -34,9 +34,9 @@ Resume checks provider/model availability and route drift for each role, while
 preserving the existing history, approval and recovery rules. Cloud roles never
 request local GPU placement or managed Ollama startup.
 
-Validation uses running API/browser E2E with provider/harness fakes only at their
-external boundaries. Paid cloud inference is not part of the authorized test
-scope. Required coverage includes Codex OpenAI credential forwarding, isolation,
+Automated validation uses running API/browser E2E with provider/harness fakes only
+at their external boundaries. Real paid inference requires explicit authorization.
+Required coverage includes Codex OpenAI credential forwarding, isolation,
 exact route, Ask/Auto, cloud usage, provider/model substitution, local regression,
 both hybrid directions, unsupported harnesses, resume drift and missing credentials.
 
@@ -46,6 +46,18 @@ Protocol references: [Codex advanced configuration](https://learn.chatgpt.com/do
 uses the Responses wire protocol and a Host loopback base URL, with a placeholder
 transport token. OpenAI organization/project, service tier and output ceiling use
 AR settings; storage and background persistence remain disabled for this route.
+
+Final provider usage takes precedence over cancellation caused by disposing a
+completed harness turn. A cancellation before final usage remains a cancellation;
+closing a completed transport does not emit a warning about failed inference.
+
+For local harness inference, the Host applies its resolved context and keep-alive
+on every request, including when performance settings are Auto. Compatibility
+requests use the existing native Ollama bridge so `options.num_ctx` reaches
+`/api/chat`; native requests receive the same resolved options directly. The
+OpenAI cloud route stays on Responses without Ollama-specific options. This
+avoids changing the global Ollama service or creating model aliases to enforce
+context. See [Ollama's context-size compatibility limitation](https://docs.ollama.com/api/openai-compatibility#setting-the-local-context-size).
 
 ## Validation — 2026-11-12
 
@@ -65,7 +77,8 @@ AR settings; storage and background persistence remain disabled for this route.
 - Local receipts: `.artifacts/agent-browser/TestResults/cloud-regression.trx`,
   `cloud-baseline-check.trx`, and `cloud-baseline-autonomous.trx`.
 
-Providers and external harnesses were simulated only at their external boundaries;
-Host policy, routing, persistence, execution and browser code ran together. No paid
-provider calls were made. Actual paid OpenAI model + installed Codex acceptance
-remains unexecuted; provider/model compatibility cannot be inferred from these fakes.
+In the automated checks above, providers and external harnesses were simulated
+only at their external boundaries; Host policy, routing, persistence, execution
+and browser code ran together. No paid provider calls were made in those checks.
+Subsequent explicitly authorized real-provider acceptance is recorded in
+[the real Codex/cloud acceptance report](cloud-harnesses-real-acceptance-2026-11-12.md).

@@ -235,7 +235,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     await Expect(Page.Locator("#context-usage-limit-details")).ToContainTextAsync("12,288");
     await Expect(Page.Locator("#context-usage-warning")).Not.ToContainTextAsync("model maximum");
     var calls = _environment.FakeOllama.Requests.Count;
-    using var oversized = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new { model = "alpha:latest", message = new string('x', 45000) });
+    using var oversized = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new { workspaceId = await ActiveWorkspaceIdAsync(), model = "alpha:latest", message = new string('x', 45000) });
     var body = await oversized.Content.ReadAsStringAsync();
     Assert.Contains("request-context-does-not-fit", body);
     Assert.HasCount(calls, _environment.FakeOllama.Requests);
@@ -263,6 +263,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     var priorAssistant = "RETAIN-ASSISTANT " + new string('y', 70000);
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       model = "alpha:latest",
       message = "Continue briefly.",
       interactionMode = "chat",

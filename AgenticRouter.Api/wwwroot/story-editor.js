@@ -486,6 +486,7 @@ async function requestStoryProposal(operation) {
       headers: { "Content-Type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
+        workspaceId: state.conversationWorkspaceId ?? activeWorkspaceProfile()?.id,
         operation, document: draft.value, selectionStart: start, selectionEnd: end,
         instruction: storyEditor.elements["story-instruction"].value || null,
         model: elements.modelSelector.value,

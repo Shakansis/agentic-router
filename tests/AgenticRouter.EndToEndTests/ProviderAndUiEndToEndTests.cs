@@ -1514,6 +1514,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "chat web search request",
         model = "qwen3-coder:30b",
         history = Array.Empty<object>(),
@@ -2880,6 +2881,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
     var externalId = Guid.NewGuid().ToString();
     var externalRequest = _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "cancel stream external owner",
       model = "alpha:latest",
       interactionMode = "chat",
@@ -4023,6 +4025,7 @@ baselineTotal!.Value
             Content = JsonContent.Create(
               new
               {
+                workspaceId = await ActiveWorkspaceIdAsync(),
                 message = "trigger-cloud-cancel-retry",
                 model = "groq::openai/gpt-oss-120b",
                 history = Array.Empty<object>(),
@@ -4431,7 +4434,7 @@ baselineTotal!.Value
         ".app-version"
       )
     ).ToHaveTextAsync(
-      "v0.17.0_alpha"
+      "v0.18.0_alpha"
     );
     await Expect(
       Page.Locator(

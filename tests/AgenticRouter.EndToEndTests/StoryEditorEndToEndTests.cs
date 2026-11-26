@@ -936,6 +936,7 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
     var before = _environment.FakeOllama.AllRequests.Count;
     using var invalid = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = "hello",
       model = "auto",
       specialist = "RPG",
@@ -946,6 +947,7 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
     Assert.HasCount(before, _environment.FakeOllama.AllRequests);
     using var prepared = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       objective = "Write a story about a castle",
       model = "auto",
       harness = "native",
@@ -1150,11 +1152,12 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
   {
     await Page.GotoAsync("/");
     var requests = _environment.FakeOllama.AllRequests.Count;
+    var workspaceId = await ActiveWorkspaceIdAsync();
     foreach (var body in new object[]
     {
-      new { operation = "revise", document = "abc", selectionStart = -1, selectionEnd = 2 },
-      new { operation = "revise", document = "abc", selectionStart = 0, selectionEnd = 4 },
-      new { operation = "execute", document = "abc", selectionStart = 0, selectionEnd = 2 }
+      new { workspaceId, operation = "revise", document = "abc", selectionStart = -1, selectionEnd = 2 },
+      new { workspaceId, operation = "revise", document = "abc", selectionStart = 0, selectionEnd = 4 },
+      new { workspaceId, operation = "execute", document = "abc", selectionStart = 0, selectionEnd = 2 }
     })
     {
       using var invalid = await _environment.HttpClient.PostAsJsonAsync("api/story-editor/proposals", body);
@@ -1166,6 +1169,7 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
     var document = "UNSENT PREFIX" + new string('a', 3000) + "antigo" + new string('b', 3000) + "UNSENT SUFFIX";
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/story-editor/proposals", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       operation = "revise",
       document,
       selectionStart = 3013,

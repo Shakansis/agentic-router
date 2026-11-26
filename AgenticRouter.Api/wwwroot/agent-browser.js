@@ -85,11 +85,12 @@ function initializeAgentBrowser() {
   for (const accept of [true, false]) document.getElementById(`browser-dialog-${accept ? "accept" : "dismiss"}`).addEventListener("click", () => browserUserAction({ action: "dialog", accept, text: document.getElementById("browser-dialog-text").value || undefined }));
   const screen = document.getElementById("browser-screen");
   const keyboard = document.getElementById("browser-keyboard");
+  new ResizeObserver(scheduleAgentBrowserResize).observe(panel.querySelector(".browser-viewport"));
   screen.addEventListener("click", event => {
     flushBrowserText();
     const rect = screen.getBoundingClientRect();
     keyboard.focus({ preventScroll: true });
-    browserUserAction({ action: "click", x: (event.clientX - rect.left) / rect.width * 1280, y: (event.clientY - rect.top) / rect.height * 800 });
+    browserUserAction({ action: "click", x: (event.clientX - rect.left) / rect.width * agentBrowser.view.viewportWidth, y: (event.clientY - rect.top) / rect.height * agentBrowser.view.viewportHeight });
   });
   const keydown = event => {
     if (event.isComposing || ["Shift", "Control", "Alt", "Meta", "Dead", "Process", "Unidentified"].includes(event.key)) return;
@@ -112,7 +113,7 @@ function initializeAgentBrowser() {
   keyboard.addEventListener("compositionend", input);
   screen.addEventListener("wheel", event => {
     event.preventDefault();
-    const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 800 : 1);
+    const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? agentBrowser.view?.viewportHeight || screen.clientHeight : 1);
     agentBrowser.scroll = Math.max(-2000, Math.min(2000, agentBrowser.scroll + pixels));
     if (agentBrowser.scrollTimer === null) agentBrowser.scrollTimer = setTimeout(flushBrowserScroll, 50);
   }, { passive: false });
@@ -125,6 +126,26 @@ function initializeAgentBrowser() {
 
 function browserApiUrl(suffix = "") {
   return `/api/agent-browser/${encodeURIComponent(agentBrowser.view.id)}${suffix}?browserSessionId=${encodeURIComponent(agentBrowser.owner)}`;
+}
+
+function scheduleAgentBrowserResize() {
+  clearTimeout(agentBrowser.resizeTimer);
+  agentBrowser.resizeTimer = setTimeout(() => {
+    const generation = agentBrowser.generation;
+    agentBrowser.inputQueue = agentBrowser.inputQueue.then(async () => {
+      if (!agentBrowser.view || generation !== agentBrowser.generation || document.getElementById("agent-browser").hidden) return;
+      const viewport = document.querySelector(".browser-viewport");
+      const width = Math.min(4096, viewport.clientWidth);
+      const height = Math.min(4096, viewport.clientHeight);
+      if (!width || !height || width === agentBrowser.view.viewportWidth && height === agentBrowser.view.viewportHeight) return;
+      document.getElementById("browser-screen").style.pointerEvents = "none";
+      const view = await fetchJson(browserApiUrl("/viewport"), { method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ browserSessionId: agentBrowser.owner, width, height }) });
+      if (generation === agentBrowser.generation) receiveAgentBrowserView(view);
+    }).catch(error => {
+      if (generation === agentBrowser.generation) document.getElementById("browser-status").textContent = error.message;
+    });
+  }, 150);
 }
 
 async function openAgentBrowser() {
@@ -265,6 +286,8 @@ async function executeBrowserUserAction(command, generation) {
 function receiveAgentBrowserView(view) {
   if (!agentBrowser.view || view.id !== agentBrowser.view.id || view.revision < agentBrowser.view.revision) return;
   agentBrowser.view = view;
+  const screen = document.getElementById("browser-screen");
+  screen.style.pointerEvents = screen.naturalWidth === view.viewportWidth && screen.naturalHeight === view.viewportHeight ? "" : "none";
   document.getElementById("browser-retry").hidden = true;
   document.getElementById("browser-address").value = view.url === "about:blank" ? "" : view.url;
   document.getElementById("browser-status").textContent = view.title || "Ready";
@@ -279,6 +302,7 @@ function receiveAgentBrowserView(view) {
   document.getElementById("browser-dialog-text").hidden = view.dialog?.type !== "prompt";
   dialog.querySelector("p").textContent = view.dialog ? `${view.dialog.type}: ${view.dialog.message}` : "";
   syncAgentBrowserDisplay();
+  scheduleAgentBrowserResize();
 }
 
 function clearAgentBrowserScreenshot() {
@@ -312,7 +336,7 @@ function syncAgentBrowserDisplay() {
     }
     return;
   }
-  const key = `${view.id}:${view.activePage}`;
+  const key = `${view.id}:${view.activePage}:${view.viewportWidth}x${view.viewportHeight}`;
   if (agentBrowser.displayKey === key && agentBrowser.displaySocket?.readyState <= WebSocket.OPEN) return;
   stopAgentBrowserDisplay();
   const url = new URL(browserApiUrl("/display"), location.href);
@@ -354,7 +378,7 @@ function syncAgentBrowserDisplay() {
           agentBrowser.screenshotUrl = imageUrl;
           screen.src = imageUrl;
           screen.hidden = false;
-          screen.style.pointerEvents = "";
+          screen.style.pointerEvents = image.naturalWidth === agentBrowser.view.viewportWidth && image.naturalHeight === agentBrowser.view.viewportHeight ? "" : "none";
           screen.setAttribute("aria-busy", "false");
           if (previous) URL.revokeObjectURL(previous);
         } catch (error) {
@@ -378,8 +402,8 @@ function syncAgentBrowserDisplay() {
     const pointer = document.getElementById("browser-agent-pointer");
     pointer.hidden = !message.pointer;
     if (!message.pointer) return;
-    pointer.style.left = `${message.pointer.x / 1280 * 100}%`;
-    pointer.style.top = `${message.pointer.y / 800 * 100}%`;
+    pointer.style.left = `${message.pointer.x / agentBrowser.view.viewportWidth * 100}%`;
+    pointer.style.top = `${message.pointer.y / agentBrowser.view.viewportHeight * 100}%`;
     if (pointer.dataset.sequence !== String(message.pointer.sequence)) {
       pointer.dataset.sequence = message.pointer.sequence;
       pointer.getAnimations().forEach(animation => animation.cancel());

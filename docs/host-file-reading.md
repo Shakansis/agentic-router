@@ -5,6 +5,34 @@ text decoding, output sizing and continuation for `read_file` and `read_files`.
 Chat, Native Execute and external harness Host bridges supply the remaining
 context budget; they do not implement separate truncation policies.
 
+## Limits by interaction and execution strategy
+
+Ask and Auto select approval behavior, not read capacity. Direct, Supervisor and
+Autonomous share the Host file bounds below; Auto chooses an execution strategy
+and does not add a separate file-size limit. Native harness readers retain their
+own contracts.
+
+| Surface | Bound |
+| --- | --- |
+| Chat Host tool loop | No tool-count ceiling; request conclusion after 5 active minutes and stop after 10 by default, configurable; approval waiting is excluded |
+| Execute | Context, execution and recovery budgets still apply; no eight-call read ceiling |
+| Host `read_file` | 1 MiB per call, further reduced by remaining context; 128 KiB when context measurement is unavailable |
+| Host `read_files` | Up to 128 files and 8 MiB aggregate physical input per batch, with a shared context budget |
+| Host workspace search | Configurable defaults: 500 files and 200 matches; files above 1 MiB are skipped |
+| Host file listing | Up to 500 entries per result |
+| Agent Browser observation | Up to 8,000 text characters and 60 interactive elements per observation |
+
+`Execution.MaxToolCallsPerTurn` defaults to 20. In Native Execute it bounds
+consecutive attempts without a new verified effect or observation, and proposal
+cycles; it is not a total limit of 20 useful file reads. Supervised work also has
+its own bounded transitions and recovery. Context capacity is resolved from the
+active role, model, provider and configuration, rather than from Ask/Auto or the
+execution strategy. `MaxToolOutputTokens` configures tool-producing generation;
+it is not the truncation limit for retrieved file contents.
+
+See [Chat response time budget](chat-response-time-budget.md) for deadline,
+finalization and provider limitations.
+
 The thresholds refer to **tokens per file**, as specified in the updated request:
 
 - Up to 20,000 estimated text tokens: prefer a complete read.

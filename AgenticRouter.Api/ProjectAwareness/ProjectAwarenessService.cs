@@ -107,7 +107,7 @@ public sealed class ProjectAwarenessService : IProjectAwarenessService
       status.Path,
       settings.ProjectAwareness.MaxProjectMarkers,
       ValidationSignature(
-        activeWorkspace?.ValidationProfile ?? settings.ValidationProfile
+        activeWorkspace is null ? settings.ValidationProfile : activeWorkspace.ValidationProfile
       )
     );
     return await _cache.GetOrCreateAsync(
@@ -191,8 +191,7 @@ public sealed class ProjectAwarenessService : IProjectAwarenessService
       detectedFiles,
       projectTypes
     );
-    var activeValidation = activeWorkspace?.ValidationProfile
-      ?? settings.ValidationProfile;
+    var activeValidation = activeWorkspace is null ? settings.ValidationProfile : activeWorkspace.ValidationProfile;
     var selectedValidation = activeValidation is null
       ? detectedValidation is null
         ? null

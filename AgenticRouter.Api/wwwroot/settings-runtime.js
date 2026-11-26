@@ -1726,6 +1726,8 @@ function renderSettings() {
   elements.phaseEffortRecovery.value = phaseEffort.recovery ?? "high";
   elements.maxToolOutputTokens.value = state.settings.execution.maxToolOutputTokens;
   elements.generationTimeoutSeconds.value = state.settings.runtime.generationTimeoutSeconds;
+  elements.chatConclusionAfterSeconds.value = state.settings.runtime.chatConclusionAfterSeconds;
+  elements.chatResponseTimeoutSeconds.value = state.settings.runtime.chatResponseTimeoutSeconds;
   elements.maxConversationMessages.value = state.settings.context.maxConversationMessages;
   elements.showOnboardingBeforeConversation.checked =
     state.settings.onboarding?.showBeforeNewConversation !== false;
@@ -3849,7 +3851,9 @@ function collectSelectedSettings() {
     },
     runtime: {
       ...state.settings.runtime,
-      generationTimeoutSeconds: Number(elements.generationTimeoutSeconds.value)
+      generationTimeoutSeconds: Number(elements.generationTimeoutSeconds.value),
+      chatConclusionAfterSeconds: Number(elements.chatConclusionAfterSeconds.value),
+      chatResponseTimeoutSeconds: Number(elements.chatResponseTimeoutSeconds.value)
     },
     ollamaRuntime: collectOllamaRuntimeSettings(),
     execution: {
@@ -4089,6 +4093,8 @@ function settingsValidationControl(field, activate = false) {
       "execution.phaseEffort.recovery": elements.phaseEffortRecovery,
       "execution.maxToolOutputTokens": elements.maxToolOutputTokens,
       "runtime.generationTimeoutSeconds": elements.generationTimeoutSeconds,
+      "runtime.chatConclusionAfterSeconds": elements.chatConclusionAfterSeconds,
+      "runtime.chatResponseTimeoutSeconds": elements.chatResponseTimeoutSeconds,
       "ollamaRuntime.managedKvCacheType": elements.runtimeManagedKvCache,
       "ollamaRuntime.memory.targetMaximumGpuUsagePercent": elements.runtimeMemoryGpuPercent,
       "ollamaRuntime.memory.minimumFreeVramBytes": elements.runtimeMemoryFreeVram,
@@ -5409,7 +5415,9 @@ const modelTestSettingsFields = {
   "ollamaRuntime.roleDefaults.modelTest.maximumContextTokens": "runtime-role-modelTest-maximumContextTokens",
   "ollamaRuntime.modelOverrides": "runtime-override-maximum",
   "context.providerContextTokens": "provider-context-tokens",
-  "runtime.generationTimeoutSeconds": "generation-timeout-seconds"
+  "runtime.generationTimeoutSeconds": "generation-timeout-seconds",
+  "runtime.chatConclusionAfterSeconds": "chat-conclusion-after-seconds",
+  "runtime.chatResponseTimeoutSeconds": "chat-response-timeout-seconds"
 };
 
 function navigateToModelTestSettings(result) {

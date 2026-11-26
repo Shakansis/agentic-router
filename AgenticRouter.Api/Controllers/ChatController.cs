@@ -18,6 +18,7 @@ using Microsoft.AspNetCore.Mvc;
 namespace AgenticRouter.Api.Controllers;
 
 [ApiController]
+[TypeFilter<WorkspaceRequestExceptionFilter>]
 [Route("api/chat")]
 public sealed class ChatController : ControllerBase
 {
@@ -26,6 +27,8 @@ public sealed class ChatController : ControllerBase
     PropertyNamingPolicy = JsonNamingPolicy.CamelCase
   };
 
+  private readonly IWorkspaceProfileService _profiles;
+  private readonly IWorkspaceExecutionContextAccessor _workspaceContext;
   private readonly IChatStreamService _chatStreamService;
   private readonly IExecutionSessionStore _executionSessions;
   private readonly IImageAttachmentValidator _imageValidator;
@@ -52,6 +55,8 @@ public sealed class ChatController : ControllerBase
   private readonly List<ChatStreamEvent> _presentationTimeline = [];
 
   public ChatController(
+    IWorkspaceProfileService profiles,
+    IWorkspaceExecutionContextAccessor workspaceContext,
     IChatStreamService chatStreamService,
     LiveChatRuns chatRuns,
     ConversationHistoryFiles historyFiles,
@@ -68,6 +73,8 @@ public sealed class ChatController : ControllerBase
     ILogger<ChatController> logger
   )
   {
+    _profiles = profiles;
+    _workspaceContext = workspaceContext;
     _chatStreamService = chatStreamService;
     _chatRuns = chatRuns;
     _historyFiles = historyFiles;
@@ -87,6 +94,10 @@ public sealed class ChatController : ControllerBase
   [HttpPost("stream")]
   public async Task Stream([FromBody] ChatRequest request, CancellationToken cancellationToken)
   {
+    var profile = await _profiles.ResolveTargetAsync(request.WorkspaceId, cancellationToken);
+    using var workspace = _workspaceContext.Push(profile);
+    if (!string.IsNullOrWhiteSpace(request.ConversationSessionId))
+      await _persistentSessions.EnsureSessionIdAvailableAsync(profile.Id, request.ConversationSessionId, cancellationToken);
     if (request.ChatRunId is null)
     {
       await StreamCore(request, cancellationToken);
@@ -366,7 +377,7 @@ public sealed class ChatController : ControllerBase
           ),
           cancellationToken
         );
-        if (request.ReplaceFromMessageIndex is not null || exception.Code == "session-rewind-in-progress")
+        if (request.ReplaceFromMessageIndex is not null || exception.Code is "session-rewind-in-progress" or "duplicate-session-id")
         {
           throw new ChatStageException(
             exception.Stage,
@@ -874,6 +885,7 @@ public sealed class ChatController : ControllerBase
       cancellationToken
     );
 
+    using var workspace = _workspaceContext.Push(await _profiles.ResolveTargetAsync(view.WorkspaceId, cancellationToken));
     _conversationSessionId = view.ConversationSessionId;
     _durableSupervisionRunId = runId;
     _trace.Link("conversationId", _conversationSessionId);
@@ -1006,6 +1018,7 @@ public sealed class ChatController : ControllerBase
           request.Model,
           request.Harness,
           request.BrowserSessionId ?? string.Empty,
+          request.WorkspaceId,
           request.ConversationSessionId,
           request.ApprovalPolicy,
           supervision.ResumePolicy,

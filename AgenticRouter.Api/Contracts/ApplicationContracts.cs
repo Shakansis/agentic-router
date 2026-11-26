@@ -130,6 +130,7 @@ public sealed record ChatRequest(
   string Message,
   string Model,
   IReadOnlyList<ChatMessage>? History,
+  string WorkspaceId,
   string InteractionMode = "chat",
   string Harness = "native",
   string ApprovalPolicy = "auto",

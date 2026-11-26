@@ -30,6 +30,9 @@ public sealed class LiveChatRuns(IHostApplicationLifetime lifetime)
   public LiveChatRun? FindConversation(string id) => _runs.Values
     .FirstOrDefault(run => !run.Completed && run.View.ConversationSessionId == id);
 
+  public bool BelongsToAnotherWorkspace(string conversationId, string workspaceId) =>
+    _runs.Values.Any(run => run.View.ConversationSessionId == conversationId && run.View.WorkspaceId != workspaceId);
+
   public LiveChatRun? Create(ChatRequest request)
   {
     lock (_admission)
@@ -50,7 +53,7 @@ public sealed class LiveChatRuns(IHostApplicationLifetime lifetime)
 
 public sealed record LiveChatRunView(string Id, string? ConversationSessionId,
   string BrowserSessionId, string Model, string Harness, string InteractionMode,
-  string Message, string? TurnId, bool Completed, bool HistoryAvailable = false,
+  string Message, string WorkspaceId, string? TurnId, bool Completed, bool HistoryAvailable = false,
   string? SupervisionRunId = null, string ApprovalPolicy = "auto", string ExecutionStrategy = "auto");
 
 public sealed class LiveChatRun : IDisposable
@@ -75,7 +78,7 @@ public sealed class LiveChatRun : IDisposable
     _cancellation = CancellationTokenSource.CreateLinkedTokenSource(stopping);
     _view = new(request.ChatRunId!, request.ConversationSessionId,
       request.BrowserSessionId ?? "", request.Model, request.Harness,
-      request.InteractionMode, request.Message, null, false,
+      request.InteractionMode, request.Message, request.WorkspaceId, null, false,
       ApprovalPolicy: request.ApprovalPolicy, ExecutionStrategy: request.ExecutionStrategy);
   }
 

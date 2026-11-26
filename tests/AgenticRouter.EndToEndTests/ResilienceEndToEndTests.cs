@@ -22,7 +22,7 @@ public sealed class ResilienceEndToEndTests : ChatEndToEndTestBase<ResilienceEnd
     using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true });
     history.EnsureSuccessStatusCode();
     using var preparation = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare",
-      new PrepareSupervisionRunRequest("supervision first pass success", "qwen3-coder:30b", "native", Guid.NewGuid().ToString("N")));
+      new PrepareSupervisionRunRequest("supervision first pass success", "qwen3-coder:30b", "native", Guid.NewGuid().ToString("N"), await ActiveWorkspaceIdAsync()));
     preparation.EnsureSuccessStatusCode();
     var id = (await preparation.Content.ReadFromJsonAsync<SupervisionRunStartView>())!.RunId;
     var before = await _environment.HttpClient.GetFromJsonAsync<DurableSupervisionRunView>($"api/supervision/runs/{id}");
@@ -211,7 +211,7 @@ public sealed class ResilienceEndToEndTests : ChatEndToEndTestBase<ResilienceEnd
       {
         using var prepared = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare",
           new PrepareSupervisionRunRequest("supervision restart boundary", "qwen3-coder:30b",
-            "native", Guid.NewGuid().ToString("N")));
+            "native", Guid.NewGuid().ToString("N"), await ActiveWorkspaceIdAsync()));
         prepared.EnsureSuccessStatusCode();
         ids.Add((await prepared.Content.ReadFromJsonAsync<SupervisionRunStartView>())!.RunId);
       }

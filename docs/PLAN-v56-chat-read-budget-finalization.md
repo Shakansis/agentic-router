@@ -1,5 +1,9 @@
 # PLAN v56: Chat read-budget finalization
 
+The eight-call bound below is historical. It was superseded on 2026-11-12 by the
+approved [Chat response time budget](chat-response-time-budget.md); empty-response
+finalization and the trusted-workspace boundaries remain.
+
 ## Goal
 
 Prevent a legitimate Chat workspace inspection from becoming a terminal

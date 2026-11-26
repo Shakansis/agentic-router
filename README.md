@@ -4,14 +4,14 @@
 
 A **GPU-agnostic** local-first chat application that routes each user message to the most appropriate LLM through intent classification and model selection. Works with **1 to N GPUs**, CPU-only Ollama, or explicitly configured OpenAI, Groq, Google AI Studio, and Cerebras models.
 
-**Current Status**: `v0.17.0_alpha` adds shared-composer tool tabs, the compact Storytelling Editor, OpenAI Responses/web search and local-model configuration cleanup. Windows and Linux x64 portable packages share one Host core. This remains evaluation software.
+Version `0.18.0_alpha` adds explicit per-request workspace selection, Agent Browser and hybrid supervision. Windows and Linux x64 portable packages share the same Host.
 
 ## Download
 
 | Current version | Platform | Package | Checksum |
 | --- | --- | --- | --- |
-| `v0.17.0_alpha` | Windows x64 | [Download ZIP](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.17.0_alpha/AgenticRouter-0.17.0_alpha-win-x64.zip) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.17.0_alpha/AgenticRouter-0.17.0_alpha-win-x64.zip.sha256) |
-| `v0.17.0_alpha` | Linux x64 | [Download tar.gz](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.17.0_alpha/AgenticRouter-0.17.0_alpha-linux-x64.tar.gz) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.17.0_alpha/AgenticRouter-0.17.0_alpha-linux-x64.tar.gz.sha256) |
+| `v0.18.0_alpha` | Windows x64 | [Download ZIP](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-win-x64.zip) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-win-x64.zip.sha256) |
+| `v0.18.0_alpha` | Linux x64 | [Download tar.gz](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-linux-x64.tar.gz) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-linux-x64.tar.gz.sha256) |
 
 [View all versions and release notes](https://github.com/Shakansis/agentic-router-releases/releases).
 
@@ -20,19 +20,23 @@ ZIP and run `AgenticRouter.exe`. On Linux x64, extract the tar.gz and run
 `./run-agentic-router.sh` (use `chmod +x AgenticRouter run-agentic-router.sh`
 when required by the filesystem).
 
-`0.17.0_alpha` is a pre-release intended for evaluation. The package is
+`0.18.0_alpha` is a pre-release intended for evaluation. The package is
 self-contained and does not require a separate .NET installation. Ollama,
 models, and optional harnesses can be installed from the onboarding experience
 or Settings > Local resources. The initial setup screen appears before new
 conversations by default and can be disabled or reopened from Local resources.
 
-### In development after 0.17.0
+### What's new in 0.18.0_alpha
 
-The source branch adds [Agent Browser](docs/agent-browser.md): Host Playwright
-DOM inspection and interactions in an auxiliary tab, the shared composer and
-Chat activity, respecting Ask/Auto in Chat and Execute. The + caret opens it
-or selects RPG storytelling and opens the editor. These changes are not in
-the published 0.17.0 packages.
+- API clients must supply a registered `workspaceId` when starting Chat or Execute,
+  preparing supervision, proposing an editor change or deciding Git snapshot initialization.
+  See [Selecting a project through the API](#selecting-a-project-through-the-api).
+- Open [Agent Browser](docs/agent-browser.md) from the composer to inspect a page,
+  interact with it and review the browser activity in the conversation.
+- Use Codex with OpenAI and configure supported supervisor/worker combinations.
+  See [cloud harnesses and hybrid supervision](docs/cloud-harnesses-and-hybrid-supervision.md).
+- Configure the [Chat response time budget](docs/chat-response-time-budget.md).
+  Time spent waiting for an approval or a user decision pauses the budget.
 
 ### Known issues
 
@@ -816,6 +820,17 @@ The E2E suite covers:
 **Note**: Each test has a maximum timeout of 60 seconds. Tests exceeding this limit indicate implementation or synchronization issues that must be resolved.
 
 ## 📡 Streaming Contract
+
+### Selecting a project through the API
+
+List registered projects with `GET /api/workspaces`. Send the chosen profile's `id` as
+`workspaceId` in the JSON body of every `POST /api/chat/stream` (Chat and Execute),
+`POST /api/supervision/runs/prepare`, `POST /api/story-editor/proposals` and the Execute
+snapshot preflight at `POST /api/history-files/git-decision`.
+This is a breaking change for existing clients. An omitted, blank or unknown ID
+rejects the request before inference or execution. The selected project stays bound
+to the run, including subsequent approvals, validation and undo. Sending a turn to
+another registered project leaves the UI's project selection intact.
 
 The application uses Server-Sent Events (SSE) to stream typed events:
 

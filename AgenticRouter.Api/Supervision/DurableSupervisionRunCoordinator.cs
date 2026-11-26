@@ -76,6 +76,8 @@ public sealed class DurableSupervisionRunCoordinator
     StringComparer.OrdinalIgnoreCase
   );
   private readonly IServiceScopeFactory _scopeFactory;
+  private readonly IWorkspaceProfileService _profiles;
+  private readonly IWorkspaceExecutionContextAccessor _workspaceContext;
   private readonly SemaphoreSlim _admissionGate = new(1, 1);
   private readonly ConcurrentDictionary<string, Task> _workspaceExecutions = new(StringComparer.Ordinal);
   private readonly ISupervisionCheckpointStore _checkpoints;
@@ -83,13 +85,35 @@ public sealed class DurableSupervisionRunCoordinator
 
   public DurableSupervisionRunCoordinator(
     IServiceScopeFactory scopeFactory,
+    IWorkspaceProfileService profiles,
+    IWorkspaceExecutionContextAccessor workspaceContext,
     ISupervisionCheckpointStore checkpoints,
     ILogger<DurableSupervisionRunCoordinator> logger
   )
   {
     _scopeFactory = scopeFactory;
+    _profiles = profiles;
+    _workspaceContext = workspaceContext;
     _checkpoints = checkpoints;
     _logger = logger;
+  }
+
+  private async Task<WorkspaceProfileData> ResolveCheckpointWorkspaceAsync(
+    DurableSupervisionCheckpoint checkpoint, CancellationToken cancellationToken)
+  {
+    WorkspaceProfileData profile;
+    try
+    {
+      profile = await _profiles.ResolveTargetAsync(checkpoint.WorkspaceId, cancellationToken);
+    }
+    catch (WorkspaceProfileException error)
+    {
+      throw new SupervisionException(error.Code, "supervision-workspace", error.Message, error.Retryable, 409, error);
+    }
+    if (SupervisionRequestPolicy.WorkspacePathHash(profile.Path) != checkpoint.Route.WorkspacePathSha256)
+      throw new SupervisionException("supervision-workspace-changed", "supervision-workspace",
+        "The checkpoint workspace path has changed.", false, 409);
+    return profile;
   }
 
   public async Task InitializeAsync(CancellationToken cancellationToken)
@@ -152,6 +176,7 @@ public sealed class DurableSupervisionRunCoordinator
       string? recoveryFailureCode = null;
       try
       {
+        using var workspace = _workspaceContext.Push(await ResolveCheckpointWorkspaceAsync(checkpoint, cancellationToken));
         eligibility = await routes.EvaluateResumeAsync(
           checkpoint,
           cancellationToken
@@ -262,6 +287,10 @@ public sealed class DurableSupervisionRunCoordinator
 
     using var scope = _scopeFactory.CreateScope();
     var routes = scope.ServiceProvider.GetRequiredService<ISupervisionRouteResolver>();
+    using var workspace = _workspaceContext.Push(await _profiles.ResolveTargetAsync(request.WorkspaceId, cancellationToken));
+    if (!string.IsNullOrWhiteSpace(request.ConversationSessionId))
+      await scope.ServiceProvider.GetRequiredService<IPersistentSessionService>()
+        .EnsureSessionIdAvailableAsync(request.WorkspaceId, request.ConversationSessionId, cancellationToken);
     request = request with { ClientRunId = runId };
     var resolution = await routes.ResolveAsync(
       request,
@@ -435,6 +464,7 @@ public sealed class DurableSupervisionRunCoordinator
 
     try
     {
+      using var workspace = _workspaceContext.Push(await ResolveCheckpointWorkspaceAsync(state.Checkpoint, cancellationToken));
       if (!state.Runtime.RecoverableInCurrentProcess)
       {
         state.ReleaseExecutionReservation();
@@ -697,6 +727,7 @@ public sealed class DurableSupervisionRunCoordinator
     }
 
     using var scope = _scopeFactory.CreateScope();
+    using var workspace = _workspaceContext.Push(await ResolveCheckpointWorkspaceAsync(state.Checkpoint, cancellationToken));
     var inputContext = await PrepareHistoryAsync(scope.ServiceProvider, request.History,
       state.Checkpoint.Objective, "supervision-resume", cancellationToken);
     _ = scope.ServiceProvider.GetRequiredService<IImageAttachmentValidator>()

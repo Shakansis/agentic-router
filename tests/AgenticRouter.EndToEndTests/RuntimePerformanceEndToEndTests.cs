@@ -236,7 +236,7 @@ public sealed class RuntimePerformanceEndToEndTests : ChatEndToEndTestBase<Runti
     await ConfigureAsync(4, 256);
     _environment.FakeOllama.RejectRuntimePerformance = true;
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream",
-      new { message = "runtime option rejection", model = "alpha:latest", history = Array.Empty<object>(), interactionMode = "chat" });
+      new { workspaceId = await ActiveWorkspaceIdAsync(), message = "runtime option rejection", model = "alpha:latest", history = Array.Empty<object>(), interactionMode = "chat" });
     var body = await response.Content.ReadAsStringAsync();
     StringAssert.Contains(body, "runtime-performance-rejected");
     var settings = await SettingsAsync();
@@ -304,6 +304,7 @@ public sealed class RuntimePerformanceEndToEndTests : ChatEndToEndTestBase<Runti
     using var execute = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message = "native create host batch files",
         model = "alpha:latest",
         history = Array.Empty<object>(),

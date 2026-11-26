@@ -138,16 +138,21 @@ public sealed class HarnessInferenceObserver(
       OllamaHarnessWireAdapter? nativeWire = null;
       if (context.Request.HasEntityBody)
       {
-        if (inference && (turn.OutputTokenLimit is not null || turn.IsCodex && inferencePath == "/v1/responses"))
+        if (inference && (turn.Runtime is not null || turn.OutputTokenLimit is not null || turn.IsCodex && inferencePath == "/v1/responses"))
         {
           if (await JsonNode.ParseAsync(context.Request.InputStream, cancellationToken: cancellationToken) is not JsonObject body)
             throw new JsonException("The harness inference request must be a JSON object.");
           if (turn.Cloud is not null && body["model"]?.GetValue<string>() != turn.Model)
             throw new JsonException("The harness did not request the exact selected cloud model.");
-          if (turn.OutputTokenLimit is int outputLimit && inferencePath is "/api/chat" or "/api/generate")
+          if (turn.Cloud is null && inferencePath is "/api/chat" or "/api/generate")
           {
             var options = body["options"] as JsonObject ?? new JsonObject();
-            options["num_predict"] = outputLimit;
+            if (turn.Runtime is not null)
+            {
+              options["num_ctx"] = turn.Runtime.EffectiveContextTokens;
+              body["keep_alive"] = turn.Runtime.KeepAlive;
+            }
+            if (turn.OutputTokenLimit is int outputLimit) options["num_predict"] = outputLimit;
             body["options"] = options;
           }
           else if (turn.OutputTokenLimit is int compatibleOutputLimit)
@@ -162,7 +167,9 @@ public sealed class HarnessInferenceObserver(
           }
           if (turn.Cloud is null && turn.IsCodex && inferencePath == "/v1/responses")
             patchWire = CodexApplyPatchWireAdapter.AdaptRequest(body);
-          if (turn.Cloud is null && turn.Runtime is not null && (turn.Runtime.Performance?.HasRequestOptions == true || turn.DisableThinking) && inferencePath is "/v1/messages" or "/v1/chat/completions" or "/v1/responses")
+          // Compatibility endpoints cannot carry Ollama's per-request num_ctx.
+          // Apply the Host-resolved runtime even when performance options are Auto.
+          if (turn.Cloud is null && turn.Runtime is not null && inferencePath is "/v1/messages" or "/v1/chat/completions" or "/v1/responses")
           {
             nativeWire = new OllamaHarnessWireAdapter(inferencePath, body, patchWire);
             body = nativeWire.Request(turn.Runtime, turn.DisableThinking);
@@ -256,11 +263,11 @@ public sealed class HarnessInferenceObserver(
       await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
       if (nativeWire is not null && response.IsSuccessStatusCode)
       {
-        await nativeWire.ForwardAsync(input, context.Response.OutputStream, bytes =>
+        await nativeWire.ForwardAsync(input, context.Response.OutputStream, (bytes, receivedAt) =>
         {
-          observation?.ReadFrame(bytes, observation.ElapsedMilliseconds, nativeWire.Streaming);
+          observation?.ReadFrame(bytes, receivedAt, nativeWire.Streaming);
           turn.Publish();
-        }, cancellationToken);
+        }, () => observation?.ElapsedMilliseconds ?? 0, cancellationToken);
         return;
       }
       if (patchWire is not null && response.IsSuccessStatusCode)
@@ -326,8 +333,11 @@ public sealed class HarnessInferenceObserver(
       if (observation is not null && !observation.Complete)
         observation.Failure = exception is OperationCanceledException ? "Inference cancelled before final usage."
           : "Inference transport ended before final usage.";
-      logger.LogWarning(exception, "Harness inference transport ended with {ErrorType}; response Content-Type {ResponseContentType}.",
-        exception.GetType().Name, responseContentType is { Length: > 128 } ? responseContentType[..128] : responseContentType ?? "missing");
+      if (observation?.Complete == true && exception is OperationCanceledException && turn?.Cancellation.IsCancellationRequested == true)
+        logger.LogDebug("Harness inference transport closed after final provider usage.");
+      else
+        logger.LogWarning(exception, "Harness inference transport ended with {ErrorType}; response Content-Type {ResponseContentType}.",
+          exception.GetType().Name, responseContentType is { Length: > 128 } ? responseContentType[..128] : responseContentType ?? "missing");
       if (observation is null && turn is not null && exception is JsonException or InvalidOperationException)
       {
         try
@@ -359,7 +369,10 @@ public sealed class HarnessInferenceObserver(
       {
         if (turn!.Cloud is not null && turn.UsageContext is not null)
           await usageRecorder.RecordAsync(new UsageRecordRequest(turn.UsageContext(), ModelProviderIds.OpenAi, turn.Model!,
-            (long)observation.ElapsedMilliseconds, turn.Cancellation.IsCancellationRequested ? UsageStatuses.Cancellation : responseStatus is >= 200 and < 300 ? UsageStatuses.Success : UsageStatuses.Failure,
+            (long)observation.ElapsedMilliseconds,
+            responseStatus is >= 200 and < 300 && observation.Complete && !observation.Incomplete ? UsageStatuses.Success
+              : turn.Cancellation.IsCancellationRequested ? UsageStatuses.Cancellation
+              : responseStatus is >= 200 and < 300 ? UsageStatuses.Success : UsageStatuses.Failure,
             observation.ProviderUsage, turn.EstimatedInputTokens, observation.EstimatedOutputTokens,
             HttpStatus: responseStatus, ErrorCode: responseStatus is >= 400 ? "harness-provider-error" : null), CancellationToken.None);
         var metrics = observation.Metrics;

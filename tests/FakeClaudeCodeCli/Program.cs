@@ -145,7 +145,7 @@ if (prompt.Contains("global output fixture", StringComparison.Ordinal))
   var recovering = prompt.Contains("HOST_OUTPUT_LIMIT_RECOVERY_V1", StringComparison.Ordinal);
   using var inferenceClient = new HttpClient();
   using var inferenceResponse = await inferenceClient.PostAsJsonAsync(baseUrl!.TrimEnd('/') + "/v1/messages",
-    new { model, fixture = prompt, call = recovering ? 1 : 0, max_tokens = 4096 });
+    InferenceFixture.Request(model, prompt, recovering ? 1 : 0, "messages"));
   inferenceResponse.EnsureSuccessStatusCode();
   await inferenceResponse.Content.ReadAsStringAsync();
   await File.AppendAllTextAsync(Path.Combine(runtime, "fake-output-recovery.jsonl"),

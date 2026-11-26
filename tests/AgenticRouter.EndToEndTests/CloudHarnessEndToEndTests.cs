@@ -9,8 +9,10 @@ namespace AgenticRouter.EndToEndTests;
 public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnessEndToEndTests>
 {
   [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task CodexOpenAiUsesProtectedHostTransportAndRecordsUsage()
+  public async Task CodexOpenAiUsesProtectedHostTransportAndRecordsUsage(bool streaming)
   {
     const string key = "sk-codex-host-transport-test";
     await ConnectFakeCloudAsync("openai", key);
@@ -25,7 +27,10 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
     await Page.Locator("#harness-selector").SelectOptionAsync("codex");
-    await SendMessageAsync("cloud transport fixture: inspect the page without making changes.");
+    var logOffset = _environment.ApiOutput.Length;
+    await SendMessageAsync(streaming
+      ? "cloud transport fixture streaming: inspect the page without making changes."
+      : "cloud transport fixture: inspect the page without making changes.");
     await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("openai cloud answer");
     var calls = _environment.FakeCloud.Requests.Where(item => item.Method == "POST").ToArray();
     Assert.HasCount(1, calls);
@@ -55,6 +60,38 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     Assert.AreEqual(8L, (long?)records[0]["outputTokens"]);
     Assert.AreEqual(2L, (long?)records[0]["cachedInputTokens"]);
     Assert.AreEqual(5L, (long?)records[0]["reasoningTokens"]);
+    Assert.AreEqual("success", (string?)records[0]["status"]);
+    Assert.DoesNotContain("Harness inference transport ended", _environment.ApiOutput[logOffset..]);
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task CodexCloudCancellationBeforeFinalResponseRemainsCancellation()
+  {
+    await ConnectFakeCloudAsync("openai", "sk-cloud-cancellation-test");
+    await Page.GotoAsync("/");
+    await SetExecuteModeAsync("auto");
+    await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
+    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await StartMessageAsync("cloud transport fixture streaming: cancel before completion");
+    await Expect(Page.Locator(".message.assistant .assistant-answer").Last)
+      .ToContainTextAsync("Partial cloud response; waiting for cancellation.");
+    await Page.Locator("#cancel-request").ClickAsync();
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+    JsonNode[] records;
+    do
+    {
+      var directory = Path.Combine(_environment.DataDirectory, "usage");
+      records = Directory.Exists(directory) ? Directory.GetFiles(directory, "*.jsonl")
+        .SelectMany(File.ReadAllLines).Where(line => !string.IsNullOrWhiteSpace(line))
+        .Select(line => JsonNode.Parse(line)!).Where(item => (string?)item["requestPurpose"] == "harness-inference").ToArray() : [];
+      if (records.Length > 0) break;
+      await Task.Delay(50);
+    } while (DateTimeOffset.UtcNow < deadline);
+    Assert.HasCount(1, records);
+    Assert.AreEqual("cancellation", (string?)records[0]["status"]);
+    Assert.AreEqual("estimated", (string?)records[0]["accuracy"]);
   }
 
   [TestMethod]
@@ -141,6 +178,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     _environment.FakeCloud.Reset();
     using var result = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       objective = "Create the requested file.",
       model = "qwen3-coder:30b",
       harness = "qwen-code",
@@ -249,6 +287,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
   {
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       objective,
       model,
       harness,

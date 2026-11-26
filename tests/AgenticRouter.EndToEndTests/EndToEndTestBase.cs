@@ -75,6 +75,7 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message,
         model = "alpha:latest",
         history = Array.Empty<object>(),
@@ -101,6 +102,7 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message,
         model,
         history = history ?? Array.Empty<object>(),
@@ -870,6 +872,7 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
       "api/chat/stream",
       new
       {
+        workspaceId = await ActiveWorkspaceIdAsync(),
         message,
         model,
         history = Array.Empty<object>(),
@@ -1005,7 +1008,7 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
     {
       var window = await Page.EvaluateAsync<string>("historyWindowId");
       using var consent = await _environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision",
-        new { windowId = window, choice = "context-only" });
+        new { workspaceId = await ActiveWorkspaceIdAsync(), windowId = window, choice = "context-only" });
       consent.EnsureSuccessStatusCode();
     }
     await Expect(

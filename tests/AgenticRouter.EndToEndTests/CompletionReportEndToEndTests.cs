@@ -164,6 +164,7 @@ public sealed class CompletionReportEndToEndTests : ChatEndToEndTestBase<Complet
       }
       """, new
     {
+      workspaceId = await ActiveWorkspaceIdAsync(),
       message = objective,
       model = auto ? "auto" : "alpha:latest",
       history = Array.Empty<object>(),

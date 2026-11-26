@@ -1261,6 +1261,7 @@ function queueCurrentMessage() {
   }
 
   state.messageQueue.push({
+    workspaceId: state.conversationWorkspaceId ?? activeWorkspaceProfile()?.id,
     id: `queued-${createSessionId()}`,
     message,
     toolWindow: captureToolWindowContext()
@@ -1500,6 +1501,7 @@ function queueDiagnosticInvestigation(traceId, button) {
   button.disabled = true;
   button.textContent = "Investigation queued";
   state.pendingDiagnosticInvestigation = {
+    workspaceId: state.conversationWorkspaceId ?? activeWorkspaceProfile()?.id,
     message:
       "TRACE_DIAGNOSTIC_INVESTIGATION_V1\n"
       + `Trace ID: ${traceId}\n`
@@ -1800,6 +1802,13 @@ async function handleComposerSubmit(event) {
     return;
   }
   state.queuedDispatchMessage = null;
+  const workspaceId = state.conversationWorkspaceId ?? activeWorkspaceProfile()?.id;
+  if (!workspaceId || (queuedMessage?.workspaceId && queuedMessage.workspaceId !== workspaceId)) {
+    if (queuedMessage) state.messageQueue.unshift(queuedMessage);
+    elements.composerStatus.textContent = "Select the project for this message before sending.";
+    renderMessageQueue();
+    return;
+  }
   const message = queuedMessage?.message ?? elements.messageInput.value.trim();
   const toolWindow = queuedMessage ? queuedMessage.toolWindow ?? null : captureToolWindowContext();
   const hiddenUserMessage = queuedMessage?.hidden === true;
@@ -1814,7 +1823,7 @@ async function handleComposerSubmit(event) {
 
   if (requestInteractionMode === "execute") {
     try {
-      if (!await ensureExecuteSnapshotDecision()) return;
+      if (!await ensureExecuteSnapshotDecision(workspaceId)) return;
     } catch (error) {
       elements.composerStatus.textContent = error.message;
       return;
@@ -1952,6 +1961,7 @@ async function handleComposerSubmit(event) {
   assistant.chatRunId = chatRunId;
   assistant.toolWindow = toolWindow;
   assistant.userHistoryIndex = historyIndex;
+  state.conversationWorkspaceId = workspaceId;
   rememberLiveChatRun(chatRunId, state.conversationSessionId, supervisionRunId);
   assistant.supervisionRunId = supervisionRunId;
   assistant.requestedExecutionStrategy = requestInteractionMode === "execute"
@@ -1984,6 +1994,7 @@ async function handleComposerSubmit(event) {
         body: JSON.stringify({
           message,
           model: selectedModel,
+          workspaceId,
           history: modelHistory,
           interactionMode: requestInteractionMode,
           thinking: elements.thinkingSelector.value || null,
@@ -2014,7 +2025,8 @@ async function handleComposerSubmit(event) {
 
     if (!response.ok) {
       rejectedStatus = response.status;
-      throw new Error(`HTTP ${response.status}`);
+      const failure = await response.json().catch(() => null);
+      throw new Error(failure?.message ?? failure?.title ?? `HTTP ${response.status}`);
     }
     if (!response.body) {
       throw new Error(`HTTP ${response.status}`);

@@ -186,8 +186,7 @@ internal sealed class SupervisionExecutionEngine : ISupervisionExecutionEngine
       ?? settings.Execution.MaxRecoveryAttemptsPerTurn;
     var maximumEvidencePaths = settings.Execution.MaxTrackedFilesPerSession;
     var activeWorkspace = await _workspaces.GetActiveDataAsync(cancellationToken);
-    var validationAvailable = activeWorkspace?.ValidationProfile is not null
-      || settings.ValidationProfile is not null;
+    var validationAvailable = activeWorkspace?.ValidationProfile is not null;
 
     await EnsureFixedRouteAsync(checkpoint, cancellationToken);
 
@@ -1358,6 +1357,7 @@ internal sealed class SupervisionExecutionEngine : ISupervisionExecutionEngine
           ? checkpoint.Route.EffectiveSupervisorModel
           : checkpoint.Route.Model,
         history,
+        checkpoint.WorkspaceId,
         "execute",
         checkpoint.Route.Harness,
         approvalPolicy,

@@ -1,11 +1,14 @@
 using AgenticRouter.Api.Chat;
+using AgenticRouter.Api.WorkspaceProfiles;
 using Microsoft.AspNetCore.Mvc;
 
 namespace AgenticRouter.Api.Controllers;
 
 [ApiController]
+[TypeFilter<WorkspaceRequestExceptionFilter>]
 [Route("api/story-editor")]
-public sealed class StoryEditorController(StoryEditorService editor, StoryWorkspaceFiles files, ILogger<StoryEditorController> logger) : ControllerBase
+public sealed class StoryEditorController(StoryEditorService editor, StoryWorkspaceFiles files,
+  IWorkspaceProfileService profiles, IWorkspaceExecutionContextAccessor context, ILogger<StoryEditorController> logger) : ControllerBase
 {
   [HttpGet("files")]
   public async Task<ActionResult<StoryFileList>> Files(string workspaceId, string? directory, CancellationToken token)
@@ -38,6 +41,7 @@ public sealed class StoryEditorController(StoryEditorService editor, StoryWorksp
   [HttpPost("proposals")]
   public async Task<ActionResult<StoryEditorProposal>> Propose(StoryEditorRequest request, CancellationToken token)
   {
+    using var workspace = context.Push(await profiles.ResolveTargetAsync(request.WorkspaceId, token));
     try { return Ok(await editor.ProposeAsync(request, token)); }
     catch (StoryEditorException exception)
     {

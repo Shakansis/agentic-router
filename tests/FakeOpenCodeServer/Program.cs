@@ -267,7 +267,7 @@ app.MapPost("/session/{sessionId}/prompt_async", async (string sessionId, HttpCo
       .GetProperty("options").GetProperty("baseURL").GetString();
     using var inferenceClient = new HttpClient();
     using var inferenceResponse = await inferenceClient.PostAsJsonAsync(inferenceUrl + "/chat/completions",
-      new { model, fixture = text, call = recovering ? 1 : 0, max_tokens = 32000 });
+      InferenceFixture.Request(model, text, recovering ? 1 : 0, "chat/completions"));
     inferenceResponse.EnsureSuccessStatusCode();
     await inferenceResponse.Content.ReadAsStringAsync();
     var directory = context.Request.Query["directory"].ToString();

@@ -49,6 +49,7 @@ public sealed class BenchmarkExecutionScopeRegistry : IBenchmarkExecutionScopeRe
       Name = "Benchmark workspace",
       Path = workspace.WorkspacePath,
       Active = true,
+      Transient = true,
       HistoryEnabled = false,
       CreatedAt = now,
       LastOpenedAt = now,

@@ -93,7 +93,7 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
       // Explicit test-only choice for the empty temporary workspace, as in the
       // deterministic Execute fixtures. Never initialize Git in the user's repo.
       var window = await Page.EvaluateAsync<string>("historyWindowId");
-      using var consent = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { windowId = window, choice = "context-only" });
+      using var consent = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision", new { workspaceId = await Page.EvaluateAsync<string>("activeWorkspaceProfile().id"), windowId = window, choice = "context-only" });
       consent.EnsureSuccessStatusCode();
     }
     await Page.Locator("#send-button").ClickAsync();

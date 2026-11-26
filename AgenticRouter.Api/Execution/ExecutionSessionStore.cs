@@ -17,6 +17,7 @@ public interface IExecutionSessionStore
     string objective,
     string approvalPolicy,
     string workspacePath,
+    string workspaceId,
     string selectedModel,
     string coordinatorModel,
     string executionPath,
@@ -41,6 +42,7 @@ public interface IExecutionSessionStore
     ExecutionSessionPersistenceSnapshot snapshot,
     string browserSessionId,
     string workspacePath,
+    string workspaceId,
     ExecutionSettings limits
   );
 
@@ -83,6 +85,7 @@ public sealed class ExecutionSessionStore : IExecutionSessionStore
     string objective,
     string approvalPolicy,
     string workspacePath,
+    string workspaceId,
     string selectedModel,
     string coordinatorModel,
     string executionPath,
@@ -110,6 +113,7 @@ public sealed class ExecutionSessionStore : IExecutionSessionStore
       Path.GetFullPath(
         workspacePath
       ),
+      workspaceId,
       selectedModel,
       coordinatorModel,
       executionPath,
@@ -199,6 +203,7 @@ public sealed class ExecutionSessionStore : IExecutionSessionStore
     ExecutionSessionPersistenceSnapshot snapshot,
     string browserSessionId,
     string workspacePath,
+    string workspaceId,
     ExecutionSettings limits
   )
   {
@@ -213,6 +218,7 @@ public sealed class ExecutionSessionStore : IExecutionSessionStore
       Path.GetFullPath(
         workspacePath
       ),
+      workspaceId,
       snapshot.SelectedModel,
       snapshot.CoordinatorModel,
       snapshot.ExecutionPath,
@@ -1022,6 +1028,7 @@ public sealed class ExecutionSession
     string objective,
     string approvalPolicy,
     string workspacePath,
+    string workspaceId,
     string selectedModel,
     string coordinatorModel,
     string executionPath,
@@ -1033,6 +1040,7 @@ public sealed class ExecutionSession
     RequestId = requestId;
     Objective = objective;
     ApprovalPolicy = approvalPolicy;
+    WorkspaceId = workspaceId;
     WorkspacePath = workspacePath;
     SelectedModel = selectedModel;
     CoordinatorModel = coordinatorModel;
@@ -1051,6 +1059,7 @@ public sealed class ExecutionSession
 
   public string ApprovalPolicy { get; }
 
+  public string WorkspaceId { get; }
   public string WorkspacePath { get; }
 
   public string SelectedModel { get; }

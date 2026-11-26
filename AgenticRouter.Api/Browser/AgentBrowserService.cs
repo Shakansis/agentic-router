@@ -15,7 +15,7 @@ public sealed record BrowserPage(int Id, string Url);
 public sealed record BrowserDialog(string Type, string Message);
 public sealed record AgentBrowserView(string Id, int Revision, string Url, string Title, string Dom,
   IReadOnlyList<BrowserElement> Elements, IReadOnlyList<BrowserPage> Pages, int ActivePage,
-  BrowserDialog? Dialog = null, string? Notice = null);
+  BrowserDialog? Dialog = null, string? Notice = null, int ViewportWidth = 1280, int ViewportHeight = 800);
 public sealed record BrowserActionResult(AgentBrowserView View, string Evidence, bool EffectVerified, BrowserVerificationView? Verification = null);
 public sealed record BrowserActionPlan(BrowserCommand Command, ValidatedLocalAction Action);
 
@@ -175,8 +175,10 @@ public sealed partial class AgentBrowserService(ILogger<AgentBrowserService> log
       ValidateRevision(session, command);
       if (command.Action is "fill" or "select" || command.Action == "click" && command.Ref is not null)
         _ = RequireElement(session, command.Ref);
+      var viewport = session.Page!.ViewportSize!;
       if (command.Action == "click" && command.Ref is null
-        && (command.X is null or < 0 or > 1280 || command.Y is null or < 0 or > 800))
+        && (command.X is null or < 0 || command.Y is null or < 0
+          || command.X > viewport.Width || command.Y > viewport.Height))
         throw Failure("browser-arguments-invalid", "Click requires a current DOM reference or viewport coordinates.");
       var readOnly = command.Action is "snapshot" or "verify" or "navigate" or "back" or "forward" or "reload" or "scroll" or "page"
         || command.Action == "dialog" && command.Accept != true;
@@ -461,7 +463,8 @@ public sealed partial class AgentBrowserService(ILogger<AgentBrowserService> log
     var pages = session.Context.Pages;
     session.View = new(session.Id, revision, page.Url, session.Dialog is null ? await page.TitleAsync() : session.View?.Title ?? "Browser dialog",
       text.ToString()[..Math.Min(text.Length, 8_000)], elements, pages.Select((item, index) => new BrowserPage(index, item.Url)).ToArray(),
-      pages.ToList().IndexOf(page), session.Dialog is null ? null : new(session.Dialog.Type, session.Dialog.Message[..Math.Min(session.Dialog.Message.Length, 1000)]), session.Notice);
+      pages.ToList().IndexOf(page), session.Dialog is null ? null : new(session.Dialog.Type, session.Dialog.Message[..Math.Min(session.Dialog.Message.Length, 1000)]), session.Notice,
+      page.ViewportSize!.Width, page.ViewportSize.Height);
     return session.View;
   }
 
