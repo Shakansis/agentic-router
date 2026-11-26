@@ -24,12 +24,12 @@ public sealed class ExecutionWorkspaceFilter(
       };
     if (sessionId is null || sessions.Get(sessionId) is not { } session)
     {
-      if (request is ApprovalDecisionRequest or ApprovalRevisionRequest)
+      if (request is ApprovalDecisionRequest { RememberForWorkspace: true })
       {
         action.Result = new NotFoundObjectResult(new { code = "execution-session-unavailable", message = "The execution session is unavailable." });
         return;
       }
-      // The action handles missing sessions and historical read-only reviews.
+      // Chat approvals use the turn ID. The coordinator verifies the pending action and its owner.
       await next();
       return;
     }
