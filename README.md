@@ -33,6 +33,8 @@ conversations by default and can be disabled or reopened from Local resources.
 - Send up to three compatible Direct turns from different clients. AR can reuse the resident model and queues conflicting model switches in arrival order. Ollama controls inference parallelism.
 - Saved conversations created by another client appear in the project conversation list on refresh.
 
+The [0.19 release validation](docs/validation/release-0.19.0-alpha.md) records the browser/API tests, real-model trace and package checks.
+
 Also included for users upgrading from 0.17
 
 - API clients must supply a registered `workspaceId` when starting Chat or Execute,

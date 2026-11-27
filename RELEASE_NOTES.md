@@ -4,7 +4,7 @@ Agentic Router can search and read sources while the Agent Browser panel is clos
 
 Up to three compatible Direct requests can share a resident local model across clients. Conflicting model switches wait their turn. Ollama determines how many generations run in parallel. Host web search now supports a managed SearXNG service or an existing loopback instance with a choice of engines.
 
-The conversation list picks up new saved chats from other clients. When Codex steers a local Ollama turn, the native adapter retains interrupted reasoning in its original position and links tool results to their calls. OpenAI image turns with Host tools handle streamed completion and provider errors.
+The conversation list picks up new saved chats from other clients. Turning off history also skips saving the final answer and activity timeline. When Codex steers a local Ollama turn, the native adapter retains interrupted reasoning in its original position and links tool results to their calls. It accepts complete JSON replies during streaming and forwards provider failures to Codex. OpenAI image turns with Host tools handle streamed completion and provider errors.
 
 **API migration from 0.17.** Supply a registered `workspaceId` from `GET /api/workspaces` when starting Chat or Execute, preparing supervision, proposing Storytelling Editor changes or making a Git snapshot decision. This release also includes Codex OpenAI transport, hybrid supervision and a configurable Chat time budget.
 
