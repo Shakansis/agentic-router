@@ -889,6 +889,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
       var active = await RequireActiveAsync(
         cancellationToken
       );
+      if (!active.HistoryEnabled) return null;
       var session = await RequireSessionAsync(
         active,
         sessionId,
@@ -1050,6 +1051,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
       var active = await RequireActiveAsync(
         cancellationToken
       );
+      if (!active.HistoryEnabled) return;
       var session = await RequireSessionAsync(
         active,
         sessionId,
@@ -1204,6 +1206,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
     var active = await RequireActiveAsync(
       cancellationToken
     );
+    if (!active.HistoryEnabled) return;
     await _gate.WaitAsync(
       cancellationToken
     );

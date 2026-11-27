@@ -2845,6 +2845,8 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await SendMessageAsync(
       "Message in the old conversation"
     );
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    await Expect(Page.Locator("[data-event-type='session-not-found']")).ToHaveCountAsync(0);
     await Page.GetByRole(
       AriaRole.Button,
       new()
