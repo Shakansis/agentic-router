@@ -61,6 +61,7 @@ public sealed partial class ChatStreamService
   private readonly HostFileReadPolicy _fileReads;
   private readonly AgenticRouter.Api.Sessions.ConversationHistoryFiles _historyFiles;
   private readonly IOllamaClient _ollamaClient;
+  private readonly IUsageRecorder _usageRecorder;
   private readonly IMarkdownRenderer _markdownRenderer;
   private readonly IModelRequestTracker _requestTracker;
   private readonly DirectModelResidency _directModelResidency;
@@ -88,7 +89,7 @@ public sealed partial class ChatStreamService
   private readonly IWorkspaceProfileService _workspaceProfiles;
   private readonly IImageAttachmentValidator _imageValidator;
   private readonly ICloudImageApprovalStore _cloudImageApprovals;
-  private readonly IOllamaWebSearchService _webSearch;
+  private readonly IHostWebSearchService _webSearch;
   private readonly IHarnessRegistry _harnesses;
   private readonly IExecutionContextTurnRunner _contextTurns;
   private readonly IAutoModelHarnessRoutingService _autoModelHarnessRouter;
@@ -125,6 +126,7 @@ public sealed partial class ChatStreamService
   public ChatStreamService(
     ISettingsStore settingsStore,
     IOllamaClient ollamaClient,
+    IUsageRecorder usageRecorder,
     IMarkdownRenderer markdownRenderer,
     IModelRequestTracker requestTracker,
     DirectModelResidency directModelResidency,
@@ -152,7 +154,7 @@ public sealed partial class ChatStreamService
     IWorkspaceProfileService workspaceProfiles,
     IImageAttachmentValidator imageValidator,
     ICloudImageApprovalStore cloudImageApprovals,
-    IOllamaWebSearchService webSearch,
+    IHostWebSearchService webSearch,
     IHarnessRegistry harnesses,
     IExecutionContextTurnRunner contextTurns,
     IAutoModelHarnessRoutingService autoModelHarnessRouter,
@@ -172,6 +174,7 @@ public sealed partial class ChatStreamService
   {
     _settingsStore = settingsStore;
     _ollamaClient = ollamaClient;
+    _usageRecorder = usageRecorder;
     _markdownRenderer = markdownRenderer;
     _requestTracker = requestTracker;
     _directModelResidency = directModelResidency;
@@ -301,6 +304,7 @@ public sealed partial class ChatStreamService
     [EnumeratorCancellation] CancellationToken cancellationToken
   )
   {
+    using var admission = _requestTracker.Enqueue();
     var settings = invocation.Role == ExecutionContextRole.Direct
       ? await _settingsStore.GetAsync(cancellationToken)
       : GetRunPreflight()?.Settings
@@ -319,6 +323,7 @@ public sealed partial class ChatStreamService
         request,
         requestId,
         invocation,
+        admission,
         requestLifetime.Token
       ),
       request,
@@ -337,14 +342,11 @@ public sealed partial class ChatStreamService
     ChatRequest request,
     string requestId,
     ExecutionSpecialistTurnInvocation invocation,
+    ModelRequestTracker.Request admission,
     [EnumeratorCancellation] CancellationToken cancellationToken
   )
   {
     var stopwatch = Stopwatch.StartNew();
-    var exclusiveLocalTurn = invocation.Role == ExecutionContextRole.Direct
-      && (string.IsNullOrWhiteSpace(request.Model) || request.Model == "auto"
-        || ProviderModelReference.Parse(request.Model).IsLocal);
-    IDisposable? requestLease = null;
     _contextRecoveryBudget = invocation.ContextRecoveryBudget;
     _trace.Link("turnId", requestId);
     var preflightTimer = Stopwatch.StartNew();
@@ -617,6 +619,11 @@ public sealed partial class ChatStreamService
           : UsageModelRoles.Primary;
       }
 
+      // Model selection accepts case-insensitive input. Use the installed name
+      // consistently for exact affinity, runtime profile and residency lookups.
+      if (ProviderModelReference.Parse(selectedModel).IsLocal)
+        selectedModel = models.First(model =>
+          string.Equals(model.Name, selectedModel, StringComparison.OrdinalIgnoreCase)).Name;
       var inheritedGpu = invocation.Gpu ?? benchmarkContext?.Gpu ?? (isAuto
         ? settings.Intentions[intention].Gpu
         : settings.DefaultGpu);
@@ -733,18 +740,8 @@ public sealed partial class ChatStreamService
         : null;
       var harnessNativeWebSearch = selectedHarnessDefinition?.Capabilities.SupportsNativeWebSearch
         ?? false;
-      var bridgedApplicationWebSearch = cachedPreflight is null
-        && selectedHarnessDefinition?.Capabilities.SupportsToolEvents == true
-        && await _webSearch.IsAvailableAsync(cancellationToken);
-      if (harnessNativeWebSearch || bridgedApplicationWebSearch)
-      {
-        capabilities = capabilities with
-        {
-          WebSearch = true,
-          ApplicationWebSearch = capabilities.ApplicationWebSearch || bridgedApplicationWebSearch,
-          Citations = capabilities.Citations || bridgedApplicationWebSearch
-        };
-      }
+      capabilities = await WebSearchCapability.ForRouteAsync(capabilities,
+        request.InteractionMode == "execute", selectedHarnessDefinition, _webSearch, cancellationToken);
       request = request with
       {
         WebSearchEnabled = capabilities.WebSearch
@@ -782,8 +779,9 @@ public sealed partial class ChatStreamService
       {
         generationProfile = generationProfile with { Seed = benchmarkSeed };
       }
+      var webSource = WebSearchCapability.Source(capabilities, harnessNativeWebSearch);
       var chatOptions = new ProviderChatOptions(
-        request.WebSearchEnabled && capabilities.ProviderNativeWebSearch,
+        request.WebSearchEnabled && webSource == "provider-native",
         images,
         GenerationProfile: generationProfile
       );
@@ -819,13 +817,12 @@ public sealed partial class ChatStreamService
         yield return Event(
           requestId,
           "web.search-available",
-          capabilities.ProviderNativeWebSearch
-            ? "Provider-native web search is automatically available for this model."
-            : harnessNativeWebSearch && bridgedApplicationWebSearch
-              ? $"{selectedHarnessDefinition!.DisplayName} native web search and Host-mediated web_search are automatically available; the model decides when to use them."
-              : harnessNativeWebSearch
-                ? $"{selectedHarnessDefinition!.DisplayName} native web search is automatically available; the model decides when to use it."
-            : "Host-mediated Ollama Web Search is automatically available for this model; the model decides when to call it.",
+          webSource switch
+          {
+            "harness-native" => $"Search uses the native web tool of {selectedHarnessDefinition!.DisplayName}.",
+            "provider-native" => "Search uses the model provider's native web tool.",
+            _ => "Search uses the Agentic Router Host web_search tool."
+          },
           stopwatch,
           selectedModel,
           isAuto
@@ -961,7 +958,7 @@ public sealed partial class ChatStreamService
       }
 
       // A replacement must cancel the same browser's old Execute before waiting
-      // on its exclusive lease. Resolve the request and validate the workspace first.
+      // on admission. Resolve the request and validate the workspace first.
       if (invocation.Role == ExecutionContextRole.Direct && request.InteractionMode == "execute"
         && request.BrowserSessionId is { } browserSessionId
         && _executionSessions.GetActive(browserSessionId) is { IsActive: true } previous
@@ -969,28 +966,69 @@ public sealed partial class ChatStreamService
       {
         previous.Complete("cancelled", "A newer Execute request replaced this browser session.");
       }
-      if (exclusiveLocalTurn && _requestTracker.HasActiveRequests)
-        yield return Event(requestId, "runtime.model-switch-waiting",
-          "Waiting for active model work to finish before the Direct turn.", stopwatch);
-      requestLease = await _requestTracker.BeginRequestAsync(exclusiveLocalTurn, cancellationToken);
-      if (ProviderModelReference.Parse(selectedModel).IsLocal)
+      var selectedReference = ProviderModelReference.Parse(selectedModel);
+      OllamaEndpointResolution? target = null;
+      DirectModelSelection? directSelection = null;
+      int? managedContextTokens = null;
+      if (selectedReference.IsLocal)
       {
-        var target = _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
-          ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel,
-            _usageModelRevisions.GetValueOrDefault(selectedModel)));
-        if (exclusiveLocalTurn)
+        var digest = _usageModelRevisions.GetValueOrDefault(selectedModel);
+        target = _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
+          ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel, digest));
+        var execution = request.InteractionMode == "execute";
+        OllamaContextResolution runtime;
+        try
+        {
+          runtime = OllamaRuntimeProfileResolver.Resolve(settings, selectedModel, digest,
+            _usageModelRoleOverride ?? selectedModelRole, capabilities.ContextTokens,
+            context.EstimatedInputTokens, settings.Context.ReservedResponseTokens,
+            execution ? null : generationProfile.MaximumContextTokens,
+            execution ? null : generationProfile.MaximumOutputTokens, execution);
+        }
+        catch (OllamaRuntimeProfileException exception)
+        {
+          var error = exception.Error;
+          await _usageRecorder.RecordAsync(new UsageRecordRequest(
+            UsageContext(selectedModel, selectedModelRole, "runtime-preflight"), ModelProviderIds.OllamaLocal,
+            selectedModel, 0, UsageStatuses.Failure, null, 0, 0, ErrorCode: error.Code, ErrorStage: error.Stage,
+            EstimatedInputContextTokens: error.EstimatedInputTokens, ReservedOutputTokens: error.ReservedOutputTokens,
+            RequiredContextTokens: error.RequiredContextTokens, MaximumContextTokens: error.MaximumContextTokens,
+            EffectiveContextTokens: error.EffectiveContextTokens), CancellationToken.None);
+          throw;
+        }
+        managedContextTokens = externalHarness || !execution
+          ? _usageRuntimeContextTokens ?? runtime.EffectiveContextTokens
+          : runtime.EffectiveContextTokens;
+        if (invocation.Role == ExecutionContextRole.Direct)
+          directSelection = new(target, selectedReference.ModelId, digest, managedContextTokens.Value, runtime.Performance);
+      }
+      // Auto cloud routes can take over a local model on fallback.
+      var exclusive = invocation.Role == ExecutionContextRole.Direct && isAuto && !selectedReference.IsLocal;
+      if (admission.WouldWait(exclusive, directSelection))
+        yield return Event(requestId, "runtime.model-switch-waiting",
+          "Waiting for compatible model capacity.", stopwatch);
+      var prepareResidency = await admission.AdmitAsync(exclusive, directSelection, cancellationToken);
+      if (target is not null)
+      {
+        if (prepareResidency)
         {
           await foreach (var update in _directModelResidency.PrepareAsync(
-            _ollamaClient, target, ProviderModelReference.Parse(selectedModel).ModelId, cancellationToken))
+            _ollamaClient, target, selectedReference.ModelId, cancellationToken))
           {
-            yield return Event(requestId, update.Stage,
-              update.Stage == "runtime.model-unloading"
-                ? $"Unloading {update.Model} before loading {selectedModel} in Direct mode."
-                : $"Verified that {update.Model} is no longer resident.",
-              stopwatch, selectedModel, intention);
+            var message = update.Stage switch
+            {
+              "runtime.model-resident" => $"{update.Model} is already resident at the selected endpoint.",
+              "runtime.model-unloading" => $"Unloading {update.Model} before loading {selectedModel} in Direct mode.",
+              _ => $"Verified that {update.Model} is no longer resident."
+            };
+            yield return Event(requestId, update.Stage, message, stopwatch, selectedModel, intention);
           }
+          admission.FinishPreparation();
         }
-        else _directModelResidency.ObserveSelection(target, ProviderModelReference.Parse(selectedModel).ModelId);
+        else if (directSelection is not null)
+          yield return Event(requestId, "runtime.model-shared",
+            $"Sharing the active model selection for {selectedModel}.", stopwatch, selectedModel, intention);
+        else _directModelResidency.ObserveSelection(target, selectedReference.ModelId);
       }
 
       IReadOnlyList<ChatMessage> messages = context.Messages;
@@ -1320,10 +1358,7 @@ public sealed partial class ChatStreamService
         {
           await foreach (var startupEvent in PrepareManagedOllamaAsync(
             requestId, selectedModel, intention, baseUri, settings,
-            OllamaRuntimeProfileResolver.Resolve(settings, selectedModel,
-              models.First(model => model.Name == selectedModel).Digest, _usageModelRoleOverride ?? selectedModelRole,
-              capabilities.ContextTokens, context.EstimatedInputTokens, settings.Context.ReservedResponseTokens,
-              execution: true).EffectiveContextTokens,
+            managedContextTokens,
             stopwatch, cancellationToken
           ))
           {
@@ -1382,7 +1417,6 @@ public sealed partial class ChatStreamService
               externalCancellationToken
             )
         );
-        var selectedReference = ProviderModelReference.Parse(selectedModel);
         var contextTurn = new ExecutionContextTurnRequest<ChatStreamEvent>(
           invocation.ContextId ?? _executionSession.Id,
           invocation.Role,
@@ -1428,7 +1462,7 @@ public sealed partial class ChatStreamService
 
       await foreach (var startupEvent in PrepareManagedOllamaAsync(
         requestId, selectedModel, intention, baseUri, settings,
-        null, stopwatch, cancellationToken
+        managedContextTokens, stopwatch, cancellationToken
       ))
       {
         yield return startupEvent;
@@ -1436,7 +1470,7 @@ public sealed partial class ChatStreamService
 
       var progress = new GenerationProgress(contextUsage);
 
-      var useHostReadOnlyTools = (_toolWindow is not null || images.Count == 0)
+      var useHostReadOnlyTools = capabilities.ApplicationWebSearch || (_toolWindow is not null || HasBrowserTool && capabilities.NativeTools || images.Count == 0)
         && (!capabilities.ProviderNativeWebSearch || capabilities.NativeWebSearchWithHostTools);
       await foreach (var streamEvent in !string.IsNullOrWhiteSpace(
         request.DiagnosticTraceId
@@ -1560,11 +1594,11 @@ public sealed partial class ChatStreamService
             selectedModelRole = UsageModelRoles.Fallback;
             progress.Failure = null;
             var fallbackChatOptions = new ProviderChatOptions(
-              fallbackCapabilities.ProviderNativeWebSearch,
+              WebSearchCapability.Source(fallbackCapabilities, false) == "provider-native",
               images,
               GenerationProfile: chatOptions.GenerationProfile
             );
-            var fallbackUsesHostReadOnlyTools = images.Count == 0
+            var fallbackUsesHostReadOnlyTools = fallbackCapabilities.ApplicationWebSearch || images.Count == 0
               && (!fallbackCapabilities.ProviderNativeWebSearch || fallbackCapabilities.NativeWebSearchWithHostTools);
 
             await foreach (var streamEvent in !string.IsNullOrWhiteSpace(
@@ -1695,24 +1729,20 @@ public sealed partial class ChatStreamService
     }
     finally
     {
-      try
-      {
-        if (
-          _executionSession?.IsActive == true
-          && !(
-            _applicationLifetime.ApplicationStopping.IsCancellationRequested
-            && _executionSession.State == "awaiting-user-input"
-          )
+      if (
+        _executionSession?.IsActive == true
+        && !(
+          _applicationLifetime.ApplicationStopping.IsCancellationRequested
+          && _executionSession.State == "awaiting-user-input"
         )
-        {
-          _executionSession.Complete(
-            cancellationToken.IsCancellationRequested
-              ? "cancelled"
-              : "failed"
-          );
-        }
+      )
+      {
+        _executionSession.Complete(
+          cancellationToken.IsCancellationRequested
+            ? "cancelled"
+            : "failed"
+        );
       }
-      finally { requestLease?.Dispose(); }
     }
   }
 
@@ -3584,12 +3614,17 @@ public sealed partial class ChatStreamService
     JsonElement arguments,
     string model,
     string requestPurpose,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    ISet<string>? failedQueries = null
   )
   {
+    string? query = null;
     try
     {
-      var query = WebSearchCapability.ReadQuery(arguments);
+      query = WebSearchCapability.ReadQuery(arguments);
+      if (failedQueries?.Contains(query) == true)
+        throw new LocalActionException("web-search-repeated-failure",
+          "The Host skipped a search that already failed with the same query.");
       var context = await _webSearch.SearchAsync(
         query,
         UsageContext(
@@ -3605,7 +3640,7 @@ public sealed partial class ChatStreamService
       failure is CapabilityException or LocalActionException
     )
     {
-      return new WebSearchAttempt(null, null, failure);
+      return new WebSearchAttempt(query, null, failure);
     }
   }
 
@@ -8539,7 +8574,7 @@ public sealed partial class ChatStreamService
     );
 
     var workspaceReadsAvailable = workspace.Valid && workspace.Path is not null;
-    if (!workspaceReadsAvailable && !applicationWebSearchAvailable && _toolWindow is null)
+    if (!workspaceReadsAvailable && !applicationWebSearchAvailable && _toolWindow is null && !HasBrowserTool)
     {
       yield return Event(
         requestId,
@@ -8623,7 +8658,7 @@ public sealed partial class ChatStreamService
     var readOutputReserve = Math.Max(readSettings.Context.ReservedResponseTokens,
       readRuntime?.OutputTokenLimit ?? options.EffectiveGenerationProfile.MaximumOutputTokens ?? 0);
     var chatReadInstructions = ChatReadOnlyWorkspaceMarker + "\n" + HostFileReadPolicy.Guidance + "\n"
-      + (HasBrowserTool ? "Only the supplied Host tools are available. Attached browser interactions follow the selected approval policy. "
+      + (HasBrowserTool ? "Use browser_action to read URLs and verify page evidence when search snippets are insufficient. The browser works with its panel closed. Use show when presenting a page helps the user. Browser interactions follow the selected approval policy. "
         : "Only the read-only tools supplied in this request are available. ")
       + (workspaceReadsAvailable
         ? "Workspace tools use paths relative to the trusted root; never request a mutation, process, shell, or external path. "
@@ -8667,7 +8702,7 @@ public sealed partial class ChatStreamService
       )
     ).ToList();
 
-    if (_toolWindow is not null && options.Images.Count > 0)
+    if (options.Images.Count > 0)
     {
       var userIndex = toolMessages.FindLastIndex(message => message.Role == "user");
       if (userIndex >= 0) toolMessages[userIndex] = toolMessages[userIndex] with { Images = options.Images };
@@ -8685,6 +8720,12 @@ public sealed partial class ChatStreamService
 
     var completionRequired = false;
     var protocolRepairAttempted = false;
+    var browserCorrectionSent = false;
+    var browserAttempted = false;
+    var searchReturnedSources = false;
+    var failedWebQueries = new HashSet<string>(StringComparer.Ordinal);
+    var retryingTransientWebFailure = false;
+    var webSearchClosed = false;
     for (var attempt = 1; ; attempt++)
     {
       cancellationToken.ThrowIfCancellationRequested();
@@ -8979,6 +9020,26 @@ public sealed partial class ChatStreamService
           yield break;
         }
 
+        var deniesBrowser = DeniesBrowserAccess(completion);
+        if (HasBrowserTool && !browserAttempted && !completionRequired
+          && _chatResponseBudget?.ConclusionRequested != true
+          && (deniesBrowser || !browserCorrectionSent && searchReturnedSources && UnverifiedSearchAnswer().IsMatch(completion)))
+        {
+          if (browserCorrectionSent)
+          {
+            progress.Failure = new LocalActionException("browser-capability-unused",
+              "The browser was available, but the specialist did not call it after the Host correction. Page access was not verified.");
+            yield break;
+          }
+          browserCorrectionSent = true;
+          toolMessages.Add(_toolingProtocol.CreateAssistantMessage(turn));
+          toolMessages.Add(new OllamaToolMessage("system",
+            "The current turn offers browser_action. If inspecting a source serves the user's request and respects its constraints, use navigate or snapshot, then verify the evidence. Report any actual tool error."));
+          yield return Event(requestId, "chat.browser-capability-corrected",
+            "The specialist reported a browsing or evidence limitation. The Host returned the available browser capability for one recovery attempt.",
+            stopwatch, model, intention);
+          continue;
+        }
         progress.PrefixBuffer.Clear();
         progress.PrefixResolved = false;
         var accepted = TryAcceptResponseDelta(
@@ -9060,6 +9121,7 @@ public sealed partial class ChatStreamService
 
       if (call.Name == AgenticRouter.Api.Browser.AgentBrowserService.ToolName && HasBrowserTool)
       {
+        browserAttempted = true;
         var browserResult = new BrowserToolResult();
         await foreach (var item in StreamBrowserActionAsync(request, call.Arguments, requestId, model, intention, stopwatch, browserResult, cancellationToken))
           yield return item;
@@ -9085,7 +9147,7 @@ public sealed partial class ChatStreamService
         StringComparison.Ordinal
       ))
       {
-        if (!applicationWebSearchAvailable)
+        if (!applicationWebSearchAvailable || webSearchClosed)
         {
           const string unavailable = "Host web_search is unavailable for this model and configured integration.";
           toolMessages.Add(
@@ -9109,6 +9171,11 @@ public sealed partial class ChatStreamService
             model,
             intention
           );
+          if (webSearchClosed)
+          {
+            toolMessages.Add(new OllamaToolMessage("system", "Answer from the collected evidence and disclose the missing search results."));
+            completionRequired = true;
+          }
           continue;
         }
 
@@ -9128,11 +9195,14 @@ public sealed partial class ChatStreamService
           call.Arguments,
           model,
           "chat-host-web-search",
-          cancellationToken
+          cancellationToken,
+          failedWebQueries
         );
         if (search.Context is not null)
         {
+          retryingTransientWebFailure = false;
           var web = search.Context;
+          searchReturnedSources |= web.Citations.Count > 0;
           progress.Citations = MergeCitations(
             progress.Citations,
             web.Citations
@@ -9171,6 +9241,22 @@ public sealed partial class ChatStreamService
             "web-search-failed",
             "Host web search did not return a result."
           );
+          var capability = failure as CapabilityException;
+          var code = capability?.Code ?? (failure as LocalActionException)?.Stage ?? "web-search-failed";
+          if (search.Query is not null && capability?.Recoverable != true)
+            failedWebQueries.Add(search.Query);
+          var transient = capability?.Recoverable == true;
+          webSearchClosed = (transient && retryingTransientWebFailure) || code == "web-search-repeated-failure"
+            || capability?.HttpStatus is 401 or 402 or 403 or 429
+            || capability is { Code: "web-search-unavailable", Recoverable: false, HttpStatus: not (400 or 422) };
+          retryingTransientWebFailure = transient;
+          var searchFeedback = webSearchClosed
+            ? $"{failure.Message} Host web_search is closed for this turn. Use other available evidence and disclose the limitation."
+            : failure.Message;
+          if (webSearchClosed)
+          {
+            toolDefinitions = toolDefinitions.Where(tool => tool.Name != WebSearchCapability.ToolName).ToArray();
+          }
           toolMessages.Add(
             _toolingProtocol.CreateToolResultMessage(
               toolingProfile,
@@ -9178,7 +9264,7 @@ public sealed partial class ChatStreamService
                 call.CallId,
                 call.Name,
                 "failed",
-                failure.Message,
+                searchFeedback,
                 false,
                 false
               )
@@ -9187,14 +9273,14 @@ public sealed partial class ChatStreamService
           yield return Event(
             requestId,
             "web.search-failed",
-            failure.Message,
+            searchFeedback,
             stopwatch,
             model,
             intention
           ) with
           {
             LocalAction = new LocalActionEvent(call.CallId, call.Name, "Search public web",
-              null, "failed", false, ResultOutput: failure.Message)
+              null, "failed", false, ResultOutput: searchFeedback, Code: code)
           };
         }
         continue;

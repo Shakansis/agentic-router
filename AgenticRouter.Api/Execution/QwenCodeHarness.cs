@@ -68,6 +68,7 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
       SupportsNativePermissions: true,
       SupportsSteering: true,
       SupportsNativeWebSearch: true,
+      SupportsHostWebSearch: true,
       SupportsUserInput: true,
       SupportsImages: true
     ),
@@ -217,9 +218,9 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
         request.InferenceEndpoint
       );
       var nativeCapabilities = request.UseMinimalToolInventory
-        ? ActiveNativeTools(hostProfile).Concat(MinimalCoreTools(hostProfile))
+        ? ActiveNativeTools(hostProfile).Concat(CoreTools(hostProfile, true))
         : HarnessCapabilityProjection.NativeCommonTools(HarnessIds.QwenCode)
-          .Concat(DefaultCoreTools);
+          .Concat(CoreTools(hostProfile, false));
       nativeCapabilities = nativeCapabilities
         .Distinct(StringComparer.Ordinal)
         .ToArray();
@@ -1628,9 +1629,7 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
       ["tools"] = new
       {
         approvalMode = "default",
-        core = useMinimalToolInventory
-          ? MinimalCoreTools(hostProfile)
-          : DefaultCoreTools,
+        core = CoreTools(hostProfile, useMinimalToolInventory),
         computerUse = new
         {
           enabled = false
@@ -1903,9 +1902,10 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
       .ToArray();
   }
 
-  private static string[] MinimalCoreTools(HostCapabilityProfile profile)
+  private static string[] CoreTools(HostCapabilityProfile profile, bool minimal)
   {
-    return ["web_fetch", "web_search"];
+    return DefaultCoreTools.Where(tool => !(minimal && tool == "todo_write")
+      && !(profile.UsesHostWebSearch && tool == "web_search")).ToArray();
   }
 
   private void ActivateRuntime(string key, DormantRuntime runtime)

@@ -3,7 +3,6 @@ using AgenticRouter.Api.Providers.Ollama;
 
 namespace AgenticRouter.Api.Runtime;
 
-// Called while the Direct turn owns the request tracker's exclusive lease.
 public sealed class DirectModelResidency(IOllamaManagedServerManager servers)
 {
   private readonly Dictionary<Uri, HashSet<string>> _externalModels = [];
@@ -39,7 +38,11 @@ public sealed class DirectModelResidency(IOllamaManagedServerManager servers)
       foreach (var previous in running)
       {
         if (!managed && !_externalModels[endpoint].Contains(previous.Name)) continue;
-        if (endpoint == target.Endpoint && previous.Name == model) continue;
+        if (endpoint == target.Endpoint && previous.Name == model)
+        {
+          yield return ("runtime.model-resident", model);
+          continue;
+        }
 
         yield return ("runtime.model-unloading", previous.Name);
         await client.UnloadModelAtEndpointAsync(endpoint, previous.Name, cancellationToken);

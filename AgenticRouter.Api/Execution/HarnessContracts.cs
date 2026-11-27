@@ -45,7 +45,8 @@ public sealed record HarnessCapabilities(
   bool SupportsNativeWebSearch,
   bool SupportsUserInput = false,
   bool SupportsUserInputResume = false,
-  bool SupportsImages = false
+  bool SupportsImages = false,
+  bool SupportsHostWebSearch = false
 );
 
 public sealed record HarnessSteerRequest(

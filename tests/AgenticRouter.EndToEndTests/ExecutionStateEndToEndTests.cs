@@ -3876,7 +3876,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "read_file",
         "read_files",
         "get_file_info",
-        "search_text"
+        "search_text",
+        "browser_action"
       },
       plannerRequests[0].AvailableTools.ToArray()
     );
@@ -3902,6 +3903,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
             "read_files",
             "get_file_info",
             "search_text",
+            "browser_action",
             "create_file"
           ]
         )
@@ -3917,6 +3919,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
             "read_files",
             "get_file_info",
             "search_text",
+            "browser_action",
             "create_file"
           ]
         )
@@ -3929,6 +3932,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
             or "list_files"
             or "get_file_info"
             or "search_text"
+            or "browser_action"
             or "create_file"
             or "read_file"
             or "read_files"
@@ -4129,7 +4133,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "read_file",
         "read_files",
         "get_file_info",
-        "search_text"
+        "search_text",
+        "browser_action"
       },
       firstPlannerRequest.AvailableTools.ToArray()
     );
@@ -4181,7 +4186,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         "read_file",
         "read_files",
         "get_file_info",
-        "search_text"
+        "search_text",
+        "browser_action"
       },
       plannerRequests[0].AvailableTools.ToArray()
     );
@@ -9931,49 +9937,31 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       new { role = "user", content = recentMarker + new string('r', 60_000) },
       new { role = "assistant", content = new string('s', 60_000) }
     };
-    using (var cleared = await _environment.HttpClient.DeleteAsync("api/workspace"))
-    {
-      cleared.EnsureSuccessStatusCode();
-    }
-    try
-    {
-      _environment.FakeOllama.Reset();
-      using var response = await _environment.HttpClient.PostAsJsonAsync(
-        "api/chat/stream",
-        new
-        {
-          workspaceId = await ActiveWorkspaceIdAsync(),
-          message = "Answer using the retained recent turn.",
-          model = "alpha:latest",
-          history,
-          interactionMode = "chat",
-          approvalPolicy = "auto",
-          browserSessionId = "browser-model-context-trim-v1"
-        }
-      );
-      response.EnsureSuccessStatusCode();
-      var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
-      Assert.AreEqual(
-        "response.completed",
-        events.Last()["type"]!.GetValue<string>(),
-        events.Last().ToJsonString()
-      );
-      Assert.IsTrue(events.Any(item => item["type"]!.GetValue<string>() == "context.trimmed"));
-      var providerRequest = _environment.FakeOllama.Requests.Last(request => request.Stream);
-      Assert.IsFalse(providerRequest.Messages.Any(message => message.Content.Contains(oldMarker, StringComparison.Ordinal)));
-      Assert.IsTrue(providerRequest.Messages.Any(message => message.Content.Contains(recentMarker, StringComparison.Ordinal)));
-    }
-    finally
-    {
-      using var restored = await _environment.HttpClient.PutAsJsonAsync(
-        "api/workspace",
-        new
-        {
-          path = _environment.WorkspaceDirectory
-        }
-      );
-      restored.EnsureSuccessStatusCode();
-    }
+    _environment.FakeOllama.Reset();
+    using var response = await _environment.HttpClient.PostAsJsonAsync(
+      "api/chat/stream",
+      new
+      {
+        workspaceId = await ActiveWorkspaceIdAsync(),
+        message = "Answer using the retained recent turn.",
+        model = "alpha:latest",
+        history,
+        interactionMode = "chat",
+        approvalPolicy = "auto",
+        browserSessionId = "browser-model-context-trim-v1"
+      }
+    );
+    response.EnsureSuccessStatusCode();
+    var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+    Assert.AreEqual(
+      "response.completed",
+      events.Last()["type"]!.GetValue<string>(),
+      events.Last().ToJsonString()
+    );
+    Assert.IsTrue(events.Any(item => item["type"]!.GetValue<string>() == "context.trimmed"));
+    var providerRequest = _environment.FakeOllama.Requests.Last(request => request.Messages.Any(message => message.Content.Contains(recentMarker, StringComparison.Ordinal)));
+    Assert.IsFalse(providerRequest.Messages.Any(message => message.Content.Contains(oldMarker, StringComparison.Ordinal)));
+    Assert.IsTrue(providerRequest.Messages.Any(message => message.Content.Contains(recentMarker, StringComparison.Ordinal)));
   }
 
   [TestMethod]

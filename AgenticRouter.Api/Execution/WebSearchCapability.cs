@@ -1,10 +1,33 @@
 using System.Text.Json;
 
+using AgenticRouter.Api.Providers;
+
 namespace AgenticRouter.Api.Execution;
 
 public static class WebSearchCapability
 {
   public const string ToolName = "web_search";
+
+  public static async Task<ProviderModelCapabilities> ForRouteAsync(
+    ProviderModelCapabilities capabilities, bool execute, HarnessDefinition? harness,
+    IHostWebSearchService search, CancellationToken cancellationToken)
+  {
+    var canCallHost = harness is null
+      ? capabilities.NativeTools || execute && capabilities.StructuredOutput
+      : harness.Capabilities.SupportsHostWebSearch;
+    var host = canCallHost && await search.IsAvailableAsync(cancellationToken);
+    return capabilities with
+    {
+      ApplicationWebSearch = host,
+      WebSearch = host || capabilities.ProviderNativeWebSearch || harness?.Capabilities.SupportsNativeWebSearch == true,
+      Citations = host || capabilities.Citations
+    };
+  }
+
+  public static string? Source(ProviderModelCapabilities capabilities, bool harnessNative) =>
+    capabilities.ApplicationWebSearch ? "host-mediated"
+      : harnessNative ? "harness-native"
+      : capabilities.ProviderNativeWebSearch ? "provider-native" : null;
 
   public static CanonicalToolDefinition ToolDefinition { get; } = new(
     ToolName,

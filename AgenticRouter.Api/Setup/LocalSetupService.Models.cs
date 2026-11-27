@@ -38,7 +38,8 @@ public sealed partial class LocalSetupService
     try
     {
       // Serialize against AR inference so a removal never interrupts an active AR turn.
-      using var lease = await _requests.BeginRequestAsync(true, cancellationToken);
+      using var lease = _requests.Enqueue();
+      await lease.AdmitAsync(true, null, cancellationToken);
       var settings = await _settingsStore.GetAsync(cancellationToken);
       var endpoint = new Uri(settings.OllamaUrl);
       var installed = await _ollama.GetInstalledModelIdentitiesAsync(endpoint, cancellationToken);

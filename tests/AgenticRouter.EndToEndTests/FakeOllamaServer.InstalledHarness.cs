@@ -9,6 +9,7 @@ internal sealed partial class FakeOllamaServer
 {
   public bool InstalledHarnessProbe { get; set; }
   public bool InstalledNativeCompatibilityProbe { get; set; }
+  public bool InstalledHostSearchProbe { get; set; }
   public string? InstalledNativeMutationPath { get; set; }
   public string? InstalledNativeReadPath { get; set; }
   public string? InstalledNativeMutationTool { get; set; }
@@ -28,7 +29,66 @@ internal sealed partial class FakeOllamaServer
   {
     InstalledHarnessRequests.Enqueue(request.Clone());
     var tools = new System.Text.Json.Nodes.JsonArray();
-    if (!messages.Any(message => message.Role == "tool" && (message.Content.Contains("NATIVE_COMPATIBILITY_READ_OK", StringComparison.Ordinal) || message.Content.Contains("OLD_VALUE", StringComparison.Ordinal))))
+    var callNumber = InstalledHarnessRequests.Count;
+    if (InstalledCodexJsonErrorProbe)
+    {
+      await WriteJsonAsync(context.Response, HttpStatusCode.BadRequest, new { error = "JSON_PROVIDER_FAILURE" }, token);
+      return;
+    }
+    if (InstalledCodexDisconnectProbe && callNumber == 5)
+    {
+      context.Response.Abort();
+      return;
+    }
+    if (InstalledCodexReadProbe && callNumber <= 4)
+    {
+      var name = callNumber == 1 ? "list_files" : callNumber == 3 ? "search_text" : "read_file";
+      object args = callNumber switch
+      {
+        1 => new { path = "", recursive = true },
+        3 => new { path = "index.html", query = "script", recursive = false },
+        _ => new { path = "index.html", lengthBytes = callNumber == 2 ? 1000 : 2000, offsetBytes = callNumber == 2 ? 0 : 150 }
+      };
+      tools.Add(JsonSerializer.SerializeToNode(new { id = $"call_read_probe_{callNumber}", function = new { name, arguments = args } }));
+    }
+    else if (InstalledCodexPatchProbe && callNumber == 1)
+    {
+      var path = InstalledCodexOutsidePatchProbe ? "../outside-probe.txt" : "crlf-probe.txt";
+      var move = InstalledCodexMoveOutsideProbe ? "*** Move to: ../escaped-move.txt\n" : "";
+      var patch = $"*** Begin Patch\n*** Update File: {path}\n{move}@@\n-OLD_VALUE\n+NEW_VALUE\n*** End Patch";
+      tools.Add(JsonSerializer.SerializeToNode(new { id = "call_patch_probe", function = new { name = "apply_patch", arguments = new { input = patch } } }));
+    }
+    else if (InstalledHostSearchProbe)
+    {
+      if (!messages.Any(message => message.Role == "tool" && message.Content.Contains("https://github.com/searxng/searxng", StringComparison.Ordinal)))
+      {
+        var name = availableTools.FirstOrDefault(tool => tool.EndsWith("agentic_router__web_search", StringComparison.Ordinal)
+          || tool.EndsWith("agentic_router_web_search", StringComparison.Ordinal));
+        var arguments = new System.Text.Json.Nodes.JsonObject { ["query"] = "searxng" };
+        if (name is null)
+        {
+          const string deferred = "mcp__agentic_router__web_search";
+          if (availableTools.Contains("tool_call") && messages.Any(message => message.Role == "tool"
+            && message.Content.Contains(deferred, StringComparison.Ordinal)))
+          {
+            name = "tool_call";
+            arguments = new() { ["name"] = deferred, ["arguments"] = arguments };
+          }
+          else
+          {
+            name = availableTools.Single(tool => tool == "tool_search");
+            arguments = new() { ["query"] = "select:" + deferred };
+          }
+        }
+        tools.Add(new System.Text.Json.Nodes.JsonObject
+        {
+          ["id"] = $"call_search_{InstalledHarnessRequests.Count}",
+          ["type"] = "function",
+          ["function"] = new System.Text.Json.Nodes.JsonObject { ["name"] = name, ["arguments"] = arguments }
+        });
+      }
+    }
+    else if (InstalledNativeCompatibilityProbe && !messages.Any(message => message.Role == "tool" && (message.Content.Contains("NATIVE_COMPATIBILITY_READ_OK", StringComparison.Ordinal) || message.Content.Contains("OLD_VALUE", StringComparison.Ordinal))))
     {
       var read = availableTools.FirstOrDefault(name => name.EndsWith("_read_files", StringComparison.Ordinal) || name.EndsWith(".read_files", StringComparison.Ordinal) || name == "read_files")
         ?? availableTools.FirstOrDefault(name => name.EndsWith("_read_file", StringComparison.Ordinal) || name.EndsWith(".read_file", StringComparison.Ordinal) || name == "read_file");
@@ -98,9 +158,9 @@ internal sealed partial class FakeOllamaServer
       ["prompt_eval_duration"] = 30_000_000,
       ["eval_duration"] = 40_000_000
     };
-    if (request.TryGetProperty("stream", out var streaming) && streaming.GetBoolean())
+    if (!InstalledCodexJsonProbe && request.TryGetProperty("stream", out var streaming) && streaming.GetBoolean())
     {
-      context.Response.ContentType = "application/x-ndjson";
+      context.Response.ContentType = InstalledCodexSseContentType == "" ? null : InstalledCodexSseContentType ?? "application/x-ndjson";
       context.Response.SendChunked = true;
       foreach (var frame in new[] { new System.Text.Json.Nodes.JsonObject { ["message"] = new System.Text.Json.Nodes.JsonObject { ["role"] = "assistant", ["thinking"] = "Probe reasoning." }, ["done"] = false }, final })
       {

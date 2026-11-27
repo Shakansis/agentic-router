@@ -1265,7 +1265,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
       new
       {
         Model = "cerebras::gpt-oss-120b",
-        Web = false,
+        Web = true,
         Vision = false,
         NativeWeb = false
       }
@@ -1317,6 +1317,138 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
       yaml,
       "web_search:"
     );
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ExternalChatAppearsDuringSearchAndPaymentFailureStopsProviderRetries()
+  {
+    var workspace = await ActiveWorkspaceIdAsync();
+    using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true });
+    history.EnsureSuccessStatusCode();
+    using var key = await _environment.HttpClient.PutAsJsonAsync("api/web-search/key", new { apiKey = "fake-search-payment-test" });
+    key.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    await Expect(Page.Locator("#app-loader")).ToBeHiddenAsync();
+    await Page.Locator("#message-input").FillAsync("Draft in the original chat");
+
+    _environment.FakeCloud.Reset();
+    _environment.FakeOllama.Reset();
+    const string prompt = "chat web search request repeat payment-required";
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    _environment.FakeCloud.WebSearchPaymentResponseReady = release.Task;
+    var chat = PostChatStreamAsync(prompt, "qwen3-coder:30b", Guid.NewGuid().ToString("N"));
+    try
+    {
+      await WaitUntilAsync(() => _environment.FakeCloud.Requests.Any(request => request.Path == "/ollama/api/web_search"),
+        TimeSpan.FromSeconds(5));
+      await Expect(Page.Locator("#recent-sessions").GetByText(prompt, new() { Exact = true })).ToBeVisibleAsync();
+      Assert.IsFalse(chat.IsCompleted);
+      await Expect(Page.Locator("#message-input")).ToHaveTextAsync("Draft in the original chat");
+    }
+    finally
+    {
+      release.TrySetResult();
+    }
+
+    var events = ParseSseEvents(await chat);
+    var failure = events.Single(item => (string?)item["type"] == "web.search-failed");
+    Assert.AreEqual("web-search-payment-required", (string?)failure["localAction"]?["code"]);
+    StringAssert.Contains((string)failure["message"]!, "HTTP 402");
+    Assert.AreEqual("response.completed", (string?)events.Single(IsTerminalStreamEvent)["type"]);
+    Assert.AreEqual(1, _environment.FakeCloud.Requests.Count(request => request.Path == "/ollama/api/web_search"));
+    var synthesis = _environment.FakeOllama.Requests.Last(request => request.Messages.Any(message => message.Role == "tool"));
+    CollectionAssert.DoesNotContain(synthesis.AvailableTools.ToArray(), "web_search");
+    CollectionAssert.Contains(synthesis.AvailableTools.ToArray(), "read_file");
+    var ledger = Directory.GetFiles(Path.Combine(_environment.DataDirectory, "usage"), "*.jsonl")
+      .SelectMany(file => ReadAllTextShared(file).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+      .Select(line => JsonNode.Parse(line)!).Single(item => (string?)item["turnId"] == (string?)failure["requestId"]
+        && (string?)item["providerId"] == "ollama-web-search");
+    Assert.AreEqual("web-search-payment-required", (string?)ledger["errorCode"]);
+    Assert.AreEqual(402, (int?)ledger["httpStatus"]);
+  }
+
+  [TestMethod]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task SearxngDraftPreviewUsesSelectedModelAndEnginesUntilGlobalSave()
+  {
+    using var legacy = await _environment.HttpClient.PutAsJsonAsync("api/web-search/key", new { apiKey = "legacy-test-key" });
+    legacy.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    var panel = Page.Locator("section[data-provider=searxng]");
+    var save = Page.Locator("#save-settings");
+    async Task OpenDraftAsync()
+    {
+      await Page.Locator("#open-settings").ClickAsync();
+      await Page.Locator("[data-settings-target=providers]").ClickAsync();
+      await Expect(panel.Locator("[data-count]")).ToHaveTextAsync("Nenhum buscador selecionado");
+      await panel.Locator("[data-instance]").FillAsync(_environment.FakeCloud.BaseUrl + "/searxng");
+      await panel.Locator("[data-load]").ClickAsync();
+      await panel.GetByRole(AriaRole.Checkbox, new() { Name = "GitHub", Exact = true }).CheckAsync();
+    }
+    await OpenDraftAsync();
+    await panel.Locator("[data-test-panel] summary").ClickAsync();
+    await panel.Locator("[data-test-model]").SelectOptionAsync("qwen3-coder:30b");
+    await panel.Locator("[data-test-query]").FillAsync("SearXNG draft preview fixture");
+    await panel.Locator("[data-test-query]").PressAsync("Enter");
+    var result = panel.Locator("[data-test-result]");
+    await Expect(result).ToContainTextAsync("Encontrei o repositório do SearXNG.");
+    await Expect(result).ToContainTextAsync("qwen3-coder:30b · GitHub");
+    await Expect(result.Locator("a")).ToHaveAttributeAsync("href", "https://github.com/searxng/searxng");
+    var sent = System.Web.HttpUtility.ParseQueryString(_environment.FakeCloud.Requests.Single(r => r.Path == "/searxng/search").Body);
+    Assert.AreEqual("github", sent["engines"]);
+    Assert.AreEqual("SearXNG draft preview fixture", sent["q"]);
+    Assert.IsFalse(_environment.FakeCloud.Requests.Any(r => r.Path == "/ollama/api/web_search"));
+    var beforeSave = await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/web-search");
+    Assert.AreEqual("ollama-web-search", (string?)beforeSave!["provider"]);
+    Assert.AreEqual(0, beforeSave["searxngEngines"]!.AsArray().Count);
+    await Page.Locator("#close-settings").ClickAsync();
+    await Page.Locator("#app-modal-confirm").ClickAsync();
+    await OpenDraftAsync();
+    await save.ClickAsync();
+    await Expect(panel.Locator("[data-source-note]")).ToContainTextAsync("usa o SearXNG");
+    var afterSave = await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/web-search");
+    Assert.AreEqual("searxng", (string?)afterSave!["provider"]);
+    Assert.AreEqual("github", (string?)afterSave["searxngEngines"]![0]);
+  }
+
+  [TestMethod]
+  [DataRow("json disabled", "github", "web-search-access-denied", 1)]
+  [DataRow("query !bing", "github", "web-search-query-invalid", 0)]
+  [DataRow("some query", "removed engine", "searxng-engine-unavailable", 0)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task SearxngSelectionPreventsUnrequestedSearches(string query, string engine, string errorCode, int expectedCalls)
+  {
+    using var legacy = await _environment.HttpClient.PutAsJsonAsync("api/web-search/key", new { apiKey = "legacy-test-key" });
+    legacy.EnsureSuccessStatusCode();
+    using var selection = await _environment.HttpClient.PutAsJsonAsync("api/web-search/searxng",
+      new { baseUrl = _environment.FakeCloud.BaseUrl + "/searxng", engines = new[] { engine } });
+    selection.EnsureSuccessStatusCode();
+    using var invalid = await _environment.HttpClient.PutAsJsonAsync("api/web-search/searxng",
+      new { baseUrl = "https://remote.example.test", engines = new[] { "other" } });
+    Assert.AreEqual(System.Net.HttpStatusCode.BadRequest, invalid.StatusCode);
+    _environment.FakeCloud.Reset();
+    var events = ParseSseEvents(await PostChatStreamAsync($"chat web search request repeat {query}", "qwen3-coder:30b"));
+    Assert.IsTrue(events.Any(item => (string?)item["localAction"]?["code"] == errorCode));
+    Assert.AreEqual("response.completed", (string?)events.Single(IsTerminalStreamEvent)["type"]);
+    Assert.AreEqual(expectedCalls, _environment.FakeCloud.Requests.Count(r => r.Path == "/searxng/search"));
+    Assert.IsFalse(_environment.FakeCloud.Requests.Any(r => r.Path == "/ollama/api/web_search"));
+  }
+
+  [TestMethod]
+  [DataRow("temporary-search-outage", 2, "web-search-unavailable")]
+  [DataRow("trigger-unsafe-citation", 1, "web-search-repeated-failure")]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task RepeatedWebSearchFailuresLeaveChatAbleToAnswer(string query, int expectedCalls, string lastCode)
+  {
+    using var key = await _environment.HttpClient.PutAsJsonAsync("api/web-search/key", new { apiKey = "fake-search-retry-test" });
+    key.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
+    var events = ParseSseEvents(await PostChatStreamAsync($"chat web search request repeat {query}", "qwen3-coder:30b"));
+    Assert.AreEqual("response.completed", (string?)events.Single(IsTerminalStreamEvent)["type"]);
+    var failure = events.Last(item => (string?)item["type"] == "web.search-failed");
+    Assert.AreEqual(lastCode, (string?)failure["localAction"]?["code"]);
+    Assert.AreEqual(expectedCalls, _environment.FakeCloud.Requests.Count(request => request.Path == "/ollama/api/web_search"));
   }
 
   [TestMethod]
@@ -1436,6 +1568,17 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
       unsafeGroq
     );
 
+    var hostGemini = await PostChatStreamAsync("Gemini host search fixture", "google-ai-studio::gemini-test-flash");
+    StringAssert.Contains(hostGemini, "https://example.test/ollama-source-1");
+    var geminiCalls = _environment.FakeCloud.Requests.Where(request =>
+      request.Path.Contains("gemini-test-flash:", StringComparison.Ordinal)).ToArray();
+    Assert.IsTrue(geminiCalls.Any(request => request.Body.Contains("\"name\":\"web_search\"", StringComparison.Ordinal)));
+    Assert.IsFalse(geminiCalls.Any(request => request.Body.Contains("\"googleSearch\"", StringComparison.Ordinal)));
+    Assert.IsTrue(geminiCalls.Any(request => request.Body.Contains("https://example.test/ollama-source-1", StringComparison.Ordinal)));
+
+    using var disableHost = await _environment.HttpClient.DeleteAsync("api/web-search/key?confirmed=true");
+    disableHost.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
     var gemini = await PostChatStreamAsync(
       "Find with Gemini.",
       "google-ai-studio::gemini-test-flash"
@@ -1582,10 +1725,11 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
   {
     using (
       var saved = await _environment.HttpClient.PutAsJsonAsync(
-        "api/web-search/key",
+        "api/web-search/searxng",
         new
         {
-          apiKey = "ollama_fake_chat_harness_independent"
+          baseUrl = _environment.FakeCloud.BaseUrl + "/searxng",
+          engines = new[] { "github" }
         }
       )
     )
@@ -1630,7 +1774,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
         ".message.assistant .assistant-answer"
       ).Last
     ).ToContainTextAsync(
-      "https://example.test/ollama-source-1"
+      "https://github.com/searxng/searxng"
     );
     await Expect(
       Page.Locator(
@@ -1653,9 +1797,10 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
     );
     Assert.IsTrue(
       _environment.FakeCloud.Requests.Any(
-        request => request.Path == "/ollama/api/web_search"
+        request => request.Path == "/searxng/search"
       )
     );
+    Assert.IsFalse(_environment.FakeCloud.Requests.Any(request => request.Path == "/ollama/api/web_search"));
   }
 
   [TestMethod]
@@ -4434,7 +4579,7 @@ baselineTotal!.Value
         ".app-version"
       )
     ).ToHaveTextAsync(
-      "v0.18.0_alpha"
+      "v0.19.0_alpha"
     );
     await Expect(
       Page.Locator(

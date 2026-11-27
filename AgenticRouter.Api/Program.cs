@@ -190,7 +190,13 @@ builder.Services.AddSingleton<IUsageReconciliationService>(
 );
 builder.Services.AddSingleton<IImageAttachmentValidator, ImageAttachmentValidator>();
 builder.Services.AddSingleton<ICloudImageApprovalStore, CloudImageApprovalStore>();
-builder.Services.AddSingleton<IOllamaWebSearchService, OllamaWebSearchService>();
+builder.Services.AddSingleton<IHostWebSearchService, HostWebSearchService>();
+builder.Services.AddHttpClient(SearxngClient.ProviderId).ConfigurePrimaryHttpMessageHandler(
+  () => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false });
+builder.Services.AddSingleton<SearxngClient>();
+builder.Services.AddScoped<ModelWebSearchTest>();
+builder.Services.AddSingleton<ManagedSearxng>();
+builder.Services.AddHostedService(services => services.GetRequiredService<ManagedSearxng>());
 builder.Services.AddTransient<IOllamaClient, ProviderDispatchClient>();
 builder.Services.AddScoped<ICloudFallbackPolicy, CloudFallbackPolicy>();
 builder.Services.AddSingleton<IWorkspaceProfileStore>(

@@ -4,14 +4,14 @@
 
 A **GPU-agnostic** local-first chat application that routes each user message to the most appropriate LLM through intent classification and model selection. Works with **1 to N GPUs**, CPU-only Ollama, or explicitly configured OpenAI, Groq, Google AI Studio, and Cerebras models.
 
-Version `0.18.0_alpha` adds explicit per-request workspace selection, Agent Browser and hybrid supervision. Windows and Linux x64 portable packages share the same Host.
+Version `0.19.0_alpha` adds background web browsing, local SearXNG search and reuse of compatible resident models across clients. Windows and Linux x64 portable packages share the same Host.
 
 ## Download
 
 | Current version | Platform | Package | Checksum |
 | --- | --- | --- | --- |
-| `v0.18.0_alpha` | Windows x64 | [Download ZIP](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-win-x64.zip) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-win-x64.zip.sha256) |
-| `v0.18.0_alpha` | Linux x64 | [Download tar.gz](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-linux-x64.tar.gz) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.18.0_alpha/AgenticRouter-0.18.0_alpha-linux-x64.tar.gz.sha256) |
+| `v0.19.0_alpha` | Windows x64 | [Download ZIP](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.19.0_alpha/AgenticRouter-0.19.0_alpha-win-x64.zip) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.19.0_alpha/AgenticRouter-0.19.0_alpha-win-x64.zip.sha256) |
+| `v0.19.0_alpha` | Linux x64 | [Download tar.gz](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.19.0_alpha/AgenticRouter-0.19.0_alpha-linux-x64.tar.gz) | [SHA-256](https://github.com/Shakansis/agentic-router-releases/releases/download/v0.19.0_alpha/AgenticRouter-0.19.0_alpha-linux-x64.tar.gz.sha256) |
 
 [View all versions and release notes](https://github.com/Shakansis/agentic-router-releases/releases).
 
@@ -20,13 +20,20 @@ ZIP and run `AgenticRouter.exe`. On Linux x64, extract the tar.gz and run
 `./run-agentic-router.sh` (use `chmod +x AgenticRouter run-agentic-router.sh`
 when required by the filesystem).
 
-`0.18.0_alpha` is a pre-release intended for evaluation. The package is
+`0.19.0_alpha` is a pre-release intended for evaluation. The package is
 self-contained and does not require a separate .NET installation. Ollama,
 models, and optional harnesses can be installed from the onboarding experience
 or Settings > Local resources. The initial setup screen appears before new
 conversations by default and can be disabled or reopened from Local resources.
 
-### What's new in 0.18.0_alpha
+### What's new in 0.19.0_alpha
+
+- Search with the Agent Browser panel closed. The specialist can read a source in the background, verify page text and show you the page. Hide keeps the page available.
+- Configure Host web search with a managed SearXNG instance or an existing loopback instance, and select its search engines.
+- Send up to three compatible Direct turns from different clients. AR can reuse the resident model and queues conflicting model switches in arrival order. Ollama controls inference parallelism.
+- Saved conversations created by another client appear in the project conversation list on refresh.
+
+Also included for users upgrading from 0.17
 
 - API clients must supply a registered `workspaceId` when starting Chat or Execute,
   preparing supervision, proposing an editor change or deciding Git snapshot initialization.
@@ -607,19 +614,29 @@ evidence comes from provider metadata, Ollama `/api/show`, explicit adapter
 contracts, and separate behavioral tool conformance; model names alone do not
 prove support.
 
-Web search availability follows the effective model/provider/harness route
-automatically. Availability does not perform a search: the model or native
-provider decides when current external evidence is needed. Google AI Studio
-uses Google Search grounding on supported Gemini models, Groq search is limited
-to officially supported Compound systems, and Cerebras does not advertise
-search without authoritative metadata. Tool-capable local models can use a
-separately configured, DPAPI-protected Ollama Web Search key through the shared
-Host `web_search` capability. It does not restore Ollama Cloud model discovery.
-Search content is treated as untrusted data, only absolute HTTPS citations are
-rendered, and results cannot invoke local tools. Useful provider-native and
-harness-native web capabilities remain observable native extras and can make Web
-available for an Execute route even when the separate Host search key is not
-configured.
+The active model decides when to search. Chat and Execute prefer the configured
+Host `web_search` tool wherever the route supports it. Native calls the Host
+directly, Codex uses a dynamic tool, and Claude Code, Qwen Code, and OpenCode
+use the local MCP bridge. In **Settings → Providers → Busca na web**, run the
+one-time **Instalar SearXNG neste computador** if needed, check the desired
+engines, and click **Save changes** in the settings footer to apply them to chats. To try the selection first, open **Testar busca com LLM antes de salvar**, choose a model and enter a query. AR starts its private loopback instance on launch
+and stops it on exit. Windows runs it in Ubuntu on WSL. Linux runs it directly
+under the signed-in user. **Conexão com o SearXNG** also accepts an existing local
+installation. The Host sends search terms only when a tool
+call requests them. SearXNG forwards them to the selected engines. This path
+requires no Ollama Web Search key. Existing Ollama search settings remain
+available for installations that explicitly use that integration.
+
+For an externally managed instance, enable `json` in `search.formats` and leave the `categories`
+preference unlocked so SearXNG honors per-request engine selection. The Host
+checks the catalog before sending terms. A missing engine or an unavailable
+instance produces an actionable failure on that route.
+See the [local setup and validation example](docs/PLAN-v60-automatic-host-web-search.md#local-searxng).
+
+When the Host tool is unavailable, a route with native search uses the harness
+or model provider. A yellow border and the Web icon's tooltip identify this
+source. Host results carry bounded untrusted excerpts and absolute HTTPS
+citations. Selecting a route alone does not issue a search.
 
 JPEG, PNG, WebP, and GIF images can be selected, dropped, or pasted into the
 composer. The Host verifies signatures, count, decoded byte limits, dimensions

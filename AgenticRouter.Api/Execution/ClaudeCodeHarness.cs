@@ -46,6 +46,7 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
       SupportsNativePermissions: true,
       SupportsSteering: false,
       SupportsNativeWebSearch: true,
+      SupportsHostWebSearch: true,
       SupportsUserInput: true,
       SupportsImages: true
     ),
@@ -1463,9 +1464,10 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
   {
     if (!request.UseMinimalToolInventory)
     {
-      return NativeTools;
+      return profile.UsesHostWebSearch ? NativeTools.Where(tool => tool != "WebSearch").ToArray() : NativeTools;
     }
-    var tools = new List<string> { "WebSearch", "WebFetch" };
+    var tools = new List<string> { "WebFetch" };
+    if (!profile.UsesHostWebSearch) tools.Insert(0, "WebSearch");
     if (profile.Allows("read_file"))
     {
       tools.Add("Read");

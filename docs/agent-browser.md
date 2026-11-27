@@ -8,8 +8,9 @@ shared composer. Tools start closed; opening a menu alone does not start them.
 Agent Browser runs Playwright in the Host using an installed Chromium-compatible
 browser. Its auxiliary tab displays the page and navigation controls. The DOM observation
 is internal context for the agent, not a visible inspector or field-control form.
-The visible page uses a live Chromium screencast over a Host-owned WebSocket;
-animations and loading progress update without another agent command or DOM
+The visible page uses a live Chromium screencast over a Host-owned WebSocket.
+HTTP/1.1 GET upgrade and HTTP/2 extended CONNECT enforce the same origin and
+window ownership checks. Animations and loading progress update without another agent command or DOM
 snapshot. The stream stops while the browser tool or the AR document is hidden,
 and resumes when visible. It does not embed remote HTML or relax CORS, CSP or frame restrictions. The UI
 communicates only with AR. No browser or model is downloaded automatically.
@@ -43,11 +44,30 @@ closing or transferring that browser context. Live `toolWindow.browserOwnerId`
 carries the original window identity; older API clients that omit it use
 `ChatRequest.browserSessionId`. The Host validates that identity on inspection,
 preparation and execution. Approvals still bind to the current Chat identity.
+With a background browser, the composer carries its ID, owner and observed
+revision in `ChatRequest.backgroundBrowser` across rewinds, independently of the selected tab.
 
 ## Host capability
 
-`browser_action` is offered only when a live Agent Browser is attached to the
-turn. The Host validates its owner and exact action name. It supports snapshots,
+`browser_action` is available to browser-capable Chat and Execute tool routes
+with a window identity, even with the panel closed. The first browser call
+opens or reuses the owner's isolated context. A first navigation can use the
+revision just observed by the Host. Subsequent interactions use the returned
+revision. Opening the panel manually displays the same page. The specialist
+can use the read-only `show` action to request that the live client present
+it. Ordinary searches and page reads do not open the panel. Hide stops the
+display stream and retains the page for the specialist or later inspection.
+Close ends the browser context.
+
+When a Chat answer explicitly denies browser access, or reports insufficient
+evidence after a search returned sources, the Host can remind the specialist
+of its unused browser once. The English and Portuguese checks apply before
+publishing the answer and respect the turn budget. Activity records
+`chat.browser-capability-corrected`. A repeated false capability denial
+produces `browser-capability-unused`. A real browser failure is returned
+through the ordinary tool and recovery path.
+
+The Host validates the browser owner and exact action name. It supports snapshots,
 HTTP(S) navigation, back/forward/reload, DOM-reference or viewport clicks, filling,
 selecting, key presses, scrolling, page selection and explicit dialog decisions.
 `press` accepts a key or text to type into the focused page field; an explicit

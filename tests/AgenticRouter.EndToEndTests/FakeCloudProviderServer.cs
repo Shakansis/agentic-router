@@ -34,6 +34,7 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
   public string BaseUrl { get; }
 
   public IReadOnlyList<FakeCloudRequest> Requests => _requests.ToArray();
+  public Task WebSearchPaymentResponseReady { get; set; } = Task.CompletedTask;
 
   public static FakeCloudProviderServer Start()
   {
@@ -122,6 +123,23 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
         )
       );
 
+      if (path == "/searxng/config")
+      {
+        await WriteJsonAsync(context.Response,
+          new { engines = new[] { new { name = "github" }, new { name = "wikipedia" }, new { name = "bing" } } }, cancellationToken);
+        return;
+      }
+      if (path == "/searxng/search")
+      {
+        if (System.Web.HttpUtility.ParseQueryString(body)["q"] == "json disabled")
+        {
+          await WriteJsonAsync(context.Response, new { }, cancellationToken, HttpStatusCode.Forbidden);
+          return;
+        }
+        await WriteJsonAsync(context.Response,
+          new { results = new[] { new { title = "SearXNG repository", url = "https://github.com/searxng/searxng", content = "Repository result.", engine = "github" } } }, cancellationToken);
+        return;
+      }
       var rejectedKey = context.Request.Headers["Authorization"]?
         .Split(
           ' ',
@@ -1314,6 +1332,10 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
       functionName = requestedWorkspaceRead && !hasToolResult
         ? "read_file"
         : null;
+      if (!hasToolResult && body.Contains("Gemini host search fixture", StringComparison.Ordinal))
+      {
+        functionName = "web_search";
+      }
     }
     var webEnabled = body.Contains(
       "\"googleSearch\"",
@@ -1331,7 +1353,8 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
         functionCall = new
         {
           name = functionName,
-          args = JsonSerializer.Deserialize<JsonElement>(ToolArguments(functionName))
+          args = JsonSerializer.Deserialize<JsonElement>(functionName == "web_search"
+            ? """{"query":"public search fixture"}""" : ToolArguments(functionName))
         }
       });
     }
@@ -1436,12 +1459,23 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
     );
   }
 
-  private static async Task HandleOllamaWebSearchAsync(
+  private async Task HandleOllamaWebSearchAsync(
     HttpListenerContext context,
     string body,
     CancellationToken cancellationToken
   )
   {
+    if (body.Contains("payment-required", StringComparison.Ordinal))
+    {
+      await WebSearchPaymentResponseReady.WaitAsync(cancellationToken);
+      await WriteJsonAsync(context.Response, new { error = "Payment required." }, cancellationToken, HttpStatusCode.PaymentRequired);
+      return;
+    }
+    if (body.Contains("temporary-search-outage", StringComparison.Ordinal))
+    {
+      await WriteJsonAsync(context.Response, new { error = "Unavailable." }, cancellationToken, HttpStatusCode.ServiceUnavailable);
+      return;
+    }
     if (body.Contains(
       "trigger-search-cancel",
       StringComparison.Ordinal

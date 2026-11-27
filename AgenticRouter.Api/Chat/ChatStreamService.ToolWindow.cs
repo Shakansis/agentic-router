@@ -35,6 +35,13 @@ public sealed partial class ChatStreamService
     [EnumeratorCancellation] CancellationToken cancellationToken)
   {
     ToolWindowTurn.Validate(request.ToolWindow);
+    _turnBrowserOwner = request.ToolWindow is { ToolId: "agent-browser" } attached
+      ? ToolWindowTurn.BrowserOwner(attached, request) : request.BackgroundBrowser?.OwnerId ?? request.BrowserSessionId;
+    _turnBrowserId = request.ToolWindow?.ToolId == "agent-browser" ? request.ToolWindow.BrowserId : request.BackgroundBrowser?.Id;
+    _initialBrowserRevision = request.ToolWindow?.ToolId == "agent-browser" ? null : request.BackgroundBrowser?.Revision;
+    if (request.BackgroundBrowser is { } background && (!Guid.TryParseExact(background.Id, "N", out _)
+      || string.IsNullOrWhiteSpace(background.OwnerId) || background.OwnerId.Length > 200 || background.Revision < 0))
+      throw new LocalActionException("tool-window-context-invalid", "The background browser reference is invalid.");
     AgenticRouter.Api.Browser.AgentBrowserView? browser = null;
     try
     {

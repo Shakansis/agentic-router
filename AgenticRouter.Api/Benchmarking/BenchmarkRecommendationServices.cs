@@ -267,7 +267,7 @@ public sealed class BenchmarkRecommendationService : IBenchmarkRecommendationSer
   private readonly IBenchmarkScoringProfileStore _profiles;
   private readonly IBenchmarkHistoryService _history;
   private readonly IBenchmarkRecommendationStore _recommendations;
-  private readonly IOllamaWebSearchService _webSearch;
+  private readonly IHostWebSearchService _webSearch;
 
   public BenchmarkRecommendationService(
     IBenchmarkResultStore results,
@@ -275,7 +275,7 @@ public sealed class BenchmarkRecommendationService : IBenchmarkRecommendationSer
     IBenchmarkScoringProfileStore profiles,
     IBenchmarkHistoryService history,
     IBenchmarkRecommendationStore recommendations,
-    IOllamaWebSearchService webSearch
+    IHostWebSearchService webSearch
   )
   {
     _results = results;

@@ -77,10 +77,11 @@ Malformed function arguments are returned individually to common Host validation
 
 ## Hosted web search and health
 
-Explicitly supported models advertise native web search. The existing Host
-capability resolution enables search and the adapter offers `{"type":"web_search"}`
-alongside Host function tools. Tool choice stays automatic: availability is not
-proof that a model actually searched. No additional search-provider key is needed.
+Supported models advertise OpenAI hosted search. When the AR Host search
+integration is available, the adapter offers the Host function for search.
+Otherwise, routes with hosted search can offer `{"type":"web_search"}`
+alongside Host workspace functions. This fallback uses the OpenAI credential.
+The model decides when a search is needed.
 The response parser reads completed `web_search_call` items and HTTPS
 `url_citation` annotations. Both buffered tool responses and streamed terminal
 responses propagate citations and a `web.search-completed` activity event.

@@ -56,7 +56,7 @@ public sealed class AgentBrowserController(AgentBrowserService browser, ILogger<
     try { await browser.CloseAsync(id, browserSessionId, token); return NoContent(); }
     catch (LocalActionException exception) { return Failure(exception); }
   }
-  [HttpGet("{id}/display")]
+  [AcceptVerbs("GET", "CONNECT", Route = "{id}/display")]
   public async Task<IActionResult> Display(string id, string browserSessionId, CancellationToken token)
   {
     if (!HttpContext.WebSockets.IsWebSocketRequest) return BadRequest(new { code = "browser-display-upgrade-required" });

@@ -4719,6 +4719,9 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       "data-state",
       "enabled"
     );
+    await Expect(Page.Locator("#web-toggle")).ToHaveAttributeAsync("data-source", "harness-native");
+    await Expect(Page.Locator("#web-toggle")).ToHaveAttributeAsync("title", new Regex("selected harness"));
+    await Expect(Page.Locator("#web-toggle")).ToHaveCSSAsync("border-top-color", "rgb(233, 185, 73)");
     using (var capability = await _environment.HttpClient.GetAsync(
       "api/capabilities/model?model=qwen3.8%3A27b-gpu0&interactionMode=execute&harness=codex"
     ))
@@ -6435,11 +6438,12 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
 
   [TestMethod]
   [DataRow("opencode", "web host bridge opencode", "opencode-runtime", "fake-opencode-host-web.json")]
+  [DataRow("native", "native execute host web fixture", "", "")]
   [DataRow("qwen-code", "web host bridge qwen code", "qwen-code-runtime", "fake-qwen-host-web.json")]
   [DataRow("codex", "web host bridge codex", "codex-runtime", "fake-codex-host-web.json")]
   [DataRow("claude-code", "web host bridge claude code", "claude-code-runtime", "fake-claude-host-web.json")]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task ExternalHarnessesReceiveGenericHostWebSearchWhenAvailable(
+  public async Task ExecuteHarnessesReceiveHostWebSearchWhenAvailable(
     string harness,
     string prompt,
     string runtimeName,
@@ -6448,8 +6452,8 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   {
     using (
       var saved = await _environment.HttpClient.PutAsJsonAsync(
-        "api/web-search/key",
-        new { apiKey = "ollama_fake_harness_web" }
+        "api/web-search/searxng",
+        new { baseUrl = _environment.FakeCloud.BaseUrl + "/searxng", engines = new[] { "github" } }
       )
     )
     {
@@ -6465,14 +6469,18 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     );
 
     Assert.HasCount(1, events.Where(IsTerminalStreamEvent));
-    Assert.IsTrue(events.Any(item => item["type"]!.GetValue<string>() == "web.search-completed"));
+    Assert.IsTrue(events.Any(item => item["type"]!.GetValue<string>() == "web.search-completed"),
+      string.Join("\n", events.Select(item => $"{item["type"]}: {item["message"]} {item["error"]?["code"]}")));
     var terminal = events.Single(IsTerminalStreamEvent);
     var citations = terminal["citations"]?.AsArray();
     Assert.IsNotNull(citations);
     Assert.IsTrue(
       citations.Any(citation => citation?["url"]?.GetValue<string>()
-        == "https://example.test/ollama-source-1")
+        == "https://github.com/searxng/searxng")
     );
+    Assert.AreEqual(1, _environment.FakeCloud.Requests.Count(request => request.Path == "/searxng/search"));
+    Assert.IsFalse(_environment.FakeCloud.Requests.Any(request => request.Path == "/ollama/api/web_search"));
+    if (harness == HarnessIds.Native) return;
     using var marker = JsonDocument.Parse(
       await File.ReadAllTextAsync(
         Path.Combine(_environment.DataDirectory, runtimeName, markerName)
@@ -7566,22 +7574,22 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       .ToContainTextAsync("REASONING_ORDER_OK");
 
     var request = _environment.FakeOllama.ResponsesReasoningRequests.Single();
-    var input = request["input"]!.AsArray();
-    CollectionAssert.AreEqual(new[]
-    {
-      "user", "reasoning", "assistant", "user", "reasoning", "assistant",
-      "reasoning", "function_call", "function_call_output", "reasoning", "assistant", "user", "reasoning"
-    }, input.Select(item => item!["role"]?.GetValue<string>() ?? item["type"]!.GetValue<string>()).ToArray());
-    Assert.AreEqual("Interrupted reasoning", input[1]!["encrypted_content"]!.GetValue<string>());
-    Assert.HasCount(0, input[2]!["content"]!.AsArray());
-    Assert.AreEqual("Latest steering instruction", input[3]!["content"]!.GetValue<string>());
-    Assert.AreEqual("Completed answer", input[5]!["content"]!.GetValue<string>());
-    Assert.AreEqual("read-1", input[7]!["call_id"]!.GetValue<string>());
-    Assert.AreEqual("read-1", input[8]!["call_id"]!.GetValue<string>());
-    Assert.AreEqual("Another interruption", input[9]!["encrypted_content"]!.GetValue<string>());
-    Assert.HasCount(0, input[10]!["content"]!.AsArray());
-    Assert.AreEqual("Final instruction", input[11]!["content"]!.GetValue<string>());
-    Assert.AreEqual("Trailing prefill", input[12]!["encrypted_content"]!.GetValue<string>());
+    var messages = request["messages"]!.AsArray().Skip(1).ToArray();
+    CollectionAssert.AreEqual(new[] { "user", "assistant", "user", "assistant", "assistant", "tool", "assistant", "user", "assistant" },
+      messages.Select(item => item!["role"]!.GetValue<string>()).ToArray());
+    Assert.AreEqual("Original request", messages[0]!["content"]!.GetValue<string>());
+    Assert.AreEqual("Interrupted reasoning", messages[1]!["thinking"]!.GetValue<string>());
+    Assert.AreEqual("", messages[1]!["content"]!.GetValue<string>());
+    Assert.AreEqual("Latest steering instruction", messages[2]!["content"]!.GetValue<string>());
+    Assert.AreEqual("Completed reasoning", messages[3]!["thinking"]!.GetValue<string>());
+    Assert.AreEqual("Completed answer", messages[3]!["content"]!.GetValue<string>());
+    Assert.AreEqual("Tool reasoning", messages[4]!["thinking"]!.GetValue<string>());
+    Assert.AreEqual("read-1", messages[4]!["tool_calls"]![0]!["id"]!.GetValue<string>());
+    Assert.AreEqual("read-1", messages[5]!["tool_call_id"]!.GetValue<string>());
+    Assert.AreEqual("Another interruption", messages[6]!["thinking"]!.GetValue<string>());
+    Assert.AreEqual("", messages[6]!["content"]!.GetValue<string>());
+    Assert.AreEqual("Final instruction", messages[7]!["content"]!.GetValue<string>());
+    Assert.AreEqual("Trailing prefill", messages[8]!["thinking"]!.GetValue<string>());
   }
 
   [TestMethod]

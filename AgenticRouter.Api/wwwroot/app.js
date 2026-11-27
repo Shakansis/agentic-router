@@ -44,6 +44,7 @@ const state = {
   latestSavedExecutionReview: null,
   savedExecutionReviews: [],
   settingsDirty: false,
+  webSearchDraft: null,
   settingsSection: "general",
   settingsSubsection: "portable-yaml",
   workspaceSaving: false,
@@ -189,6 +190,8 @@ async function initialize() {
   initializeComposerShellMetrics();
 
   await loadInitialApplicationState();
+  window.setInterval(checkSessionCreations, 3000);
+  document.addEventListener("visibilitychange", checkSessionCreations);
 }
 
 function bindElements() {

@@ -44,6 +44,10 @@ public sealed class SessionsController : ControllerBase
     );
   }
 
+  [HttpGet("creation-version")]
+  [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+  public IActionResult GetCreationVersion() => Ok(new { version = _sessions.CreationVersion });
+
   [HttpPost("search")]
   public async Task<IActionResult> Search(
     [FromBody] ConversationSearchRequest request,

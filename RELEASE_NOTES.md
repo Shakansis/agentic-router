@@ -1,3 +1,15 @@
+# Agentic Router v0.19.0 alpha
+
+Agentic Router can search and read sources while the Agent Browser panel is closed. Open the panel to follow the same page, or let the specialist present it with `show`. The Host can independently verify expected page text or a URL when the specialist calls `verify`. The live view supports WebSockets over HTTP/1.1 and HTTP/2.
+
+Up to three compatible Direct requests can share a resident local model across clients. Conflicting model switches wait their turn. Ollama determines how many generations run in parallel. Host web search now supports a managed SearXNG service or an existing loopback instance with a choice of engines.
+
+The conversation list picks up new saved chats from other clients. When Codex steers a local Ollama turn, the native adapter retains interrupted reasoning in its original position and links tool results to their calls. OpenAI image turns with Host tools handle streamed completion and provider errors.
+
+**API migration from 0.17.** Supply a registered `workspaceId` from `GET /api/workspaces` when starting Chat or Execute, preparing supervision, proposing Storytelling Editor changes or making a Git snapshot decision. This release also includes Codex OpenAI transport, hybrid supervision and a configurable Chat time budget.
+
+Download the Windows x64 ZIP or Linux x64 tar.gz and its matching SHA-256 file. On Windows run `AgenticRouter.exe` from the extracted directory. On Linux run `./run-agentic-router.sh`.
+
 # Agentic Router v0.18.0 alpha
 
 **Breaking API change.** Obtain a registered project ID from `GET /api/workspaces`

@@ -520,6 +520,11 @@ public sealed class SettingsValidator : ISettingsValidator
     WebSearchSettings webSearch
   )
   {
+    if (webSearch.SearxngBaseUrl is not ("" or ManagedSearxng.Instance) && !WebSearchSettings.IsLocalInstance(webSearch.SearxngBaseUrl))
+      AddError(errors, "webSearch.searxngBaseUrl", "Use a loopback HTTP(S) instance URL without credentials, query or fragment.");
+    if (webSearch.SearxngEngines is null || webSearch.SearxngEngines.Any(name => !WebSearchSettings.IsEngineName(name))
+      || (webSearch.SearxngBaseUrl != "" && webSearch.SearxngEngines.Length == 0))
+      AddError(errors, "webSearch.searxngEngines", "Choose one or more valid SearXNG engine names.");
     if (webSearch.MaxResults is < 1 or > 10)
     {
       AddError(

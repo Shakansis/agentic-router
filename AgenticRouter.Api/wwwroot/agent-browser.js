@@ -64,7 +64,7 @@ function initializeAgentBrowser() {
   panel.setAttribute("aria-labelledby", "browser-tool-tab");
   panel.hidden = true;
   panel.innerHTML = `
-    <div class="browser-toolbar"><strong>Agent Browser</strong><button id="browser-refresh" type="button" aria-label="Refresh view" title="Refresh view">↻</button><button id="browser-retry" type="button" class="secondary-button">Open browser</button><button id="close-agent-browser" type="button" class="icon-button" aria-label="Close Agent Browser">×</button></div>
+    <div class="browser-toolbar"><strong>Agent Browser</strong><button id="browser-refresh" type="button" aria-label="Refresh view" title="Refresh view">↻</button><button id="browser-retry" type="button" class="secondary-button">Open browser</button><button id="hide-agent-browser" type="button" aria-label="Hide browser panel" title="Keep browsing in the background">Hide</button><button id="close-agent-browser" type="button" class="icon-button" aria-label="Close Agent Browser">×</button></div>
     <form id="browser-navigation" class="browser-navigation"><button type="button" data-browser-action="back" aria-label="Back">←</button><button type="button" data-browser-action="forward" aria-label="Forward">→</button><button type="button" data-browser-action="reload" aria-label="Reload page">↻</button><input id="browser-address" type="url" aria-label="Browser address" placeholder="https://example.com" required><button type="submit">Go</button></form>
     <div class="browser-controls"><select id="browser-pages" aria-label="Browser page" hidden></select></div>
     <p id="browser-status" class="runtime-note" role="status">Start Agent Browser to navigate.</p>
@@ -74,13 +74,17 @@ function initializeAgentBrowser() {
     <textarea id="browser-keyboard" class="browser-keyboard" aria-label="Type in browser page. Escape returns to the address bar." autocomplete="off" autocapitalize="off" spellcheck="false"></textarea></div>`;
   document.getElementById("tool-content").append(panel);
   document.getElementById("browser-tool-tab").addEventListener("click", () => selectToolWorkspaceTab("agent-browser"));
+  document.getElementById("hide-agent-browser").addEventListener("click", () => { closeToolWorkspaceTab("agent-browser"); document.getElementById("new-conversation-tools").focus(); });
   document.getElementById("close-agent-browser").addEventListener("click", () => { closeAgentBrowser(); document.getElementById("new-conversation-tools").focus(); });
   document.getElementById("browser-retry").addEventListener("click", openAgentBrowser);
   document.getElementById("browser-navigation").addEventListener("submit", event => {
     event.preventDefault(); browserUserAction({ action: "navigate", url: document.getElementById("browser-address").value });
   });
   panel.querySelectorAll("[data-browser-action]").forEach(button => button.addEventListener("click", () => browserUserAction({ action: button.dataset.browserAction })));
-  document.getElementById("browser-refresh").addEventListener("click", () => browserUserAction({ action: "snapshot" }));
+  document.getElementById("browser-refresh").addEventListener("click", () => {
+    if (agentBrowser.displaySocket?.readyState >= WebSocket.CLOSING) stopAgentBrowserDisplay();
+    browserUserAction({ action: "snapshot" });
+  });
   document.getElementById("browser-pages").addEventListener("change", event => browserUserAction({ action: "page", page: Number(event.target.value) }));
   for (const accept of [true, false]) document.getElementById(`browser-dialog-${accept ? "accept" : "dismiss"}`).addEventListener("click", () => browserUserAction({ action: "dialog", accept, text: document.getElementById("browser-dialog-text").value || undefined }));
   const screen = document.getElementById("browser-screen");
@@ -337,7 +341,7 @@ function syncAgentBrowserDisplay() {
     return;
   }
   const key = `${view.id}:${view.activePage}:${view.viewportWidth}x${view.viewportHeight}`;
-  if (agentBrowser.displayKey === key && agentBrowser.displaySocket?.readyState <= WebSocket.OPEN) return;
+  if (agentBrowser.displayKey === key && agentBrowser.displaySocket) return;
   stopAgentBrowserDisplay();
   const url = new URL(browserApiUrl("/display"), location.href);
   url.protocol = location.protocol === "https:" ? "wss:" : "ws:";

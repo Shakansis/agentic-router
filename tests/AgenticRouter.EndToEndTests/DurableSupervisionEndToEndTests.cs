@@ -1046,7 +1046,7 @@ public sealed class DurableSupervisionEndToEndTests
   [DataRow(
     "qwen-code",
     "qwen-supervised.txt",
-    "Created qwen-supervised.txt",
+    "Inspect the workspace and create qwen-supervised.txt through Qwen Code",
     "Create files",
     "List files"
   )]
@@ -1078,13 +1078,28 @@ public sealed class DurableSupervisionEndToEndTests
     await Page.Locator(
       "#send-strategy-menu [data-send-strategy=\"autonomous\"]"
     ).ClickAsync();
-    await Page.Locator("#message-input").FillAsync(
-      $"Use {harness} autonomous supervision and expose generic worker activity."
-    );
-    await Page.Locator("#send-button").ClickAsync();
-    await Page.Locator("#snapshot-git-dialog").GetByRole(AriaRole.Button,
-      new() { Name = "Continue without file rollback", Exact = true }).ClickAsync();
-
+    using var profile = await _environment.HttpClient.PutAsJsonAsync("api/workspace/validation-profile", new
+    {
+      name = "Validation activity",
+      source = "user",
+      steps = new[] { new { id = "runtime", label = "Runtime", executable = "dotnet", arguments = new[] { "--version" }, workingDirectory = ".", timeoutSeconds = 10, required = true } }
+    });
+    profile.EnsureSuccessStatusCode();
+    try
+    {
+      await Page.Locator("#message-input").FillAsync(
+        $"Use {harness} autonomous supervision and expose generic worker activity."
+      );
+      await Page.Locator("#send-button").ClickAsync();
+      await Page.Locator("#snapshot-git-dialog").GetByRole(AriaRole.Button,
+        new() { Name = "Continue without file rollback", Exact = true }).ClickAsync();
+      await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+    }
+    finally
+    {
+      using var removed = await _environment.HttpClient.DeleteAsync("api/workspace/validation-profile");
+      removed.EnsureSuccessStatusCode();
+    }
     var assistant = Page.Locator(".message.assistant").Last;
     var plan = assistant.Locator(".execution-plan");
     await Expect(plan).ToBeVisibleAsync();
@@ -1120,12 +1135,7 @@ public sealed class DurableSupervisionEndToEndTests
         $"[data-event-type=\"harness.{harness}-effects-observed\"]"
       ).CountAsync()
     );
-    Assert.IsGreaterThan(
-      0,
-      await assistant.Locator(
-        "[data-event-type=\"validation-started\"]"
-      ).CountAsync()
-    );
+    Assert.IsGreaterThan(0, await assistant.Locator("[data-event-type=\"validation-started\"]").CountAsync());
     Assert.IsTrue(File.Exists(targetPath));
   }
 
@@ -2965,7 +2975,7 @@ public sealed class DurableSupervisionEndToEndTests
     );
     Assert.IsNull(run["runtime"]!["lastFailure"]);
     Assert.AreEqual(
-      "Created hello.txt and verified its exact content.",
+      "Completed and verified from current Host evidence: claude supervision canonical after tool preamble; create file hello.txt with content hello world today.",
       run["runtime"]!["finalAnswer"]!.GetValue<string>()
     );
     using var eventResponse = await _environment.HttpClient.GetAsync(
@@ -3100,7 +3110,8 @@ public sealed class DurableSupervisionEndToEndTests
       recoveryMarker.RootElement.GetProperty("promptContainsRecoveryMarker").GetBoolean()
     );
     var prompts = (await File.ReadAllLinesAsync(promptLog)).Select(line => JsonNode.Parse(line)!).ToArray();
-    Assert.HasCount(5, prompts, "One worker turn and four Supervisor turns, including one bounded continuation.");
+    Assert.HasCount(1, events.Where(item => item["type"]!.GetValue<string>() == "supervision.deterministic-completion"));
+    Assert.HasCount(4, prompts, "One worker and three supervisor turns, including the bounded continuation. The Host verifies the final evidence.");
     Assert.HasCount(1, prompts.Where(prompt => prompt["worker"]!.GetValue<bool>()));
     Assert.HasCount(1, prompts.Where(prompt => prompt["outputRecovery"]!.GetValue<bool>()));
     var supervisors = prompts.Where(prompt => !prompt["worker"]!.GetValue<bool>()).ToArray();

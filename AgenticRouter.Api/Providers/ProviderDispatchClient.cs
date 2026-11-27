@@ -18,7 +18,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
   private readonly ICloudProviderRegistry _cloudProviders;
   private readonly IUsageRecorder _usageRecorder;
   private readonly ITokenEstimator _tokenEstimator;
-  private readonly IOllamaWebSearchService _webSearch;
+  private readonly IHostWebSearchService _webSearch;
   private readonly IProviderRetryPolicy _retryPolicy;
   private readonly IProviderHealthMonitor _health;
   private readonly ISettingsStore _settingsStore;
@@ -28,7 +28,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
     ICloudProviderRegistry cloudProviders,
     IUsageRecorder usageRecorder,
     ITokenEstimator tokenEstimator,
-    IOllamaWebSearchService webSearch,
+    IHostWebSearchService webSearch,
     IProviderRetryPolicy retryPolicy,
     IProviderHealthMonitor health,
     ISettingsStore settingsStore

@@ -19,18 +19,18 @@ public sealed class OllamaStartupRecoveryEndToEndTests
 
   [TestMethod]
   [Timeout(90_000, CooperativeCancellation = true)]
-  public async Task NativeClaudeNativePreservesTheManagedProcessAndContext()
+  public async Task ChatAndNativeClaudeExecutePreserveTheManagedProcessAndContext()
   {
     await ConfigureAsync([0]);
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
-    await SetExecuteModeAsync("auto");
     await SendMessageAsync("Report runtime configuration without modifying files.");
     var leasePath = Directory.GetFiles(Path.Combine(_environment.DataDirectory, "ollama-managed-servers"), "*.json").Single();
     var first = JsonNode.Parse(await File.ReadAllTextAsync(leasePath))!;
     using var client = new HttpClient();
     var firstEnvironment = JsonNode.Parse(await client.GetStringAsync(first["endpoint"]!.GetValue<string>() + "test/environment"))!;
     Assert.IsFalse(string.IsNullOrEmpty(firstEnvironment["contextLength"]?.GetValue<string>()));
-    foreach (var harness in new[] { "claude-code", "native" })
+    await SetExecuteModeAsync("auto");
+    foreach (var harness in new[] { "native", "claude-code", "native" })
     {
       await Page.Locator("#harness-selector").SelectOptionAsync(harness);
       await SendMessageAsync(harness == "native" ? "Report runtime configuration without modifying files." : "claude code deterministic turn");
@@ -306,6 +306,109 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     finally
     {
       release.TrySetResult();
+      _environment.FakeOllama.BeforeChatResponse = null;
+    }
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ThreeDirectClientsShareModelAndQueuedSwitchKeepsArrivalOrder()
+  {
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
+    await SendMessageAsync("Warm the selected model.");
+    var workspaceId = await ActiveWorkspaceIdAsync();
+    var entered = Enumerable.Range(0, 6).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+    var releases = Enumerable.Range(0, 6).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+    _environment.FakeOllama.BeforeChatResponse = request =>
+    {
+      var prompt = request.Messages.LastOrDefault(message => message.Role == "user")?.Content;
+      for (var i = 0; i < entered.Length; i++)
+      {
+        if (prompt != $"DIRECT_CLIENT_{i}") continue;
+        entered[i].TrySetResult();
+        return releases[i].Task;
+      }
+      return Task.CompletedTask;
+    };
+    using var client = new HttpClient { BaseAddress = _environment.BaseUri };
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+    async Task<HttpResponseMessage> StartClientAsync(int index, string model = "alpha:latest")
+    {
+      using var request = new HttpRequestMessage(HttpMethod.Post, "api/chat/stream")
+      {
+        Content = JsonContent.Create(new
+        {
+          workspaceId,
+          model,
+          message = $"DIRECT_CLIENT_{index}",
+          interactionMode = "chat",
+          executionStrategy = "direct",
+          harness = "native",
+          browserSessionId = Guid.NewGuid().ToString("N"),
+          chatRunId = Guid.NewGuid().ToString("N"),
+          history = Array.Empty<object>()
+        })
+      };
+      var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+      response.EnsureSuccessStatusCode();
+      return response;
+    }
+    async Task WaitForQueueEventAsync(StreamReader reader)
+    {
+      string? line;
+      do
+      {
+        line = await reader.ReadLineAsync(deadline.Token);
+        Assert.IsNotNull(line, "Client ended before reaching admission.");
+      } while (!line.Contains("runtime.model-switch-waiting", StringComparison.Ordinal));
+    }
+    try
+    {
+      await StartMessageAsync("DIRECT_CLIENT_0");
+      await entered[0].Task.WaitAsync(deadline.Token);
+      using var second = await StartClientAsync(1);
+      using var third = await StartClientAsync(2, "ALPHA:latest");
+      await Task.WhenAll(entered[1].Task, entered[2].Task).WaitAsync(deadline.Token);
+      using var fourth = await StartClientAsync(3);
+      using var reader = new StreamReader(await fourth.Content.ReadAsStreamAsync(deadline.Token));
+      await WaitForQueueEventAsync(reader);
+      Assert.IsFalse(entered[3].Task.IsCompleted);
+      releases[1].TrySetResult();
+      await entered[3].Task.WaitAsync(deadline.Token);
+      // With a slot free, a later alpha must still queue behind the pending beta.
+      releases[2].TrySetResult();
+      using var switched = await StartClientAsync(4, "beta:code");
+      using var switchReader = new StreamReader(await switched.Content.ReadAsStreamAsync(deadline.Token));
+      await WaitForQueueEventAsync(switchReader);
+      using var back = await StartClientAsync(5);
+      using var backReader = new StreamReader(await back.Content.ReadAsStreamAsync(deadline.Token));
+      await WaitForQueueEventAsync(backReader);
+      Assert.IsFalse(_environment.FakeOllama.Requests.Any(request => request.KeepAlive == 0));
+      releases[0].TrySetResult();
+      releases[3].TrySetResult();
+      await entered[4].Task.WaitAsync(deadline.Token);
+      Assert.IsFalse(entered[5].Task.IsCompleted);
+      releases[4].TrySetResult();
+      await entered[5].Task.WaitAsync(deadline.Token);
+      releases[5].TrySetResult();
+      foreach (var response in new[] { second, third })
+      {
+        var stream = await response.Content.ReadAsStringAsync(deadline.Token);
+        StringAssert.Contains(stream, "runtime.model-shared");
+        StringAssert.Contains(stream, "response.completed");
+      }
+      StringAssert.Contains(await reader.ReadToEndAsync(deadline.Token), "response.completed");
+      StringAssert.Contains(await switchReader.ReadToEndAsync(deadline.Token), "response.completed");
+      StringAssert.Contains(await backReader.ReadToEndAsync(deadline.Token), "response.completed");
+      await AssertCompletedAsync();
+      await Expect(Page.Locator("[data-event-type='runtime.model-resident']").Last).ToContainTextAsync("alpha:latest");
+      CollectionAssert.AreEqual(new[] { "alpha:latest", "beta:code" },
+        _environment.FakeOllama.Requests.Where(request => request.KeepAlive == 0).Select(request => request.Model).ToArray());
+    }
+    finally
+    {
+      foreach (var release in releases) release.TrySetResult();
       _environment.FakeOllama.BeforeChatResponse = null;
     }
   }

@@ -34,11 +34,21 @@ load. Verification is bounded to ten seconds after the unload response. Failed
 or unverified unloading produces a recoverable provider error and prevents the
 new load. Activity records expose waiting, unloading and verified unloading.
 
-Local Direct turns take an exclusive request lease for the complete turn,
-including tool calls and approvals. They wait for active Chat/Execute turns to
-finish and release the lease on completion, failure or cancellation. Supervised
-turns share admission with each other; they cannot start during the exclusive
-Direct turn. This prevents a model switch from evicting an active turn's model.
+The Host admits up to three simultaneous Chat/Execute turns. Local Direct turns
+can share a model across clients and harnesses when the selected endpoint, GPU,
+model revision, context and runtime options match. Chat and Execute both supply
+the context when starting a managed server. A matching resident model observed
+in `/api/ps` appears in activity as `runtime.model-resident`. A concurrent
+turn that joins an already prepared selection reports `runtime.model-shared`
+and skips residency cleanup.
+
+A fourth compatible turn waits for a slot. The Host queues turns in the order
+they enter model processing, before asynchronous model selection. A later turn
+cannot bypass a queued switch even if its model is still resident. An incompatible Direct turn or
+model removal waits for all active turns to finish, including tools and
+approvals. Supervised turns can share admission with each other. Completion,
+failure and cancellation release a slot. Provider-side inference parallelism
+depends on the Ollama server configuration and available resources.
 
 On an external Ollama endpoint, cleanup is restricted to model names previously
 selected by Chat/Execute in the current Host process. Other externally loaded models

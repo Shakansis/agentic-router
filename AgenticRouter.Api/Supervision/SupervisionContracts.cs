@@ -125,7 +125,8 @@ public sealed record PrepareSupervisionRunRequest(
   string ExecutionStrategy = SupervisionExecutionStrategies.Supervised,
   string? Thinking = null,
   string? Specialist = null,
-  AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow = null
+  AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow = null,
+  BackgroundBrowserReference? BackgroundBrowser = null
 );
 
 public sealed record ResumeSupervisionRunRequest(

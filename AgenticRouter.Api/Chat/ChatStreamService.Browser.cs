@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using AgenticRouter.Api.Browser;
 using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Execution;
@@ -10,7 +11,23 @@ namespace AgenticRouter.Api.Chat;
 public sealed partial class ChatStreamService
 {
   private readonly AgentBrowserService _agentBrowser;
-  private bool HasBrowserTool => _toolWindow?.Context.ToolId == "agent-browser";
+  private string? _turnBrowserOwner;
+  private string? _turnBrowserId;
+  private int? _initialBrowserRevision;
+  private bool HasBrowserTool => !string.IsNullOrWhiteSpace(_turnBrowserOwner) && _turnBrowserOwner.Length <= 200;
+
+  // Match an explicit first-person capability denial, not a poor search result
+  // or an ordinary answer mentioning links. Only the actual offered inventory can trigger repair.
+  [GeneratedRegex("""\b(?:(?:eu\s+)?n[ãa]o (?:consigo|posso|tenho como)\s+["'“]?(?:abrir|acessar|navegar|ler)["'”]?\s+(?:(?:uma?|os?|as?|na)\s+)?(?:urls?|links?|páginas?|web|internet)\b|I (?:cannot|can['’]t|am unable to) (?:open|access|browse|read) (?:the |a |an )?(?:URLs?|links?|web(?:pages?)?|pages?|internet)\b)""",
+    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+  private static partial Regex BrowserAccessDenial();
+
+  private static bool DeniesBrowserAccess(string answer) =>
+    BrowserAccessDenial().IsMatch(answer.Replace("**", "", StringComparison.Ordinal));
+
+  [GeneratedRegex("""\b(?:n[ãa]o (?:consegui|foi poss[ií]vel) (?:confirmar|verificar|extrair|determinar)|I (?:could not|couldn['’]t|was unable to) (?:confirm|verify|extract|determine))\b""",
+    RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+  private static partial Regex UnverifiedSearchAnswer();
   private sealed class BrowserToolResult
   {
     public BrowserActionResult? Result { get; set; }
@@ -46,12 +63,25 @@ public sealed partial class ChatStreamService
     [EnumeratorCancellation] CancellationToken cancellationToken)
   {
     BrowserActionPlan? plan = null;
+    AgentBrowserView? opened = null;
     try
     {
-      if (!HasBrowserTool) throw new LocalActionException("browser-unavailable", "Attach Agent Browser to this turn before using browser_action.");
-      plan = await _agentBrowser.PrepareAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), arguments, cancellationToken);
+      if (!HasBrowserTool) throw new LocalActionException("browser-unavailable", "A browser session identity is required.");
+      if (_turnBrowserId is null)
+      {
+        opened = await _agentBrowser.OpenAsync(_turnBrowserOwner!, cancellationToken);
+        _turnBrowserId = opened.Id;
+      }
+      var initialRevision = opened?.Revision ?? _initialBrowserRevision;
+      _initialBrowserRevision = null;
+      plan = await _agentBrowser.PrepareAsync(_turnBrowserId, _turnBrowserOwner!, arguments, cancellationToken, initialRevision);
     }
     catch (LocalActionException exception) { result.Failure = exception; }
+    if (opened is not null)
+      yield return Event(requestId, "browser.ready", "Agent Browser is available for this window.", stopwatch, model, intention) with
+      {
+        ToolWindow = new ToolWindowOutput("agent-browser", "Browser session ready.", opened.Revision, Browser: opened)
+      };
     if (plan is null)
     {
       _executionSession?.RecordBrowserVerification(null);
@@ -91,7 +121,7 @@ public sealed partial class ChatStreamService
     _executionSession?.RecordBrowserVerification(null);
     try
     {
-      result.Result = await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!, ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), plan.Command, cancellationToken, agentInteraction: true);
+      result.Result = await _agentBrowser.ExecuteAsync(_turnBrowserId!, _turnBrowserOwner!, plan.Command, cancellationToken, agentInteraction: true);
     }
     catch (LocalActionException exception) { result.Failure = exception; }
     if (result.Succeeded)
@@ -100,7 +130,9 @@ public sealed partial class ChatStreamService
       _executionSession?.RecordAction(action, "completed", result.Result!.Evidence);
       if (result.Result!.Verification is { } verification) _executionSession?.RecordBrowserVerification(verification);
       yield return Activity("action.completed", "completed", $"{action.Summary}. {result.Result!.Evidence}");
-      yield return Event(requestId, "browser.updated", "Agent Browser observation updated.", stopwatch, model, intention) with
+      var show = plan.Command.Action == "show";
+      yield return Event(requestId, show ? "browser.show-requested" : "browser.updated",
+        show ? "The specialist requested to show the current page." : "Agent Browser observation updated.", stopwatch, model, intention) with
       {
         ToolWindow = new ToolWindowOutput("agent-browser", "Host-observed browser state.", result.Result.View.Revision, Browser: result.Result.View)
       };
@@ -125,8 +157,8 @@ public sealed partial class ChatStreamService
     yield return Event(requestId, "browser.recovery-observing", "Host refreshing the page observation after the unsuccessful interaction.", stopwatch, model, intention);
     try
     {
-      result.RecoveryObservation = (await _agentBrowser.ExecuteAsync(_toolWindow!.Context.BrowserId!,
-        ToolWindowTurn.BrowserOwner(_toolWindow.Context, request), new BrowserCommand("snapshot"), cancellationToken)).View;
+      result.RecoveryObservation = (await _agentBrowser.ExecuteAsync(_turnBrowserId!,
+        _turnBrowserOwner!, new BrowserCommand("snapshot"), cancellationToken)).View;
     }
     catch (LocalActionException exception) { result.RecoveryObservationError = exception.Stage; }
     if (result.RecoveryObservation is { } view)

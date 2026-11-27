@@ -24,6 +24,7 @@ See [cloud harnesses and hybrid supervision](cloud-harnesses-and-hybrid-supervis
 | Harness-native permission protocol | No | Yes | Yes | Yes | Yes |
 | Same-turn steering | No | Yes | No | Yes | Yes |
 | Native web capability | No | Yes | Yes | Yes | Yes |
+| Preferred Host `web_search` transport | Direct | Dynamic tool | Local MCP | Local MCP | Local MCP |
 | Subagents exposed by Agentic Router | No | No | No | No | No |
 
 ## Host capability parity
@@ -38,7 +39,10 @@ receive every remaining allowed canonical tool through the Host bridge:
 - OpenCode implements `create_file`, `write_file`, `replace_text`, and
   `apply_patch` natively;
 - Qwen Code uses the Host bridge for the common canonical catalog while keeping
-  reviewed native read/search/edit and web tools available.
+  reviewed native workspace tools and web fetch available.
+
+Each external harness offers its native search only when the Host search tool
+is unavailable for that turn. The Web icon identifies the effective route.
 
 `MissingAdapterTools` is empty for every registered harness. Host validation,
 trusted-workspace confinement, approvals, effect proof, recovery bounds, and

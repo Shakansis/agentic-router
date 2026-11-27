@@ -48,10 +48,20 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
     if (instructions is not null) messages.Add(new JsonObject { ["role"] = "system", ["content"] = Text(instructions) });
     if (protocol == "/v1/responses")
     {
+      JsonObject? pendingReasoning = null;
       if (original["input"] is JsonValue value && value.TryGetValue<string>(out var prompt))
         messages.Add(new JsonObject { ["role"] = "user", ["content"] = prompt });
       else foreach (var input in original["input"]?.AsArray() ?? [])
       {
+        if (input?["type"]?.GetValue<string>() == "reasoning")
+        {
+          var thinking = Text(input["summary"]);
+          if (thinking.Length == 0) thinking = Text(input["encrypted_content"]);
+          pendingReasoning = new JsonObject { ["role"] = "assistant", ["content"] = "", ["thinking"] = thinking };
+          messages.Add(pendingReasoning);
+          continue;
+        }
+        var count = messages.Count;
         if (input?["type"]?.GetValue<string>() == "tool_search_output")
           messages.Add(new JsonObject { ["role"] = "tool", ["content"] = input["tools"]?.ToJsonString() ?? "[]", ["tool_call_id"] = input["call_id"]?.DeepClone() });
         else if (input?["type"]?.GetValue<string>() == "tool_search_call")
@@ -66,9 +76,14 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
           messages.Add(new JsonObject { ["role"] = "tool", ["content"] = Text(input["output"]), ["tool_call_id"] = input["call_id"]?.DeepClone() });
         else if (input?["type"]?.GetValue<string>() == "function_call")
           messages.Add(new JsonObject { ["role"] = "assistant", ["content"] = "", ["tool_calls"] = new JsonArray(Call(input)) });
-        else if (input?["type"]?.GetValue<string>() == "reasoning")
-          messages.Add(new JsonObject { ["role"] = "assistant", ["content"] = "", ["thinking"] = Text(input["summary"]) });
         else AddMessage(messages, input?.AsObject() ?? throw new JsonException("Invalid response input."));
+        if (pendingReasoning is not null && messages.Count > count && messages[^1] is JsonObject reply
+          && reply["role"]?.GetValue<string>() == "assistant" && reply["thinking"] is null)
+        {
+          reply["thinking"] = pendingReasoning["thinking"]?.DeepClone();
+          messages.RemoveAt(count - 1);
+        }
+        pendingReasoning = null;
       }
     }
     else foreach (var message in original["messages"]?.AsArray() ?? [])

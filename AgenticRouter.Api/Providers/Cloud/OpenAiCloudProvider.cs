@@ -248,7 +248,9 @@ public sealed class OpenAiCloudProvider(
       }));
       if (payload["tools"] is null) payload["tools"] = allTools;
     }
-    var result = await GenerateAsync(apiKey, modelId, payload, stage, options ?? ProviderChatOptions.Empty, cancellationToken);
+    var result = options?.Images.Count > 0
+      ? await ReadStreamedToolResponseAsync(apiKey, modelId, payload, stage, cancellationToken)
+      : await GenerateAsync(apiKey, modelId, payload, stage, options ?? ProviderChatOptions.Empty, cancellationToken);
     using var document = result.Value;
     var calls = new List<OllamaToolCall>();
     // OpenAI can require the original reasoning item alongside its function call,
@@ -289,14 +291,8 @@ public sealed class OpenAiCloudProvider(
     using var response = await SendAsync(request, "generation", modelId, cancellationToken,
       HttpCompletionOption.ResponseHeadersRead, GenerationHttpClientName, retryAmbiguousFailure: false);
     yield return new(true, null);
-    using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellationToken));
-    while (await reader.ReadLineAsync(cancellationToken) is { } line)
+    await foreach (var root in ReadResponseEventsAsync(response, modelId, cancellationToken))
     {
-      if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
-      var data = line[5..].Trim();
-      if (data.Length == 0 || data == "[DONE]") continue;
-      using var document = ParseEvent(data, modelId);
-      var root = document.RootElement;
       var type = ReadString(root, "type");
       if (type is "response.output_text.delta" or "response.refusal.delta")
         yield return new(false, ReadString(root, "delta"));
@@ -310,11 +306,48 @@ public sealed class OpenAiCloudProvider(
           Citations: evidence.Citations, Activity: evidence.Activity);
         yield break;
       }
-      else if (type is "error" or "response.failed" or "response.incomplete")
+    }
+  }
+
+  private async Task<CloudCallResult<JsonDocument>> ReadStreamedToolResponseAsync(string apiKey, string modelId,
+    JsonObject payload, string stage, CancellationToken cancellationToken)
+  {
+    payload["stream"] = true;
+    using var request = CreateJsonRequest("responses", apiKey, payload);
+    using var response = await SendAsync(request, stage, modelId, cancellationToken,
+      HttpCompletionOption.ResponseHeadersRead, GenerationHttpClientName, retryAmbiguousFailure: false);
+    await foreach (var frame in ReadResponseEventsAsync(response, modelId, cancellationToken))
+    {
+      if (ReadString(frame, "type") != "response.completed") continue;
+      if (!frame.TryGetProperty("response", out var completed))
+        throw ContractError(stage, modelId, "OpenAI returned an invalid completion event.");
+      RequireCompleted(completed, stage, modelId);
+      var evidence = ReadEvidence(completed);
+      return new(JsonDocument.Parse(completed.GetRawText()), ProviderUsageMapper.FromOpenAiResponses(completed),
+        ReadRateLimit(response), evidence.Citations, evidence.Activity);
+    }
+    throw ContractError(stage, modelId, "OpenAI returned no completion event.");
+  }
+
+  private async IAsyncEnumerable<JsonElement> ReadResponseEventsAsync(HttpResponseMessage response, string modelId,
+    [EnumeratorCancellation] CancellationToken cancellationToken)
+  {
+    using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellationToken));
+    while (await reader.ReadLineAsync(cancellationToken) is { } line)
+    {
+      if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+      var data = line[5..].Trim();
+      if (data.Length == 0 || data == "[DONE]") continue;
+      using var document = ParseEvent(data, modelId);
+      var root = document.RootElement;
+      var type = ReadString(root, "type");
+      if (type is "error" or "response.failed" or "response.incomplete")
         throw new CloudProviderException(type == "response.incomplete" ? "provider-response-incomplete" : "provider-request-failed",
           "generation", ProviderId, modelId, type == "response.incomplete"
             ? "OpenAI stopped before completing the response. Check the output limit."
             : "OpenAI could not complete the response.", (int)HttpStatusCode.OK, type != "response.incomplete");
+      yield return root;
+      if (type == "response.completed") yield break;
     }
     throw new CloudProviderException("provider-disconnected", "generation", ProviderId, modelId,
       "OpenAI closed the stream without a completed response.", (int)HttpStatusCode.OK, true);

@@ -145,6 +145,18 @@ public sealed record ModelOrganizationSettings
 
 public sealed record WebSearchSettings
 {
+  public string SearxngBaseUrl { get; init; } = "";
+  public string[] SearxngEngines { get; init; } = [];
+
+  public static bool IsLocalInstance(string? address) =>
+    Uri.TryCreate(address, UriKind.Absolute, out var uri)
+    && uri.Scheme is "http" or "https" && uri.IsLoopback && uri.UserInfo.Length == 0
+    && uri.Query.Length == 0 && uri.Fragment.Length == 0
+    && (uri.Host == "localhost" || System.Net.IPAddress.TryParse(uri.Host.Trim('[', ']'), out _));
+
+  public static bool IsEngineName(string? name) => !string.IsNullOrWhiteSpace(name)
+    && name.Length <= 128 && name == name.Trim() && !name.Contains(',') && !name.Any(char.IsControl);
+
   public bool OllamaEnabled { get; init; }
 
   public string? OllamaSecretReference { get; init; }

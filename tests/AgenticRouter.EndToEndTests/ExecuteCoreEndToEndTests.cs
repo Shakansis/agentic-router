@@ -67,6 +67,19 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         arguments = new[] { "build", "only-in-a.csproj" }, workingDirectory = ".", timeoutSeconds = 30, required = true } }
     });
     validationA.EnsureSuccessStatusCode();
+    try
+    {
+      await AssertExecutionAndUndoStayInProjectBAsync(projectA);
+    }
+    finally
+    {
+      using var removed = await _environment.HttpClient.DeleteAsync("api/workspace/validation-profile");
+      removed.EnsureSuccessStatusCode();
+    }
+  }
+
+  private async Task AssertExecutionAndUndoStayInProjectBAsync(string projectA)
+  {
     var directoryB = _environment.CreateWorkspaceDirectory("explicit-b");
     using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces", new { name = "Project B", path = directoryB });
     created.EnsureSuccessStatusCode();
@@ -3383,7 +3396,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     foreach (var request in chatToolRequests)
     {
       CollectionAssert.AreEquivalent(
-        new[] { "list_files", "read_file", "read_files", "get_file_info", "search_text" },
+        new[] { "list_files", "read_file", "read_files", "get_file_info", "search_text", "browser_action" },
         request.AvailableTools.ToArray()
       );
     }
@@ -6302,7 +6315,8 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         "read_file",
         "read_files",
         "get_file_info",
-        "search_text"
+        "search_text",
+        "browser_action"
       },
       toolRequest.AvailableTools.ToArray()
     );
@@ -7252,6 +7266,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         "read_files",
         "get_file_info",
         "search_text",
+        "browser_action",
         "create_file"
       },
       actionRequest.AvailableTools.ToArray()

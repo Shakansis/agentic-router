@@ -152,12 +152,15 @@ public sealed record ChatRequest(
   string? HistoryWindowId = null,
   int? HistoryMessageIndex = null,
   string? Specialist = null,
-  AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow = null
+  AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow = null,
+  BackgroundBrowserReference? BackgroundBrowser = null
 )
 {
   [JsonIgnore]
   public int? MinimumKeepAliveSeconds { get; init; }
 }
+
+public sealed record BackgroundBrowserReference(string Id, string OwnerId, int Revision);
 
 public sealed record HarnessSteerInput(
   string SessionId,
@@ -378,7 +381,8 @@ public sealed record ConversationSessionListResponse(
   IReadOnlyList<ConversationSessionSummary> Recent,
   IReadOnlyList<ConversationSessionSummary> Pinned,
   IReadOnlyList<ConversationSessionSummary> Archived,
-  WorkspaceHistoryUsage Usage
+  WorkspaceHistoryUsage Usage,
+  string CreationVersion
 );
 
 public sealed record ConversationSearchRequest(

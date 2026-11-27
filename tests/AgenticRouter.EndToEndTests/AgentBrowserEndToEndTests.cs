@@ -704,6 +704,98 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
   }
 
   [TestMethod]
+  public async Task DisplayTransfersPageFramesOverHttp2Connect()
+  {
+    await Page.GotoAsync("/");
+    using var port = new TcpListener(IPAddress.Loopback, 0);
+    port.Start();
+    var h2 = new Uri($"http://127.0.0.1:{((IPEndPoint)port.LocalEndpoint).Port}");
+    port.Stop();
+    await using var host = await TestEnvironment.StartAsync(http2Endpoint: h2);
+    var owner = Guid.NewGuid().ToString("N");
+    using var opened = await host.HttpClient.PostAsJsonAsync("api/agent-browser", new { browserSessionId = owner });
+    opened.EnsureSuccessStatusCode();
+    var id = (await opened.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    var uri = new UriBuilder(h2) { Scheme = "ws", Path = $"/api/agent-browser/{id}/display", Query = $"browserSessionId={owner}" }.Uri;
+    using var viewer = new ClientWebSocket();
+    viewer.Options.HttpVersion = HttpVersion.Version20;
+    viewer.Options.HttpVersionPolicy = HttpVersionPolicy.RequestVersionExact;
+    viewer.Options.SetRequestHeader("Origin", h2.GetLeftPart(UriPartial.Authority));
+    using var transport = new HttpMessageInvoker(new SocketsHttpHandler { UseProxy = false });
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await viewer.ConnectAsync(uri, transport, timeout.Token);
+    var buffer = new byte[4096];
+    WebSocketReceiveResult frame;
+    do { frame = await viewer.ReceiveAsync(new ArraySegment<byte>(buffer), timeout.Token); }
+    while (frame.MessageType == WebSocketMessageType.Text);
+    Assert.AreEqual(WebSocketMessageType.Binary, frame.MessageType);
+    Assert.IsTrue(frame.Count >= 2 && buffer[0] == 0xff && buffer[1] == 0xd8, "Expected a JPEG from the live browser.");
+  }
+
+  [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  public async Task ClosedPanelAllowsSearchBrowserRecoveryAndOptionalPresentation(bool present)
+  {
+    await using var site = new BrowserFixtureSite();
+    var prompt = $"Background source fixture {(present ? "present" : "inspect")} {site.Url}";
+    if (!present)
+    {
+      var workspace = await ActiveWorkspaceIdAsync();
+      using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true });
+      history.EnsureSuccessStatusCode();
+    }
+    using var key = await _environment.HttpClient.PutAsJsonAsync("api/web-search/key", new { apiKey = "fake-background-browser" });
+    key.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await Expect(Page.Locator("#agent-browser")).ToBeHiddenAsync();
+    await SendMessageAsync(prompt);
+    await Expect(Page.Locator(".assistant-answer").Last).ToContainTextAsync("Verified fixture page");
+    await Expect(Page.Locator("[data-event-type='web.search-completed']")).ToHaveCountAsync(1);
+    await Expect(Page.Locator("[data-event-type='chat.browser-capability-corrected']")).ToHaveCountAsync(1);
+    await Expect(Page.Locator(".assistant-answer").Last).Not.ToContainTextAsync("abrir");
+    if (present) await Expect(Page.Locator("#agent-browser")).ToBeVisibleAsync();
+    else
+    {
+      await Expect(Page.Locator("#agent-browser")).ToBeHiddenAsync();
+      await OpenBrowserAsync(false);
+    }
+    await WaitForBrowserFrameAsync();
+    await Expect(Page.Locator("#browser-address")).ToHaveValueAsync(site.Url);
+    _owner = await Page.EvaluateAsync<string>("state.browserSessionId");
+    var id = _view!["id"]!.GetValue<string>();
+    await Page.GetByRole(AriaRole.Button, new() { Name = "Hide browser panel" }).ClickAsync();
+    await Expect(Page.Locator("#agent-browser")).ToBeHiddenAsync();
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("agentBrowser.displaySocket === null"));
+    if (!present)
+    {
+      await Page.Locator(".message.user .edit-message").First.ClickAsync();
+      await Expect(Page.Locator(".message.user")).ToHaveCountAsync(0);
+      Assert.AreNotEqual(_owner, await Page.EvaluateAsync<string>("state.browserSessionId"));
+      await SendMessageAsync(prompt);
+      await Expect(Page.Locator(".assistant-answer").Last).ToContainTextAsync("Verified fixture page");
+      await Expect(Page.Locator("#agent-browser")).ToBeHiddenAsync();
+    }
+    await OpenBrowserAsync(false);
+    Assert.AreEqual(id, _view!["id"]!.GetValue<string>());
+  }
+
+  [TestMethod]
+  public async Task RepeatedFalseBrowserDenialStopsAfterOneCorrection()
+  {
+    using var key = await _environment.HttpClient.PutAsJsonAsync("api/web-search/key", new { apiKey = "fake-background-browser" });
+    key.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync("Background source fixture persist");
+    await Expect(Page.Locator(".assistant-answer.error").Last).ToContainTextAsync("specialist did not call");
+    await Expect(Page.Locator("[data-event-type='chat.browser-capability-corrected']")).ToHaveCountAsync(1);
+    await Expect(Page.Locator("#agent-browser")).ToBeHiddenAsync();
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("agentBrowser.view === null"));
+  }
+
+  [TestMethod]
   public async Task LiveDisplayRejectsForeignOwnershipAndCrossOriginConnections()
   {
     await OpenBrowserAsync();
@@ -862,7 +954,7 @@ public sealed class AgentBrowserEndToEndTests : ChatEndToEndTestBase<AgentBrowse
     await Page.Locator("#open-agent-browser").ClickAsync();
     await Page.WaitForFunctionAsync("agentBrowser.view !== null", null, new() { Timeout = 30_000 });
     await WaitForBrowserFrameAsync();
-    _owner = await Page.EvaluateAsync<string>("state.browserSessionId");
+    _owner = await Page.EvaluateAsync<string>("agentBrowser.owner");
     _view = JsonNode.Parse(await Page.EvaluateAsync<string>("JSON.stringify(agentBrowser.view)"))!.AsObject();
   }
   private async Task NavigateAsync(string url)

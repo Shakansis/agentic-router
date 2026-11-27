@@ -878,7 +878,7 @@ function renderBenchmarkRecommendationControls() {
   elements.researchBenchmarkRecommendation.disabled = !catalog.externalResearchAvailable;
   elements.researchBenchmarkRecommendation.title = catalog.externalResearchAvailable
     ? "Request explicit external research separate from local evidence."
-    : "Configure Ollama Web Search to enable optional external research.";
+    : "Configure Host web search to enable optional external research.";
 }
 
 async function generateBenchmarkRecommendation(includeExternalEvidence) {

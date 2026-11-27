@@ -2843,6 +2843,11 @@ p {
   opacity: 1;
 }
 
+#web-toggle[data-source="harness-native"],
+#web-toggle[data-source="provider-native"] {
+  border-color: var(--warning);
+}
+
 .capability-icon-button {
   width: 34px;
   height: 34px;

@@ -150,6 +150,21 @@ public sealed class ModelsController : ControllerBase
     );
   }
 
+  [HttpPost("test/web-search")]
+  public async Task<IActionResult> TestWebSearch(ModelWebSearchTestRequest request,
+    [FromServices] ModelWebSearchTest test, [FromServices] ISettingsValidator validator, CancellationToken cancellationToken)
+  {
+    var errors = validator.Validate(request.Settings);
+    if (errors.Count > 0) return BadRequest(new ValidationErrorsResponse("Revise as configurações em edição.", errors));
+    try { return Ok(await test.RunAsync(request, HttpContext.TraceIdentifier, cancellationToken)); }
+    catch (CapabilityException ex)
+    { return StatusCode(ex.HttpStatus ?? 400, new { code = ex.Code, message = ex.Message, traceId = HttpContext.TraceIdentifier }); }
+    catch (OllamaProviderException ex)
+    { return StatusCode(ex.HttpStatus ?? 502, new { code = "model-test-provider-error", message = ex.Message, traceId = HttpContext.TraceIdentifier }); }
+    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+    { return StatusCode(504, new { code = "model-test-timeout", message = "O teste excedeu o tempo configurado.", traceId = HttpContext.TraceIdentifier }); }
+  }
+
   [HttpPost("conformance")]
   public async Task<IActionResult> Conformance(
     [FromBody] ModelConformanceBenchmarkRequest request,

@@ -652,6 +652,12 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     if (fixture == "codex interrupted reasoning fixture")
     {
       ResponsesReasoningRequests.Enqueue(JsonNode.Parse(root.GetRawText())!.AsObject());
+      if (path == "/api/chat")
+      {
+        await WriteJsonAsync(context.Response, HttpStatusCode.OK,
+          new { model = root.GetProperty("model").GetString(), message = new { role = "assistant", content = "ok" }, done = true }, cancellationToken);
+        return;
+      }
       await WriteJsonAsync(context.Response, HttpStatusCode.OK,
         new { status = "completed", output = Array.Empty<object>(), usage = new { output_tokens = 1 } }, cancellationToken);
       return;
@@ -970,6 +976,47 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     if (BeforeChatResponse is { } beforeResponse)
       await beforeResponse(recorded).WaitAsync(cancellationToken);
 
+    var backgroundPrompt = messages.LastOrDefault(message => message.Role == "user" && message.Content.StartsWith("Background source fixture ", StringComparison.Ordinal));
+    if (backgroundPrompt is not null)
+    {
+      var results = messages.Where(message => message.Role == "tool").ToArray();
+      var browserResults = results.Count(item => item.ToolName == "browser_action");
+      var corrected = messages.Any(item => item.Role == "system" && item.Content.Contains("The current turn offers browser_action", StringComparison.Ordinal));
+      string? name = null;
+      object? args = null;
+      var answer = "";
+      if (results.Length == 0 && availableTools.Contains("web_search"))
+        (name, args) = ("web_search", new { query = "Current fixture release" });
+      else if (!corrected || backgroundPrompt.Content.Contains("fixture persist", StringComparison.Ordinal))
+        answer = backgroundPrompt.Content.Contains("fixture inspect", StringComparison.Ordinal)
+          ? "Não consegui extrair a versão dos resultados de busca." : "Eu não consigo abrir links.";
+      else if (browserResults == 0 && availableTools.Contains("browser_action"))
+        (name, args) = ("browser_action", new { action = "navigate", url = backgroundPrompt.Content.Split(' ')[^1] });
+      else if (browserResults == 1 && results[^1].Content.Contains("Increment", StringComparison.Ordinal))
+        (name, args) = ("browser_action", new { action = "verify", expectText = "Increment" });
+      else if (browserResults == 2 && backgroundPrompt.Content.Contains("fixture present", StringComparison.Ordinal))
+        (name, args) = ("browser_action", new { action = "show" });
+      else if (results.Any(item => item.Content.Contains("independently verified", StringComparison.Ordinal)))
+        answer = "Verified fixture page.";
+      else answer = "Missing fixture evidence.";
+      await WriteStreamingToolResponseAsync(context.Response, model, answer, null,
+        name is null ? null : new[] { new { function = new { name, arguments = args } } }, 0, cancellationToken);
+      return;
+    }
+    const string previewQuery = "SearXNG draft preview fixture";
+    if (messages.Any(message => message.Role == "user" && message.Content == previewQuery))
+    {
+      var evidence = messages.LastOrDefault(message => message.Role == "tool");
+      var answer = evidence?.Content.Contains("https://github.com/searxng/searxng", StringComparison.Ordinal) == true
+        ? "Encontrei o repositório do SearXNG." : "";
+      var calls = evidence is null && availableTools.Contains("web_search")
+        ? new[] { new { function = new { name = "web_search", arguments = new { query = previewQuery } } } } : [];
+      if (stream) await WriteStreamingToolResponseAsync(context.Response, model, answer, null, calls, 0, cancellationToken);
+      else await WriteJsonAsync(context.Response, HttpStatusCode.OK,
+        new { model, message = new { role = "assistant", content = answer, tool_calls = calls }, done = true }, cancellationToken);
+      return;
+    }
+
     if (messages.Any(message => message.Role == "system" && message.Content.Contains("AR_TOOL_WINDOW_V1", StringComparison.Ordinal))
       && messages.Any(message => message.Role == "user" && message.Content.Contains("agent browser fixture", StringComparison.Ordinal)))
     {
@@ -998,7 +1045,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       return;
     }
 
-    if (InstalledNativeCompatibilityProbe && messages.Length > 0)
+    if (InstalledHarnessProbe || InstalledNativeCompatibilityProbe && messages.Length > 0)
     {
       await HandleNativeCompatibilityProbeAsync(context, root, messages, availableTools, cancellationToken);
       return;
@@ -1085,6 +1132,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
         context.Response,
         model,
         messages,
+        availableTools,
         stream,
         cancellationToken
       );
@@ -5609,6 +5657,15 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     string current
   )
   {
+    if (current.Contains("native execute host web fixture", StringComparison.Ordinal))
+    {
+      return new
+      {
+        tool = "web_search",
+        arguments = new { query = "public search fixture" },
+        explanation = "Search for public evidence."
+      };
+    }
     if (current.Contains("MISSING_ACTION_INTRODUCTION_V1", StringComparison.Ordinal))
     {
       return new
@@ -7345,11 +7402,22 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     HttpListenerResponse response,
     string model,
     IReadOnlyList<RecordedMessage> messages,
+    IReadOnlyList<string> availableTools,
     bool stream,
     CancellationToken cancellationToken
   )
   {
     var timedPrompt = messages.LastOrDefault(message => message.Role == "user");
+    const string repeatedSearch = "chat web search request repeat ";
+    if (timedPrompt?.Content.StartsWith(repeatedSearch, StringComparison.Ordinal) == true)
+    {
+      var searchOffered = availableTools.Contains("web_search");
+      await WriteStreamingToolResponseAsync(response, model,
+        searchOffered ? string.Empty : "I could not verify the answer using web search.", null,
+        searchOffered ? new[] { new { function = new { name = "web_search", arguments = new { query = timedPrompt.Content[repeatedSearch.Length..] } } } } : null,
+        0, cancellationToken);
+      return;
+    }
     if (timedPrompt?.Content.Contains("chat workspace read request timed", StringComparison.Ordinal) == true)
     {
       var concluding = messages.Any(message => message.Role == "system"

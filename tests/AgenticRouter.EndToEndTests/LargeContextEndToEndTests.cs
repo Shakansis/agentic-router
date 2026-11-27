@@ -229,8 +229,8 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     Assert.AreEqual(HttpStatusCode.OK, saved.StatusCode, await saved.Content.ReadAsStringAsync());
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
-    await SendMessageAsync("Please reply briefly. " + new string('x', 27000));
-    Assert.AreEqual(12288, _environment.FakeOllama.Requests.Last(request => request.Stream && request.Model == "alpha:latest").ContextTokens);
+    await SendMessageAsync("Please reply briefly. " + new string('x', 19000));
+    Assert.AreEqual(12288, _environment.FakeOllama.Requests.Last(request => request.Model == "alpha:latest" && request.Messages.Any(message => message.Content.StartsWith("Please reply briefly.", StringComparison.Ordinal))).ContextTokens);
     await Page.Locator("#context-usage-summary").ClickAsync();
     await Expect(Page.Locator("#context-usage-limit-details")).ToContainTextAsync("12,288");
     await Expect(Page.Locator("#context-usage-warning")).Not.ToContainTextAsync("model maximum");

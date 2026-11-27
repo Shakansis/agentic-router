@@ -21,7 +21,8 @@ internal sealed record SupervisionExecutionInput(
   IReadOnlyList<ChatImageAttachment> Images,
   IExecutionActionJournal? ActionJournal = null,
   ISupervisionTurnProgressSink? ProgressSink = null,
-  ToolWindowContext? ToolWindow = null
+  ToolWindowContext? ToolWindow = null,
+  BackgroundBrowserReference? BackgroundBrowser = null
 );
 
 internal sealed record SupervisionTurnProgress(
@@ -115,6 +116,7 @@ internal sealed class SupervisionExecutionEngine : ISupervisionExecutionEngine
   private TimeSpan _turnStatusInterval = TimeSpan.FromSeconds(30);
   private string _recoveryEffort = ModelEffortLevels.Medium;
   private ToolWindowContext? _liveToolWindow;
+  private BackgroundBrowserReference? _backgroundBrowser;
 
   public SupervisionExecutionEngine(
     IExecutionSpecialistTurnService turns,
@@ -141,6 +143,7 @@ internal sealed class SupervisionExecutionEngine : ISupervisionExecutionEngine
   )
   {
     _liveToolWindow = input.ToolWindow;
+    _backgroundBrowser = input.BackgroundBrowser;
     await foreach (var update in ExecuteCoreAsync(input, cancellationToken))
     {
       if (update.Terminal && update.State == DurableSupervisionRunStates.Completed
@@ -1367,7 +1370,8 @@ internal sealed class SupervisionExecutionEngine : ISupervisionExecutionEngine
         ExecutionStrategy: SupervisionExecutionStrategies.Direct,
         Thinking: supervisor ? null : checkpoint.Route.WorkerThinking,
         Specialist: checkpoint.Route.Specialist,
-        ToolWindow: _liveToolWindow
+        ToolWindow: _liveToolWindow,
+        BackgroundBrowser: _backgroundBrowser
       );
       string? roleResult = null;
       ExecutionPreflightMeasurement? preflight = null;

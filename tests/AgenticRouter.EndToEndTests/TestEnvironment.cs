@@ -89,7 +89,7 @@ internal sealed class TestEnvironment : IAsyncDisposable
 
   public string ApiOutput => _apiOutput.ToString();
 
-  public static async Task<TestEnvironment> StartAsync(Uri? openAiBaseUri = null)
+  public static async Task<TestEnvironment> StartAsync(Uri? openAiBaseUri = null, bool managedSearxng = false, Uri? http2Endpoint = null)
   {
     var repositoryRoot = FindRepositoryRoot();
     var temporaryRoot = Path.Combine(
@@ -177,6 +177,13 @@ internal sealed class TestEnvironment : IAsyncDisposable
       RedirectStandardError = true
     };
     processStartInfo.Environment["AgenticRouter__DataDirectory"] = dataDirectory;
+    if (http2Endpoint is not null)
+    {
+      processStartInfo.Environment["Kestrel__Endpoints__Browser__Url"] = baseUri.ToString();
+      processStartInfo.Environment["Kestrel__Endpoints__Display__Url"] = http2Endpoint.ToString();
+      processStartInfo.Environment["Kestrel__Endpoints__Display__Protocols"] = "Http2";
+    }
+    processStartInfo.Environment["AgenticRouter__Searxng__ManageRuntime"] = managedSearxng.ToString();
     var fakeGpuTools = PrepareFakeGpuTools(
       repositoryRoot,
       temporaryRoot,

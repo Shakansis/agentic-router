@@ -2002,6 +2002,8 @@ async function handleComposerSubmit(event) {
           harness: state.harness,
           approvalPolicy: state.approvalPolicy,
           browserSessionId: state.browserSessionId,
+          backgroundBrowser: agentBrowser.view && toolWindow?.toolId !== "agent-browser"
+            ? { id: agentBrowser.view.id, ownerId: agentBrowser.owner, revision: agentBrowser.view.revision } : undefined,
           conversationSessionId: state.conversationSessionId,
           webSearchEnabled: hiddenUserMessage ? false : state.webEnabled,
           images: requestAttachments,

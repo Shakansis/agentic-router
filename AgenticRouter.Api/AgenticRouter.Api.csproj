@@ -6,13 +6,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.18.0-alpha</Version>
-    <AssemblyVersion>0.18.0.0</AssemblyVersion>
-    <FileVersion>0.18.0.0</FileVersion>
-    <InformationalVersion>0.18.0_alpha</InformationalVersion>
+    <Version>0.19.0-alpha</Version>
+    <AssemblyVersion>0.19.0.0</AssemblyVersion>
+    <FileVersion>0.19.0.0</FileVersion>
+    <InformationalVersion>0.19.0_alpha</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Setup/Scripts/install-searxng.sh" LogicalName="searxng.install" />
+    <EmbeddedResource Include="Setup/Scripts/serve-searxng.py" LogicalName="searxng.serve" />
     <Content Remove="data\**\*" />
     <None Remove="data\**\*" />
     <PackageReference Include="HtmlSanitizer" Version="9.1.973" />

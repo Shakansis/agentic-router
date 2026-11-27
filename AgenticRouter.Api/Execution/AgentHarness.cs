@@ -48,6 +48,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       SupportsNativePermissions: true,
       SupportsSteering: true,
       SupportsNativeWebSearch: true,
+      SupportsHostWebSearch: true,
       SupportsUserInput: true,
       SupportsImages: true
     ),
@@ -248,7 +249,9 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       string[] capabilityNotes =
         [
           "Agentic Router common capabilities are additive to Codex built-ins. Use Codex native filesystem and sandboxed command tools when suitable, and use the offered Host tools for structured Host-owned operations.",
-          "Codex native web_search is enabled for this route. Use it when current public-web evidence materially improves the answer.",
+          request.HostCapabilities?.UsesHostWebSearch == true
+            ? $"Use the Host tool {HostWebSearchAlias} for web searches."
+            : "Codex native web_search is enabled for this route.",
           request.HostCapabilities is null
             ? "No Host capability profile was supplied."
             : $"Host approval policy: {request.HostCapabilities.ApprovalPolicy}. Host bridge tools: {string.Join(", ", hostBridgeTools.Select(CodexDynamicToolName))}."
@@ -793,7 +796,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
             approvalPolicy = "on-request",
             permissions = PermissionProfileId,
             runtimeWorkspaceRoots = new[] { request.WorkingDirectory },
-            config = CreateThreadConfig(contextConfiguration)
+            config = CreateThreadConfig(contextConfiguration, request.HostCapabilities)
           },
           _options.StartupTimeout,
           cancellationToken
@@ -826,7 +829,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
         runtimeWorkspaceRoots = new[] { request.WorkingDirectory },
         serviceName = "agentic_router",
         dynamicTools = CreateDynamicTools(request.HostCapabilities),
-        config = CreateThreadConfig(contextConfiguration)
+        config = CreateThreadConfig(contextConfiguration, request.HostCapabilities)
       },
       _options.StartupTimeout,
       cancellationToken
@@ -1952,11 +1955,12 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
   }
 
   private static object CreateThreadConfig(
-    CodexContextConfiguration configuration
+    CodexContextConfiguration configuration, HostCapabilityProfile? profile
   )
   {
     return new
     {
+      web_search = profile?.UsesHostWebSearch == true ? "disabled" : "live",
       model_context_window = configuration.ContextWindowTokens,
       model_auto_compact_token_limit = configuration.AutoCompactTokenLimit,
       model_auto_compact_token_limit_scope = "total"

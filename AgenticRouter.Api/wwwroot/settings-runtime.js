@@ -2820,6 +2820,7 @@ function renderModelChainPreview() {
 function renderCloudProviders() {
   renderExternalAppWarnings();
   elements.cloudProvidersList.replaceChildren();
+  if (state.webSearch) renderSearxngSettings(elements.cloudProvidersList);
 
   const localHealth = (state.providerHealth?.providers ?? []).find(
     provider => provider.providerId.startsWith("ollama")
@@ -2837,7 +2838,7 @@ function renderCloudProviders() {
       healthSource: "not-observed",
       stale: true
     });
-    renderOllamaWebSearchSettings(localCard.querySelector(".cloud-provider-body"));
+    if (state.webSearch?.provider !== "searxng") renderOllamaWebSearchSettings(localCard.querySelector(".cloud-provider-body"));
     elements.cloudProvidersList.append(localCard);
   }
 
@@ -3078,6 +3079,233 @@ function createProviderHealthCard(provider) {
   body.append(metadata, diagnostic);
   card.append(summary, body);
   return card;
+}
+
+let pendingSearchPreview = null;
+
+function renderSearxngSettings(container) {
+  pendingSearchPreview?.abort();
+  const config = state.webSearch;
+  const active = config.provider === "searxng";
+  const saved = config.searxngEngines ?? [];
+  const draft = state.webSearchDraft;
+  const chosen = new Set(draft?.engines ?? saved);
+  const common = new Map([
+    ["duckduckgo", ["DuckDuckGo", "Páginas da web"]], ["google", ["Google", "Páginas da web"]],
+    ["bing", ["Bing", "Páginas da web"]], ["brave", ["Brave Search", "Páginas da web"]],
+    ["wikipedia", ["Wikipédia", "Enciclopédia"]], ["github", ["GitHub", "Repositórios de código"]]
+  ]);
+  const display = name => common.get(name)?.[0] ?? name;
+  const card = document.createElement("section");
+  card.className = "web-search-panel";
+  card.dataset.provider = "searxng";
+  card.setAttribute("aria-label", "Busca na web");
+  card.innerHTML = `
+    <header><h3>Busca na web</h3><span class="web-runtime-state" data-runtime></span></header>
+    <p class="web-search-intro">Escolha quais sites receberão as pesquisas do AR. O SearXNG envia os termos aos buscadores selecionados e reúne os resultados no chat.</p>
+    <p class="web-search-source" data-source-note></p>
+    <div class="web-search-picker">
+      <h4>Escolher buscadores</h4>
+      <input type="search" data-filter data-ignore-settings-dirty aria-label="Filtrar buscadores" placeholder="Filtrar por nome, por exemplo DuckDuckGo">
+      <div data-engines role="group" aria-label="Buscadores disponíveis"></div>
+      <p data-empty class="runtime-note" hidden></p>
+      <button type="button" class="web-text-button" data-all hidden></button>
+    </div>
+    <div class="web-search-selection"><strong data-count aria-live="polite"></strong><div data-chips></div></div>
+    <button type="button" class="web-text-button" data-clear>Limpar seleção</button>
+    <details data-test-panel><summary>Testar busca com LLM antes de salvar</summary>
+      <div class="web-search-connection">
+        <label>Modelo do teste<select data-test-model data-ignore-settings-dirty></select></label>
+        <label>Consulta de teste<input data-test-query data-ignore-settings-dirty maxlength="1000" placeholder="Digite os termos que deseja pesquisar"></label>
+        <button type="button" class="secondary-button" data-test>Testar busca com LLM</button>
+        <div data-test-result role="status"></div>
+      </div>
+    </details>
+    <p class="runtime-note" data-feedback role="status"></p>
+    <details data-connection><summary>Conexão com o SearXNG</summary>
+      <div class="web-search-connection">
+        <label>Instância<select data-instance-mode data-ignore-settings-dirty>
+          <option value="managed">Gerenciada pelo AR</option><option value="custom">Outra instância local</option>
+        </select></label>
+        <label data-address>Endereço da instância<input type="url" data-instance data-ignore-settings-dirty></label>
+        <button type="button" class="secondary-button" data-load>Atualizar lista de buscadores</button>
+      </div>
+    </details>
+    <button type="button" class="secondary-button" data-setup>Instalar SearXNG neste computador</button>`;
+  const el = name => card.querySelector("[data-" + name + "]");
+  const mode = el("instance-mode");
+  const instance = el("instance");
+  const test = el("test");
+  replaceOptions(el("test-model"), modelOptions(), elements.modelTestSelector.value || state.settings.defaultModel);
+  const status = el("feedback");
+  const filter = el("filter");
+  const engines = el("engines");
+  const initialAddress = draft?.address ?? config.searxngBaseUrl;
+  const custom = initialAddress && initialAddress !== "managed";
+  mode.value = custom || !config.managedSupported ? "custom" : "managed";
+  mode.querySelector("[value=managed]").disabled = !config.managedSupported;
+  el("connection").open = mode.value === "custom";
+  instance.value = custom ? initialAddress : "http://127.0.0.1:8080";
+  const address = () => mode.value === "managed" ? "managed" : instance.value.trim();
+  const currentSource = active ? "A busca do AR usa o SearXNG com a seleção salva. "
+    : config.enabled && config.hasKey ? "O AR usa o Ollama Web Search. " : "";
+  el("source-note").textContent = currentSource + "Marque os buscadores e clique em “Save changes” no rodapé para aplicá-los aos chats. Antes de salvar, a seleção vale apenas para o teste com LLM.";
+
+  let names = [...saved];
+  let expanded = false;
+  let busy = false;
+  let loaded = false;
+  function updateSelection() {
+    el("count").textContent = chosen.size === 0 ? "Nenhum buscador selecionado"
+      : chosen.size === 1 ? "1 buscador selecionado" : chosen.size + " buscadores selecionados";
+    el("chips").textContent = Array.from(chosen, display).join(" · ");
+    el("clear").hidden = !chosen.size;
+    test.disabled = busy || !chosen.size || !loaded || !el("test-query").value.trim() || !el("test-model").value;
+  }
+  function editSelection() {
+    state.webSearchDraft = { address: address(), engines: [...chosen] };
+    state.settingsDirty = true;
+    elements.saveStatus.textContent = "";
+    updateSettingsDirtyState();
+    invalidatePreview();
+    updateSelection();
+  }
+  function renderChoices() {
+    const term = filter.value.trim().toLocaleLowerCase();
+    const quick = [...new Set([...common.keys(), ...chosen])].filter(name => names.includes(name));
+    const full = expanded || term || !quick.length;
+    const visible = (full ? names : quick).filter(name =>
+      (name + " " + display(name)).toLocaleLowerCase().includes(term));
+    engines.replaceChildren(...visible.map(name => {
+      const label = document.createElement("label");
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.value = name;
+      checkbox.dataset.ignoreSettingsDirty = "";
+      checkbox.checked = chosen.has(name);
+      checkbox.setAttribute("aria-label", display(name));
+      const caption = document.createElement("span");
+      caption.textContent = display(name);
+      if (common.has(name)) {
+        const description = document.createElement("small");
+        description.textContent = common.get(name)[1];
+        caption.append(description);
+      }
+      label.append(checkbox, caption);
+      return label;
+    }));
+    el("all").hidden = !!term || quick.length === 0 || quick.length >= names.length;
+    el("all").textContent = expanded ? "Mostrar lista resumida" : "Ver todos os " + names.length + " buscadores";
+    el("empty").hidden = !!visible.length;
+    el("empty").textContent = term ? "Nenhum buscador encontrado com esse nome." : loaded
+      ? "A instância não anunciou buscadores." : "Aguardando o catálogo do SearXNG.";
+    updateSelection();
+  }
+  engines.onchange = event => {
+    const box = event.target;
+    if (box.checked) chosen.add(box.value); else chosen.delete(box.value);
+    editSelection();
+  };
+  filter.oninput = renderChoices;
+  el("all").onclick = () => { expanded = !expanded; renderChoices(); };
+  let catalogVersion = 0;
+  async function loadCatalog() {
+    const version = ++catalogVersion;
+    const url = address();
+    el("load").disabled = true;
+    status.textContent = "Carregando buscadores…";
+    try {
+      const result = await fetchJson("/api/web-search/searxng/engines?baseUrl=" + encodeURIComponent(url));
+      if (version !== catalogVersion) return;
+      names = result.engines;
+      loaded = true;
+      status.textContent = "";
+      renderChoices();
+    } catch (error) {
+      if (version !== catalogVersion) return;
+      loaded = false;
+      status.textContent = "Falha ao carregar os buscadores. " + error.message;
+      el("connection").open = true;
+      if (mode.value === "managed") el("setup").hidden = false;
+      updateSelection();
+    } finally { if (version === catalogVersion) el("load").disabled = false; }
+  }
+  function updateMode() {
+    const managed = mode.value === "managed";
+    el("runtime").textContent = !managed ? "Instância externa local" : config.managedRunning
+      ? "SearXNG em execução" : config.managedInstalled ? "SearXNG instalado" : "Instalação pendente";
+    el("runtime").classList.toggle("online", managed && config.managedRunning);
+    el("address").hidden = managed;
+    el("setup").hidden = !managed || config.managedInstalled;
+    el("load").hidden = managed && !config.managedInstalled;
+    if (managed && config.managedInstalled || !managed && custom && address() === initialAddress) loadCatalog();
+    else if (managed) status.textContent = "A instalação é feita uma vez. Depois o serviço inicia junto com o AR.";
+  }
+  function clearCatalog() {
+    catalogVersion++;
+    names = []; chosen.clear(); loaded = expanded = false; filter.value = "";
+    el("load").disabled = false; status.textContent = ""; editSelection(); renderChoices();
+  }
+  mode.onchange = () => { clearCatalog(); updateMode(); };
+  instance.oninput = clearCatalog;
+  el("load").onclick = loadCatalog;
+  el("setup").onclick = async () => {
+    el("setup").disabled = true;
+    status.textContent = "Instalando o SearXNG…";
+    try {
+      state.webSearch = await fetchJson("/api/web-search/searxng/setup", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: "{}"
+      });
+      renderCloudProviders();
+    } catch (error) { status.textContent = error.message; }
+    finally { el("setup").disabled = false; }
+  };
+  el("clear").onclick = () => { chosen.clear(); editSelection(); renderChoices(); };
+  function invalidatePreview() {
+    pendingSearchPreview?.abort();
+    el("test-result").replaceChildren();
+  }
+  el("test-query").oninput = el("test-model").onchange = () => { invalidatePreview(); updateSelection(); };
+  card.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || !event.target.matches("input:not([type=checkbox])")) return;
+    event.preventDefault();
+    if (event.target === el("test-query")) test.click();
+  });
+  test.onclick = async () => {
+    const result = el("test-result");
+    const query = el("test-query").value.trim();
+    const model = el("test-model").value;
+    const settings = collectSelectedSettings();
+    const controller = new AbortController();
+    pendingSearchPreview = controller;
+    busy = true; updateSelection();
+    result.textContent = "O modelo está testando a busca com a seleção em edição…";
+    try {
+      const answer = await fetchJson("/api/models/test/web-search", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, query, settings }), signal: controller.signal
+      });
+      if (controller.signal.aborted) return;
+      result.replaceChildren();
+      const summary = document.createElement("strong");
+      summary.textContent = answer.model + " · " + answer.engines.map(display).join(", ");
+      const response = document.createElement("p");
+      response.textContent = answer.answer;
+      result.append(summary, response);
+      for (const source of answer.citations) {
+        const link = document.createElement("a");
+        link.href = source.url; link.textContent = source.title || source.url;
+        link.target = "_blank"; link.rel = "noopener noreferrer"; result.append(link);
+      }
+    } catch (error) { if (!controller.signal.aborted) result.textContent = error.message; }
+    finally {
+      if (pendingSearchPreview === controller) pendingSearchPreview = null;
+      busy = false; updateSelection();
+    }
+  };
+  container.append(card);
+  renderChoices();
+  updateMode();
 }
 
 function renderOllamaWebSearchSettings(container) {
@@ -3768,6 +3996,7 @@ async function openSettings(section = "general") {
   if (!elements.testModel.disabled) elements.modelTestResult.textContent = "";
   state.inferenceProfileDrafts = null;
   state.runtimePerformanceDrafts = null;
+  state.webSearchDraft = null;
   renderSettings();
   elements.settingsDialog.showModal();
   state.settingsDirty = false;
@@ -3809,6 +4038,8 @@ async function closeSettings() {
   state.settingsDirty = false;
   updateSettingsDirtyState();
   elements.settingsDialog.close();
+  pendingSearchPreview?.abort();
+  state.webSearchDraft = null;
   document.querySelector("#open-settings").focus();
   return true;
 }
@@ -3897,7 +4128,12 @@ function collectSelectedSettings() {
       ollamaPlanReference: elements.usageOllamaPlan.value
     },
     cloudProviders: collectCloudProviderSettings(),
-    webSearch: state.settings.webSearch,
+    webSearch: state.webSearchDraft ? {
+      ...state.settings.webSearch,
+      searxngBaseUrl: state.webSearchDraft.engines.length ? state.webSearchDraft.address : "",
+      searxngEngines: state.webSearchDraft.engines,
+      ollamaEnabled: !state.webSearchDraft.engines.length && !state.settings.webSearch.searxngBaseUrl && state.settings.webSearch.ollamaEnabled
+    } : state.settings.webSearch,
     knowledgeProviders: state.settings.knowledgeProviders,
     modelOrganization: state.settings.modelOrganization,
     onboarding: {
@@ -3930,7 +4166,13 @@ async function saveSettings(event) {
     elements.saveStatus.textContent = "Saved";
     state.settingsDirty = false;
     state.inferenceProfileDrafts = null;
+    const changedSearch = state.webSearchDraft !== null;
+    state.webSearchDraft = null;
     updateSettingsDirtyState();
+    if (changedSearch) {
+      state.webSearch = await fetchJson("/api/web-search");
+      await refreshSelectedModelCapabilities();
+    }
     state.modelDiagnostics = await fetchJson("/api/models/diagnostics");
     renderSettings();
     await refreshRuntimeStatus();
@@ -4809,12 +5051,8 @@ function renderCapabilityContext() {
           ? "Provider-native web search is automatically available; the provider decides when current web evidence is needed."
           : state.modelCapability.webSource === "harness-native"
             ? "The selected harness exposes its native web tools automatically; the model decides when current web evidence is needed."
-            : state.modelCapability.webSource === "host-and-harness-native"
-              ? "Both harness-native web tools and bounded Agentic Router Host web_search are automatically available."
-              : "The Agentic Router Host automatically offers bounded read-only web search; the model decides when current web evidence is needed.",
-        documentationUrl: isLocal
-          ? "https://docs.ollama.com/capabilities/web-search"
-          : routerCapabilityDocumentation
+            : "The Agentic Router Host automatically offers bounded read-only web search; the model decides when current web evidence is needed.",
+        documentationUrl: routerCapabilityDocumentation
       }
       : null,
     capabilities.vision
@@ -4972,26 +5210,25 @@ function renderWebControl() {
     enabled: "Web available automatically"
   };
   elements.webToggle.dataset.state = state.webControlState;
+  const source = available ? state.modelCapability.webSource : "";
+  elements.webToggle.dataset.source = source || "";
+  const description = source === "harness-native"
+    ? "Web search uses the selected harness and its search provider."
+    : source === "provider-native"
+      ? "Web search uses the selected model provider."
+      : available ? "Web search uses the Agentic Router Host."
+        : state.modelCapability?.webUnavailableReason ?? "No authorized search integration is available.";
   elements.webToggleLabel.textContent = labels[state.webControlState];
   elements.webToggle.setAttribute(
     "aria-label",
-    labels[state.webControlState]
+    `${labels[state.webControlState]}. ${description}`
   );
   elements.webToggle.disabled = true;
   elements.webToggle.setAttribute(
     "aria-pressed",
     String(state.webEnabled)
   );
-    elements.webToggle.title = available
-      ? state.modelCapability.webSource === "provider-native"
-        ? "Official provider search is automatically available for this route."
-        : state.modelCapability.webSource === "harness-native"
-          ? "Harness-native web search is automatically available; the model decides when to use it."
-          : state.modelCapability.webSource === "host-and-harness-native"
-            ? "Harness-native and bounded Host web search are automatically available."
-            : "Bounded Host web search is automatically available; the model decides when to use it."
-      : state.modelCapability?.webUnavailableReason
-      ?? "No authorized search integration is available.";
+  elements.webToggle.title = description;
 }
 
 function providerFromModel(model) {

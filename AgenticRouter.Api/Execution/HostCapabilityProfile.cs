@@ -16,6 +16,8 @@ public sealed record HostCapabilityProfile(
     return ToolScope.Allows(canonicalTool);
   }
 
+  public bool UsesHostWebSearch => Allows(WebSearchCapability.ToolName);
+
   public string Signature => string.Join(
     '|',
     ApprovalPolicy,

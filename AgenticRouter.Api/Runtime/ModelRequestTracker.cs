@@ -1,77 +1,115 @@
+using AgenticRouter.Api.Configuration;
+
 namespace AgenticRouter.Api.Runtime;
+
+public sealed record DirectModelSelection(
+  OllamaEndpointResolution Target, string Model, string? Digest, int ContextTokens,
+  ModelRuntimePerformanceSettings? Performance);
 
 public interface IModelRequestTracker
 {
   bool HasActiveRequests { get; }
-
-  Task<IDisposable> BeginRequestAsync(bool exclusive, CancellationToken cancellationToken);
+  ModelRequestTracker.Request Enqueue();
 }
 
 public sealed class ModelRequestTracker : IModelRequestTracker
 {
-  private int _activeRequests;
-  private readonly SemaphoreSlim _admission = new(1, 1);
-  private readonly SemaphoreSlim _idle = new(1, 1);
+  private const int MaxConcurrentTurns = 3;
   private readonly object _state = new();
+  private readonly LinkedList<Request> _queue = [];
+  private int _activeRequests;
+  private bool _exclusive;
+  private DirectModelSelection? _selection;
+  private TaskCompletionSource? _nextRelease;
 
   public bool HasActiveRequests => Volatile.Read(ref _activeRequests) > 0;
 
-  public async Task<IDisposable> BeginRequestAsync(bool exclusive, CancellationToken cancellationToken)
-  {
-    await _admission.WaitAsync(cancellationToken);
-    var retainAdmission = false;
-    try
-    {
-      var joined = false;
-      if (!exclusive)
-      {
-        lock (_state)
-        {
-          if (_activeRequests > 0)
-          {
-            _activeRequests++;
-            joined = true;
-          }
-        }
-      }
-      if (!joined)
-      {
-        await _idle.WaitAsync(cancellationToken);
-        lock (_state) _activeRequests++;
-      }
-      retainAdmission = exclusive;
-      return new RequestLease(this, exclusive);
-    }
-    finally
-    {
-      if (!retainAdmission) _admission.Release();
-    }
-  }
-
-  private void EndRequest(bool exclusive)
+  public Request Enqueue()
   {
     lock (_state)
     {
-      if (--_activeRequests == 0) _idle.Release();
+      var request = new Request(this);
+      request.Node = _queue.AddLast(request);
+      if (_queue.First == request.Node) request.AtHead.TrySetResult();
+      return request;
     }
-    if (exclusive) _admission.Release();
   }
 
-  private sealed class RequestLease : IDisposable
+  private bool CanAdmit(bool exclusive, DirectModelSelection? selection) =>
+    _activeRequests == 0 || (!exclusive && !_exclusive
+      && _activeRequests < MaxConcurrentTurns && _selection == selection);
+
+  // A ticket reserves arrival order before model selection and other asynchronous
+  // preflight. Only the head waits for capacity; cancelling any ticket removes it.
+  public sealed class Request
+    : IDisposable
   {
-    private ModelRequestTracker? _owner;
+    private readonly ModelRequestTracker _owner;
+    internal readonly TaskCompletionSource AtHead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal LinkedListNode<Request>? Node;
+    private bool _active;
 
-    private readonly bool _exclusive;
+    internal Request(ModelRequestTracker owner) => _owner = owner;
 
-    public RequestLease(ModelRequestTracker owner, bool exclusive)
+    public bool WouldWait(bool exclusive, DirectModelSelection? selection)
     {
-      _owner = owner;
-      _exclusive = exclusive;
+      lock (_owner._state)
+        return !AtHead.Task.IsCompleted || !_owner.CanAdmit(exclusive, selection);
+    }
+
+    // True means this turn must finish the residency check before peers join.
+    public async Task<bool> AdmitAsync(bool exclusive, DirectModelSelection? selection, CancellationToken cancellationToken)
+    {
+      await AtHead.Task.WaitAsync(cancellationToken);
+      while (true)
+      {
+        Task released;
+        lock (_owner._state)
+        {
+          cancellationToken.ThrowIfCancellationRequested();
+          if (_owner.CanAdmit(exclusive, selection))
+          {
+            var prepare = _owner._activeRequests == 0 && selection is not null;
+            _owner._activeRequests++;
+            _owner._selection = selection;
+            _owner._exclusive = exclusive;
+            _active = true;
+            if (!prepare) LeaveQueue();
+            return prepare;
+          }
+          _owner._nextRelease ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+          released = _owner._nextRelease.Task;
+        }
+        await released.WaitAsync(cancellationToken);
+      }
+    }
+
+    public void FinishPreparation()
+    {
+      lock (_owner._state) LeaveQueue();
+    }
+
+    private void LeaveQueue()
+    {
+      if (Node is null) return;
+      _owner._queue.Remove(Node);
+      Node = null;
+      _owner._queue.First?.Value.AtHead.TrySetResult();
     }
 
     public void Dispose()
     {
-      Interlocked.Exchange(ref _owner, null)?.EndRequest(_exclusive);
+      lock (_owner._state)
+      {
+        if (_active)
+        {
+          _active = false;
+          _owner._activeRequests--;
+          _owner._nextRelease?.TrySetResult();
+          _owner._nextRelease = null;
+        }
+        LeaveQueue();
+      }
     }
   }
 }

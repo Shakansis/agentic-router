@@ -15,6 +15,26 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
   [DataRow("qwen-code")]
   [DoNotParallelize]
   [Timeout(120_000, CooperativeCancellation = true)]
+  public Task InstalledHarnessUsesOnlyHostWebSearch(string harness) =>
+    VerifyAsync(harness, false, webSearch: true);
+
+  [TestMethod]
+  [DoNotParallelize]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public Task InstalledHarnessSearchesLiveSearxngThroughLocalMcp()
+  {
+    var instance = Environment.GetEnvironmentVariable("AGENTIC_ROUTER_LIVE_SEARXNG");
+    if (string.IsNullOrWhiteSpace(instance)) Assert.Inconclusive("Set the local SearXNG instance URL to run a live GitHub search.");
+    return VerifyAsync("claude-code", false, webSearch: true, liveSearchInstance: instance);
+  }
+
+  [TestMethod]
+  [DataRow("codex")]
+  [DataRow("claude-code")]
+  [DataRow("opencode")]
+  [DataRow("qwen-code")]
+  [DoNotParallelize]
+  [Timeout(120_000, CooperativeCancellation = true)]
   public Task InstalledHarnessAppliesHostContextWithoutPerformanceOptions(string harness) =>
     VerifyAsync(harness, false, contextOnly: true);
 
@@ -113,15 +133,17 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
   [Timeout(120_000, CooperativeCancellation = true)]
   public Task InstalledCodexPatchRejectsMoveDestinationEscape() => VerifyAsync("codex", true, moveOutside: true);
 
-  private async Task VerifyAsync(string harness, bool patch, bool outside = false, bool ask = false, bool moveOutside = false, bool reads = false, bool disconnect = false, bool json = false, bool jsonError = false, string? contentType = null, int? draft = null, bool nativeMutation = false, bool disableThinking = false, bool contextOnly = false)
+  private async Task VerifyAsync(string harness, bool patch, bool outside = false, bool ask = false, bool moveOutside = false, bool reads = false, bool disconnect = false, bool json = false, bool jsonError = false, string? contentType = null, int? draft = null, bool nativeMutation = false, bool disableThinking = false, bool contextOnly = false, bool webSearch = false, string? liveSearchInstance = null)
   {
     if (Environment.GetEnvironmentVariable("AGENTIC_ROUTER_INSTALLED_HARNESS_E2E") != "1")
       Assert.Inconclusive("Opt in with real executable overrides; provider remains deterministic and local.");
-    await using var environment = await TestEnvironment.StartAsync();
+    var managedSearch = liveSearchInstance == "managed";
+    await using var environment = await TestEnvironment.StartAsync(managedSearxng: managedSearch);
     await File.WriteAllTextAsync(Path.Combine(environment.WorkspaceDirectory, "fixture-baseline.txt"),
       "Baseline for the isolated harness integration workspace.\n");
     environment.FakeOllama.InstalledHarnessProbe = true;
-    environment.FakeOllama.InstalledNativeCompatibilityProbe = draft is not null || disableThinking || contextOnly;
+    environment.FakeOllama.InstalledNativeCompatibilityProbe = draft is not null || disableThinking || contextOnly || webSearch;
+    environment.FakeOllama.InstalledHostSearchProbe = webSearch;
     if (disableThinking || contextOnly) await File.WriteAllTextAsync(Path.Combine(environment.WorkspaceDirectory, "initial.txt"), "NATIVE_COMPATIBILITY_READ_OK");
     environment.FakeOllama.InstalledNativeReadPath = Path.Combine(environment.WorkspaceDirectory, nativeMutation ? "crlf-probe.txt" : "initial.txt");
     byte[]? originalBytes = null;
@@ -170,6 +192,23 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       Assert.IsFalse(version.Contains("fake", StringComparison.OrdinalIgnoreCase));
       TestContext.WriteLine($"{harness}: {version}");
       await Page.GotoAsync(environment.BaseUri.ToString());
+      if (webSearch)
+      {
+        await Page.Locator("#open-settings").ClickAsync();
+        await Page.Locator("[data-settings-target=providers]").ClickAsync();
+        var config = Page.Locator("section[data-provider=searxng]");
+        if (!managedSearch)
+        {
+          await config.Locator("[data-instance]").FillAsync(liveSearchInstance ?? environment.FakeCloud.BaseUrl + "/searxng");
+          await config.Locator("[data-load]").ClickAsync();
+        }
+        string[] engines = liveSearchInstance is null ? ["github", "wikipedia"] : ["github"];
+        foreach (var engine in engines)
+          await config.Locator($"[data-engines] input[value='{engine}']").CheckAsync();
+        await Page.Locator("#save-settings").ClickAsync();
+        await Expect(config.Locator("[data-source-note]")).ToContainTextAsync("usa o SearXNG");
+        await Page.Locator("#close-settings").ClickAsync();
+      }
       await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
       using (var initialized = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision",
         new { workspaceId = await Page.EvaluateAsync<string>("activeWorkspaceProfile().id"), windowId = Guid.NewGuid().ToString("N"), choice = "initialize" }))
@@ -191,6 +230,7 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       else if (contextOnly) await Page.Locator("#thinking-selector").SelectOptionAsync("low");
       await Page.Locator("#message-input").FillAsync(patch
         ? "Replace OLD_VALUE with NEW_VALUE in crlf-probe.txt using apply_patch, preserve other bytes, then respond INSTALLED_HARNESS_OK."
+        : webSearch ? "Search the web for the fixture using the Host tool, then respond INSTALLED_HARNESS_OK."
         : reads ? "Inspect index.html using the Host read-only tools, then respond INSTALLED_HARNESS_OK. Do not modify files."
         : "Without tools or changes, respond INSTALLED_HARNESS_OK.");
       var stream = await Page.RunAndWaitForResponseAsync(() => Page.Locator("#send-button").ClickAsync(),
@@ -223,6 +263,30 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       var review = JsonNode.Parse(await environment.HttpClient.GetStringAsync($"api/execution-sessions/{id}/review"))!;
       if (!outside && !moveOutside) Assert.IsTrue(review["summary"]!["state"]!.GetValue<string>().StartsWith("completed", StringComparison.Ordinal));
       Assert.IsNotEmpty(environment.FakeOllama.InstalledHarnessRequests);
+      if (webSearch)
+      {
+        Assert.IsFalse(environment.FakeCloud.Requests.Any(request => request.Path == "/ollama/api/web_search"));
+        if (liveSearchInstance is null)
+        {
+          var search = environment.FakeCloud.Requests.Single(request => request.Path == "/searxng/search");
+          var fields = System.Web.HttpUtility.ParseQueryString(search.Body);
+          Assert.AreEqual("github,wikipedia", fields["engines"]);
+          Assert.AreEqual("json", fields["format"]);
+          Assert.AreEqual("searxng", fields["q"]);
+          Assert.IsNull(search.Authorization);
+        }
+        StringAssert.Contains(await stream.TextAsync(), "https://github.com/searxng/searxng");
+        await Expect(Page.Locator("#web-toggle")).ToHaveAttributeAsync("data-source", "host-mediated");
+        foreach (var inference in environment.FakeOllama.InstalledHarnessRequests)
+        {
+          if (!inference.TryGetProperty("tools", out var offered)) continue;
+          foreach (var item in offered.EnumerateArray())
+          {
+            var name = item.GetProperty("function").GetProperty("name").GetString()!;
+            Assert.IsFalse(name is "WebSearch" or "websearch" or "web_search", $"Native search offered: {name}");
+          }
+        }
+      }
       if (contextOnly)
       {
         foreach (var request in environment.FakeOllama.InstalledHarnessRequests)
@@ -291,10 +355,9 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
         }
         var last = environment.FakeOllama.InstalledHarnessRequests.Last();
         foreach (var callId in new[] { "call_read_probe_1", "call_read_probe_2", "call_read_probe_3", "call_read_probe_4" })
-          Assert.IsTrue(last.GetProperty("input").EnumerateArray().Any(item =>
-            item.TryGetProperty("type", out var type) && type.GetString() == "function_call_output"
-            && item.GetProperty("call_id").GetString() == callId
-            && item.GetProperty("output").ToString().Contains("succeeded", StringComparison.Ordinal)));
+          Assert.IsTrue(last.GetProperty("messages").EnumerateArray().Any(item =>
+            item.GetProperty("role").GetString() == "tool" && item.GetProperty("tool_call_id").GetString() == callId
+            && item.GetProperty("content").ToString().Contains("succeeded", StringComparison.Ordinal)));
         Assert.IsEmpty(review["files"]!.AsArray());
         Assert.AreEqual("<!doctype html><script>" + new string('x', 40_000) + "</script>",
           await File.ReadAllTextAsync(Path.Combine(environment.WorkspaceDirectory, "index.html")));
@@ -308,20 +371,18 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
         foreach (var request in environment.FakeOllama.InstalledHarnessRequests)
         {
           var tool = request.GetProperty("tools").EnumerateArray().Single(item =>
-            item.TryGetProperty("name", out var name) && name.GetString() == "apply_patch");
+            item.GetProperty("function").GetProperty("name").GetString() == "apply_patch");
           Assert.AreEqual("function", tool.GetProperty("type").GetString());
         }
         Assert.IsTrue(environment.FakeOllama.InstalledHarnessRequests.Skip(1).Any(request =>
-          request.GetProperty("input").EnumerateArray().Any(item =>
-            item.TryGetProperty("type", out var type) && type.GetString() == "function_call_output"
-            && item.GetProperty("call_id").GetString() == "call_patch_probe")));
+          request.GetProperty("messages").EnumerateArray().Any(item =>
+            item.GetProperty("role").GetString() == "tool" && item.GetProperty("tool_call_id").GetString() == "call_patch_probe")));
         if (moveOutside) Assert.IsFalse(File.Exists(Path.Combine(Path.GetDirectoryName(environment.WorkspaceDirectory)!, "escaped-move.txt")));
         if (outside || moveOutside)
           Assert.IsTrue(environment.FakeOllama.InstalledHarnessRequests.Skip(1).Any(request =>
-            request.GetProperty("input").EnumerateArray().Any(item =>
-              item.TryGetProperty("type", out var type) && type.GetString() == "function_call_output"
-              && item.GetProperty("call_id").GetString() == "call_patch_probe"
-              && item.GetProperty("output").ToString().Contains("rejected", StringComparison.OrdinalIgnoreCase))));
+            request.GetProperty("messages").EnumerateArray().Any(item =>
+              item.GetProperty("role").GetString() == "tool" && item.GetProperty("tool_call_id").GetString() == "call_patch_probe"
+              && item.GetProperty("content").ToString().Contains("rejected", StringComparison.OrdinalIgnoreCase))));
       }
       foreach (var request in environment.FakeOllama.InstalledHarnessRequests)
       {

@@ -72,7 +72,7 @@ async function consumeEventStream(stream, assistant, options = {}) {
     assistant.selectedModel = streamEvent.selectedModel
       ?? assistant.selectedModel;
     if (!historical) timeline.push({ ...streamEvent, toolWindow: undefined });
-    receiveToolWindowEvent(streamEvent, historical);
+    await receiveToolWindowEvent(streamEvent, historical);
     const observedOutputTokens = assistant.lastObservedOutputTokens ?? 0;
     if (isMeaningfulRequestActivity(streamEvent, observedOutputTokens)) {
       assistant.lastHostActivityAt = Date.parse(streamEvent.timestamp)

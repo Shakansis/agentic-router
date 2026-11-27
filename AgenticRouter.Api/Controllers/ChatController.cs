@@ -1030,7 +1030,8 @@ public sealed class ChatController : ControllerBase
           ExecutionStrategy: supervision.RequestedStrategy,
           Thinking: request.Thinking,
           Specialist: request.Specialist,
-          ToolWindow: request.ToolWindow
+          ToolWindow: request.ToolWindow,
+          BackgroundBrowser: request.BackgroundBrowser
         ),
         cancellationToken
       );

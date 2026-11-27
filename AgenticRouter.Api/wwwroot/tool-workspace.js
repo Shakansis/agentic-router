@@ -169,10 +169,25 @@ function toolWindowContextMatches(left, right) {
     && left.document === right.document;
 }
 
-function receiveToolWindowEvent(event, historical) {
+async function receiveToolWindowEvent(event, historical) {
   const output = event.toolWindow;
   if (!output || historical) return;
-  if (output.browser) { receiveAgentBrowserView(output.browser); return; }
+  if (output.browser) {
+    if ((event.type === "browser.ready" || event.type === "browser.show-requested") && !agentBrowser.view) {
+      const generation = agentBrowser.generation;
+      const owner = state.browserSessionId;
+      try {
+        const view = await fetchJson(`/api/agent-browser/${encodeURIComponent(output.browser.id)}?browserSessionId=${encodeURIComponent(owner)}`);
+        if (generation !== agentBrowser.generation || owner !== state.browserSessionId) return;
+        agentBrowser.owner = owner;
+        agentBrowser.view = view;
+      } catch { return; } // A closed session or another window's run cannot attach this viewer.
+    }
+    if (agentBrowser.view?.id !== output.browser.id) return;
+    receiveAgentBrowserView(output.browser);
+    if (event.type === "browser.show-requested") openToolWorkspaceTab("agent-browser");
+    return;
+  }
   if (output.target === "agent-browser") return;
   const panel = document.getElementById("story-tool-output");
   if (event.type === "tool-window.delta") {

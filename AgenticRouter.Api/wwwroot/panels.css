@@ -2749,6 +2749,63 @@ textarea[readonly] {
   border-top: 1px solid var(--border);
 }
 
+.web-search-panel {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  padding: clamp(14px, 3vw, 22px);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+}
+.web-search-panel [hidden] { display: none !important; }
+.web-search-panel header, .web-search-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
+}
+.web-search-panel header { justify-content: space-between; }
+.web-search-panel h3, .web-search-panel h4, .web-search-panel p { margin: 0; }
+.web-search-panel h3 { font-size: 1.15rem; }
+.web-search-panel h4 { font-size: .95rem; }
+.web-runtime-state { color: var(--muted); font-size: .82rem; }
+.web-runtime-state.online { color: var(--success); }
+.web-runtime-state.online::before { content: "●"; margin-right: 6px; font-size: .68em; }
+.web-search-intro, .web-search-source { line-height: 1.5; }
+.web-search-intro { color: var(--muted); max-width: 68ch; }
+.web-search-source { border-left: 3px solid var(--accent); padding-left: 10px; font-size: .86rem; }
+.web-search-picker, .web-search-connection { display: grid; gap: 8px; }
+.web-search-picker { margin-top: 3px; }
+.web-search-panel [data-filter], .web-search-connection :is(input,select) {
+  width: 100%; min-width: 0; padding: 8px 10px; color: var(--text);
+  background: var(--bg); border: 1px solid var(--border-strong); border-radius: 6px;
+}
+.web-search-panel [data-engines] {
+  display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 155px),1fr));
+  gap: 6px; max-height: 250px; overflow-y: auto;
+}
+.web-search-panel [data-engines] label {
+  display: flex; align-items: center; gap: 9px; padding: 7px 10px; min-height: 42px;
+  cursor: pointer; border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
+}
+.web-search-panel [data-engines] label:has(:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.web-search-panel [data-engines] input { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); flex: none; }
+.web-search-panel [data-engines] span { overflow-wrap: anywhere; }
+.web-search-panel [data-engines] small { display: block; color: var(--muted); font-size: .74rem; }
+.web-text-button { justify-self: start; padding: 4px 0; color: var(--accent-hover); border: 0; background: transparent; }
+.web-text-button:hover { text-decoration: underline; }
+.web-search-selection { font-size: .85rem; }
+.web-search-selection [data-chips] { margin-top: 3px; overflow-wrap: anywhere; max-height: 6em; overflow: auto; color: var(--muted); }
+.web-search-panel [data-feedback]:empty, .web-search-selection [data-chips]:empty { display: none; }
+.web-search-panel details { border-top: 1px solid var(--border); padding-top: 10px; color: var(--muted); font-size: .86rem; }
+.web-search-panel summary { cursor: pointer; }
+.web-search-connection { margin-top: 10px; }
+.web-search-connection label { display: grid; gap: 4px; }
+.web-search-panel [data-test-result] { overflow-wrap: anywhere; }
+.web-search-panel [data-test-result] p { white-space: pre-wrap; }
+.web-search-panel [data-test-result] a { display: block; }
+.web-search-connection button, .web-search-panel [data-setup] { justify-self: start; }
+.web-search-panel button:disabled { opacity: .55; }
+
 .ollama-web-search-settings {
   display: grid;
   gap: 12px;

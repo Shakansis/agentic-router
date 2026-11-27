@@ -821,6 +821,7 @@ async Task RunTurnAsync(
         {
           model,
           fixture = "codex interrupted reasoning fixture",
+          instructions = "AR_INFERENCE_FIXTURE\n{\"fixture\":\"codex interrupted reasoning fixture\",\"call\":0}",
           stream = false,
           input = new object[]
           {

@@ -586,11 +586,14 @@ public sealed class CloudImageApprovalStore : ICloudImageApprovalStore
 public sealed record WebSearchResult(
   string Title,
   string Url,
-  string Content
+  string Content,
+  string? Engine = null,
+  IReadOnlyList<string>? Engines = null
 );
 
 public sealed record WebSearchResponse(
-  IReadOnlyList<WebSearchResult> Results
+  IReadOnlyList<WebSearchResult> Results,
+  [property: System.Text.Json.Serialization.JsonPropertyName("unresponsive_engines")] IReadOnlyList<JsonElement>? UnresponsiveEngines = null
 );
 
 public sealed record WebSearchContext(
@@ -599,7 +602,7 @@ public sealed record WebSearchContext(
   ProviderActivityMetadata Activity
 );
 
-public interface IOllamaWebSearchService
+public interface IHostWebSearchService
 {
   Task<bool> IsAvailableAsync(
     CancellationToken cancellationToken
@@ -608,11 +611,12 @@ public interface IOllamaWebSearchService
   Task<WebSearchContext> SearchAsync(
     string query,
     ProviderCallContext usageContext,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    WebSearchSettings? testSelection = null
   );
 }
 
-public sealed class OllamaWebSearchService : IOllamaWebSearchService
+public sealed class HostWebSearchService : IHostWebSearchService
 {
   public const string SecretProviderId = "ollama-web-search";
   private const int MaximumResponseBytes = 1_048_576;
@@ -623,12 +627,14 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
   private readonly ISettingsStore _settingsStore;
   private readonly IUsageRecorder _usageRecorder;
   private readonly Uri _baseUri;
+  private readonly SearxngClient _searxng;
 
-  public OllamaWebSearchService(
+  public HostWebSearchService(
     IHttpClientFactory httpClientFactory,
     IProtectedSecretStore secretStore,
     ISettingsStore settingsStore,
     IUsageRecorder usageRecorder,
+    SearxngClient searxng,
     IConfiguration configuration
   )
   {
@@ -636,6 +642,7 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
     _secretStore = secretStore;
     _settingsStore = settingsStore;
     _usageRecorder = usageRecorder;
+    _searxng = searxng;
     _baseUri = new Uri(
       configuration["AgenticRouter:Providers:OllamaWebSearchBaseUrl"]
         ?? "https://ollama.com/",
@@ -651,7 +658,7 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
       cancellationToken
     );
 
-    return settings.WebSearch.OllamaEnabled
+    return settings.WebSearch.SearxngBaseUrl.Length > 0 || settings.WebSearch.OllamaEnabled
       && await _secretStore.ExistsAsync(
         SecretProviderId,
         settings.WebSearch.OllamaSecretReference,
@@ -662,13 +669,32 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
   public async Task<WebSearchContext> SearchAsync(
     string query,
     ProviderCallContext usageContext,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    WebSearchSettings? testSelection = null
   )
   {
     var settings = await _settingsStore.GetAsync(
       cancellationToken
     );
-    var apiKey = settings.WebSearch.OllamaEnabled
+    if (testSelection is not null)
+    {
+      if (string.IsNullOrWhiteSpace(testSelection.SearxngBaseUrl) || testSelection.SearxngEngines.Length == 0)
+        throw new CapabilityException("web-search-test-selection-required", "web-search", "Selecione pelo menos um buscador.",
+          "The test requires an explicit SearXNG selection.", SearxngClient.ProviderId, null);
+      settings = settings with { WebSearch = testSelection };
+    }
+    var local = settings.WebSearch.SearxngBaseUrl.Length > 0;
+    if (settings.WebSearch.SearxngBaseUrl == ManagedSearxng.Instance)
+      settings = settings with
+      {
+        WebSearch = settings.WebSearch with
+        {
+          SearxngBaseUrl = await _searxng.ResolveAsync(ManagedSearxng.Instance, cancellationToken)
+        }
+      };
+    var provider = local ? SearxngClient.ProviderId : SecretProviderId;
+    var displayName = local ? "SearXNG" : "Ollama Web Search";
+    var apiKey = !local && settings.WebSearch.OllamaEnabled
       ? await _secretStore.GetAsync(
         SecretProviderId,
         settings.WebSearch.OllamaSecretReference,
@@ -676,7 +702,7 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
       )
       : null;
 
-    if (string.IsNullOrWhiteSpace(
+    if (!local && string.IsNullOrWhiteSpace(
       apiKey
     ))
     {
@@ -702,7 +728,7 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
         "web-search",
         "The web search query must contain between 1 and 1,000 characters.",
         $"The query length was {boundedQuery.Length}.",
-        SecretProviderId,
+        provider,
         null
       );
     }
@@ -716,45 +742,50 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
         settings.WebSearch.TimeoutSeconds
       )
     );
-    using var request = new HttpRequestMessage(
-      HttpMethod.Post,
-      new Uri(
-        _baseUri,
-        "api/web_search"
-      )
-    );
-    request.Headers.Authorization = new AuthenticationHeaderValue(
-      "Bearer",
-      apiKey
-    );
-    request.Content = JsonContent.Create(
-      new
+    using var request = local
+      ? SearxngClient.CreateSearchRequest(settings.WebSearch, boundedQuery)
+      : new HttpRequestMessage(HttpMethod.Post, new Uri(_baseUri, "api/web_search"))
       {
-        query = boundedQuery,
-        max_results = settings.WebSearch.MaxResults
-      }
-    );
-
+        Headers = { Authorization = new AuthenticationHeaderValue("Bearer", apiKey) },
+        Content = JsonContent.Create(new { query = boundedQuery, max_results = settings.WebSearch.MaxResults })
+      };
+    int? httpStatus = null;
+    var sentQueries = 0;
     try
     {
-      using var response = await _httpClientFactory.CreateClient().SendAsync(
+      if (local)
+      {
+        // SearXNG falls back to its defaults if all requested engines disappeared.
+        var engines = await _searxng.ListEnginesAsync(settings.WebSearch.SearxngBaseUrl, timeout.Token);
+        if (settings.WebSearch.SearxngEngines.Except(engines, StringComparer.Ordinal).Any())
+          throw new CapabilityException("searxng-engine-unavailable", "web-search",
+            "A selected SearXNG engine is no longer available. Reload the engine list in Settings.",
+            "The instance catalog differs from the saved selection.", provider, null, 400);
+      }
+      sentQueries = 1;
+      using var response = await _httpClientFactory.CreateClient(local ? SearxngClient.ProviderId : string.Empty).SendAsync(
         request,
         HttpCompletionOption.ResponseHeadersRead,
         timeout.Token
       );
+      httpStatus = (int)response.StatusCode;
 
       if (!response.IsSuccessStatusCode)
       {
+        var (code, message) = response.StatusCode switch
+        {
+          System.Net.HttpStatusCode.Unauthorized => ("web-search-authentication-failed", $"{displayName} rejected the configured API key."),
+          System.Net.HttpStatusCode.PaymentRequired => ("web-search-payment-required", $"{displayName} requires payment for the configured account."),
+          System.Net.HttpStatusCode.Forbidden => ("web-search-access-denied", local ? "SearXNG denied the request. Enable json in search.formats." : "Ollama Web Search denied access with the configured API key."),
+          System.Net.HttpStatusCode.TooManyRequests => ("quota-exhausted", $"{displayName} quota is exhausted."),
+          _ => ("web-search-unavailable", $"{displayName} is unavailable.")
+        };
         throw new CapabilityException(
-          response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
-            ? "quota-exhausted"
-            : "web-search-unavailable",
+          code,
           "web-search",
-          response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
-            ? "Ollama Web Search quota is exhausted."
-            : "Ollama Web Search is unavailable.",
+          $"{message} (HTTP {(int)response.StatusCode})",
           $"The search endpoint returned HTTP {(int)response.StatusCode}.",
-          SecretProviderId,
+          provider,
           null,
           (int)response.StatusCode,
           response.StatusCode == System.Net.HttpStatusCode.TooManyRequests
@@ -762,10 +793,21 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
         );
       }
 
-      var payload = await ReadBoundedResponseAsync(
+      var payload = await ReadBoundedResponseAsync<WebSearchResponse>(
         response,
         timeout.Token
       );
+      if (payload.Results is null || payload.Results.Any(result => result is null))
+        throw new JsonException("Missing or invalid web search results.");
+      if (local && payload.Results.Any(result =>
+        result.Engine is not null && !settings.WebSearch.SearxngEngines.Contains(result.Engine)
+        || result.Engines?.Except(settings.WebSearch.SearxngEngines, StringComparer.Ordinal).Any() == true))
+        throw new CapabilityException("searxng-engine-selection-ignored", "web-search",
+          "SearXNG returned results from an unselected engine. Check the instance's category preference lock.",
+          "Result attribution differs from the requested engines.", provider, null, 400);
+      if (local && payload.Results.Count == 0 && payload.UnresponsiveEngines is { Count: > 0 })
+        throw new CapabilityException("web-search-engines-unavailable", "web-search", "The selected SearXNG engines returned errors.",
+          "Inspect the engines on the local instance.", provider, null, 503, true);
       var results = payload.Results.Take(
         settings.WebSearch.MaxResults
       ).ToArray();
@@ -801,7 +843,7 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
             "web-search",
             "A web search result contained an unsafe citation URL.",
             $"Citation {index + 1} did not use an absolute HTTPS URL.",
-            SecretProviderId,
+            provider,
             null
           );
         }
@@ -828,12 +870,12 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
       }
 
       var activity = new ProviderActivityMetadata(
-        SearchQueryCount: 1,
+        SearchQueryCount: sentQueries,
         CitationCount: citations.Count,
         Accuracy: UsageAccuracy.Exact
       );
       await RecordAsync(
-        usageContext,
+        provider, usageContext,
         stopwatch.ElapsedMilliseconds,
         UsageStatuses.Success,
         activity,
@@ -851,21 +893,21 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
     )
     {
       await RecordAsync(
-        usageContext,
+        provider, usageContext,
         stopwatch.ElapsedMilliseconds,
         UsageStatuses.Failure,
         new ProviderActivityMetadata(
-          SearchQueryCount: 1,
+          SearchQueryCount: sentQueries,
           Accuracy: UsageAccuracy.Exact
         ),
-        CancellationToken.None
+        CancellationToken.None, "web-search-timeout", httpStatus
       );
       throw new CapabilityException(
         "web-search-timeout",
         "web-search",
-        "Ollama Web Search timed out.",
+        $"{displayName} timed out.",
         $"The bounded search exceeded {settings.WebSearch.TimeoutSeconds} seconds.",
-        SecretProviderId,
+        provider,
         null,
         408,
         true,
@@ -877,49 +919,49 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
     )
     {
       await RecordAsync(
-        usageContext,
+        provider, usageContext,
         stopwatch.ElapsedMilliseconds,
         UsageStatuses.Cancellation,
         new ProviderActivityMetadata(
-          SearchQueryCount: 1,
+          SearchQueryCount: sentQueries,
           Accuracy: UsageAccuracy.Exact
         ),
         CancellationToken.None
       );
       throw;
     }
-    catch (CapabilityException)
+    catch (CapabilityException exception)
     {
       await RecordAsync(
-        usageContext,
+        provider, usageContext,
         stopwatch.ElapsedMilliseconds,
         UsageStatuses.Failure,
         new ProviderActivityMetadata(
-          SearchQueryCount: 1,
+          SearchQueryCount: sentQueries,
           Accuracy: UsageAccuracy.Exact
         ),
-        CancellationToken.None
+        CancellationToken.None, exception.Code, httpStatus
       );
       throw;
     }
     catch (JsonException exception)
     {
       await RecordAsync(
-        usageContext,
+        provider, usageContext,
         stopwatch.ElapsedMilliseconds,
         UsageStatuses.Failure,
         new ProviderActivityMetadata(
-          SearchQueryCount: 1,
+          SearchQueryCount: sentQueries,
           Accuracy: UsageAccuracy.Exact
         ),
-        CancellationToken.None
+        CancellationToken.None, "web-search-contract-invalid", httpStatus
       );
       throw new CapabilityException(
         "web-search-contract-invalid",
         "web-search",
-        "Ollama Web Search returned an invalid response.",
+        $"{displayName} returned an invalid response.",
         "The bounded search response did not match the expected JSON contract.",
-        SecretProviderId,
+        provider,
         null,
         502,
         false,
@@ -929,21 +971,21 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
     catch (HttpRequestException exception)
     {
       await RecordAsync(
-        usageContext,
+        provider, usageContext,
         stopwatch.ElapsedMilliseconds,
         UsageStatuses.Failure,
         new ProviderActivityMetadata(
-          SearchQueryCount: 1,
+          SearchQueryCount: sentQueries,
           Accuracy: UsageAccuracy.Exact
         ),
-        CancellationToken.None
+        CancellationToken.None, "web-search-unavailable", httpStatus
       );
       throw new CapabilityException(
         "web-search-unavailable",
         "web-search",
-        "Ollama Web Search is unavailable.",
+        $"{displayName} is unavailable.",
         "The read-only search endpoint could not be reached.",
-        SecretProviderId,
+        provider,
         null,
         null,
         true,
@@ -953,11 +995,13 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
   }
 
   private Task RecordAsync(
-    ProviderCallContext context,
+    string provider, ProviderCallContext context,
     long durationMilliseconds,
     string status,
     ProviderActivityMetadata activity,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    string? errorCode = null,
+    int? httpStatus = null
   )
   {
     return _usageRecorder.RecordAsync(
@@ -966,20 +1010,23 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
         {
           RequestPurpose = "application-web-search"
         },
-        SecretProviderId,
+        provider,
         "web-search",
         durationMilliseconds,
         status,
         null,
         0,
         0,
-        Activity: activity
+        ErrorCode: errorCode,
+        HttpStatus: httpStatus,
+        Activity: activity,
+        ErrorStage: errorCode is null ? null : "web-search"
       ),
       cancellationToken
     );
   }
 
-  private static async Task<WebSearchResponse> ReadBoundedResponseAsync(
+  internal static async Task<T> ReadBoundedResponseAsync<T>(
     HttpResponseMessage response,
     CancellationToken cancellationToken
   )
@@ -1024,7 +1071,7 @@ public sealed class OllamaWebSearchService : IOllamaWebSearchService
     }
 
     buffer.Position = 0;
-    return await JsonSerializer.DeserializeAsync<WebSearchResponse>(
+    return await JsonSerializer.DeserializeAsync<T>(
       buffer,
       new JsonSerializerOptions(
         JsonSerializerDefaults.Web

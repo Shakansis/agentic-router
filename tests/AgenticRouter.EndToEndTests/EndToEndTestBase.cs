@@ -486,7 +486,8 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
         "read_file",
         "read_files",
         "get_file_info",
-        "search_text"
+        "search_text",
+        "browser_action"
       },
       firstRequest.AvailableTools.ToArray()
     );

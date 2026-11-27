@@ -563,6 +563,8 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
     yaml.AppendLine(
       "web_search:"
     );
+    Scalar(yaml, 1, "searxng_base_url", settings.WebSearch.SearxngBaseUrl);
+    Scalar(yaml, 1, "searxng_engines", string.Join(",", settings.WebSearch.SearxngEngines));
     Scalar(
       yaml,
       1,
@@ -1630,7 +1632,9 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
     {
       "ollama_enabled",
       "max_results",
-      "timeout_seconds"
+      "timeout_seconds",
+      "searxng_base_url",
+      "searxng_engines"
     };
     ValidateKeys(
       section,
@@ -1650,6 +1654,9 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
     {
       WebSearch = current with
       {
+        SearxngBaseUrl = ReadString(section, keys[3], current.SearxngBaseUrl, $"web_search.{keys[3]}", errors),
+        SearxngEngines = ReadString(section, keys[4], string.Join(",", current.SearxngEngines),
+          $"web_search.{keys[4]}", errors).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
         OllamaEnabled = !string.IsNullOrWhiteSpace(
           current.OllamaSecretReference
         ) && requestedEnabled,

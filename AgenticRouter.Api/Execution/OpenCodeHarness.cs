@@ -45,6 +45,7 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
       SupportsNativePermissions: true,
       SupportsSteering: true,
       SupportsNativeWebSearch: true,
+      SupportsHostWebSearch: true,
       SupportsUserInput: true,
       SupportsImages: true
     ),
@@ -190,7 +191,9 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
           : _sessions.GetValueOrDefault(request.SessionId)?.SynchronizedThroughVersion,
         [
           $"Agentic Router common capabilities implemented by OpenCode native tools: {string.Join(", ", HarnessCapabilityProjection.NativeCommonTools(HarnessIds.OpenCode))}.",
-          "OpenCode native websearch/webfetch are enabled for this route. Use them when current public-web evidence materially improves the answer.",
+          hostProfile.UsesHostWebSearch
+            ? "Use the Agentic Router Host tool for web search. OpenCode webfetch can retrieve a known URL."
+            : "OpenCode native websearch/webfetch are enabled for this route.",
           $"Agentic Router common capabilities supplied through the Host bridge: {string.Join(", ", bridgeTools.Select(tool => tool.Name))}.",
           $"Host approval policy: {hostProfile.ApprovalPolicy}."
         ]
@@ -248,6 +251,7 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
           tools = new Dictionary<string, bool>(StringComparer.Ordinal)
           {
             ["bash"] = false,
+            ["websearch"] = !hostProfile.UsesHostWebSearch,
             ["task"] = false
           },
           parts = CreatePromptParts(turnPrompt.Text, request.Images)

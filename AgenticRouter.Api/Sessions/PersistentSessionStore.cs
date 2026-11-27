@@ -8,6 +8,7 @@ namespace AgenticRouter.Api.Sessions;
 
 public interface IPersistentSessionStore
 {
+  string CreationVersion { get; }
   Task<long> CompressAsync(string workspaceId, string sessionId, CancellationToken cancellationToken,
     Action<long, string>? progress = null, Action<HostFileTiming>? completed = null);
   Task<IReadOnlyList<ConversationSessionMetadata>> ReadAllMetadataAsync(
@@ -129,6 +130,8 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
   };
 
   private readonly string _dataDirectory;
+  private string _creationVersion = Guid.NewGuid().ToString("N");
+  public string CreationVersion => Volatile.Read(ref _creationVersion);
   private readonly ILogger<PersistentSessionStore> _logger;
   private readonly SemaphoreSlim _gate = new(
     1,
@@ -493,6 +496,7 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
         directory,
         $".{session.Id}-{Guid.NewGuid():N}.tmp"
       );
+      var newSession = !File.Exists(path) && !File.Exists(path + ".gz");
 
       try
       {
@@ -506,6 +510,8 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
           path,
           true
         );
+        if (newSession)
+          Volatile.Write(ref _creationVersion, Guid.NewGuid().ToString("N"));
         try
         {
           if (File.Exists(path + ".gz")) File.Delete(path + ".gz");

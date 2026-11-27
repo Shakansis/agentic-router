@@ -1016,28 +1016,52 @@ async function clearWorkspace() {
   }
 }
 
+let checkingSessionCreations = false;
+let sessionRefreshSequence = 0;
+
+async function checkSessionCreations() {
+  if (document.hidden || !activeWorkspaceProfile() || checkingSessionCreations
+    || elements.sessionHistory.getAttribute("aria-busy") === "true") return;
+  checkingSessionCreations = true;
+  try {
+    const { version } = await fetchJson("/api/sessions/creation-version");
+    if (version !== state.sessions?.creationVersion || state.sessionsLoadError) {
+      await refreshSessions();
+    }
+  } catch {
+    // Keep the currently displayed list during a disconnect and check again on the next tick.
+  } finally {
+    checkingSessionCreations = false;
+  }
+}
+
 async function refreshSessions() {
-  if (!activeWorkspaceProfile()) {
+  const sequence = ++sessionRefreshSequence;
+  const workspaceId = activeWorkspaceProfile()?.id;
+  if (!workspaceId) {
     state.sessions = null;
     state.projectSessions = [];
     state.sessionsLoadError = null;
+    elements.sessionHistory.setAttribute("aria-busy", "false");
     renderSessionHistory();
     return;
   }
 
   elements.sessionHistory.setAttribute("aria-busy", "true");
   try {
-    const [sessions, projects] = await Promise.all([
-      fetchJson("/api/sessions"),
-      fetchProjectConversations("")
-    ]);
+    // The Host samples the creation version before listing. Read the project index
+    // afterwards so any later creation is covered by the next version check.
+    const sessions = await fetchJson("/api/sessions");
+    const projects = await fetchProjectConversations("");
+    if (sequence !== sessionRefreshSequence || workspaceId !== activeWorkspaceProfile()?.id) return;
     state.sessions = sessions;
     state.projectSessions = projects.results;
     state.sessionsLoadError = null;
   } catch (error) {
+    if (sequence !== sessionRefreshSequence || workspaceId !== activeWorkspaceProfile()?.id) return;
     state.sessionsLoadError = error.message;
   } finally {
-    elements.sessionHistory.setAttribute("aria-busy", "false");
+    if (sequence === sessionRefreshSequence) elements.sessionHistory.setAttribute("aria-busy", "false");
   }
 
   renderSessionHistory();

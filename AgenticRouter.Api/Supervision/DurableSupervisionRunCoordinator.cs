@@ -393,7 +393,8 @@ public sealed class DurableSupervisionRunCoordinator
       initialRuntime,
       inputContext.History,
       request.Images?.ToArray() ?? [],
-      request.ToolWindow
+      request.ToolWindow,
+      request.BackgroundBrowser
     );
     if (!_runs.TryAdd(
       runId,
@@ -920,7 +921,8 @@ public sealed class DurableSupervisionRunCoordinator
         state.Images,
         new DurableExecutionActionJournal(this, state),
         new DurableSupervisionTurnProgressSink(this, state),
-        state.ToolWindow
+        state.ToolWindow,
+        state.BackgroundBrowser
       );
       await foreach (var update in engine.ExecuteAsync(
         input,
@@ -1571,7 +1573,8 @@ public sealed class DurableSupervisionRunCoordinator
       SupervisionRuntimeView runtime,
       IReadOnlyList<ChatMessage> history,
       IReadOnlyList<ChatImageAttachment> images,
-      AgenticRouter.Api.Chat.ToolWindowContext? toolWindow = null
+      AgenticRouter.Api.Chat.ToolWindowContext? toolWindow = null,
+      BackgroundBrowserReference? backgroundBrowser = null
     )
     {
       _checkpoint = checkpoint;
@@ -1581,6 +1584,7 @@ public sealed class DurableSupervisionRunCoordinator
       History = history;
       Images = images;
       ToolWindow = toolWindow;
+      BackgroundBrowser = backgroundBrowser;
     }
 
     public SemaphoreSlim TransitionGate { get; } = new(
@@ -1592,6 +1596,7 @@ public sealed class DurableSupervisionRunCoordinator
 
     public IReadOnlyList<ChatImageAttachment> Images { get; private set; }
     public AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow { get; }
+    public BackgroundBrowserReference? BackgroundBrowser { get; }
 
     public CancellationToken ExecutionToken => _cancellation.Token;
     public Task? Execution { get { lock (_gate) return _execution; } }

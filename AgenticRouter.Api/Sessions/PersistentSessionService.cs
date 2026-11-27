@@ -9,6 +9,7 @@ namespace AgenticRouter.Api.Sessions;
 
 public interface IPersistentSessionService
 {
+  string CreationVersion { get; }
   Task<ConversationSessionRecord> RewindAsync(string sessionId, string turnId, int index,
     SessionSummaryRecord? priorSummary, CancellationToken cancellationToken);
   Task SaveCompletionReportAsync(string workspaceId, string sessionId, string checkId,
@@ -232,6 +233,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
     CancellationToken cancellationToken
   )
   {
+    var creationVersion = CreationVersion;
     var active = await RequireActiveAsync(
       cancellationToken
     );
@@ -279,9 +281,12 @@ public sealed class PersistentSessionService : IPersistentSessionService
       CreateUsage(
         active,
         sessions
-      )
+      ),
+      creationVersion
     );
   }
+
+  public string CreationVersion => _store.CreationVersion;
 
   public async Task<ConversationPersistenceView> CreateAsync(
     string browserSessionId,

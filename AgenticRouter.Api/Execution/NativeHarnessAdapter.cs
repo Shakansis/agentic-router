@@ -22,6 +22,7 @@ public sealed class NativeHarnessAdapter : IAgentHarness
       SupportsNativePermissions: false,
       SupportsSteering: false,
       SupportsNativeWebSearch: false,
+      SupportsHostWebSearch: true,
       SupportsUserInput: true,
       SupportsImages: true
     )

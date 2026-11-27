@@ -15,14 +15,14 @@ public sealed class CapabilitiesController : ControllerBase
   private readonly IOllamaClient _providers;
   private readonly ISettingsStore _settingsStore;
   private readonly IToolNameResolver _toolNames;
-  private readonly IOllamaWebSearchService _webSearch;
+  private readonly IHostWebSearchService _webSearch;
   private readonly IHarnessRegistry _harnesses;
 
   public CapabilitiesController(
     IOllamaClient providers,
     ISettingsStore settingsStore,
     IToolNameResolver toolNames,
-    IOllamaWebSearchService webSearch,
+    IHostWebSearchService webSearch,
     IHarnessRegistry harnesses
   )
   {
@@ -105,26 +105,9 @@ public sealed class CapabilitiesController : ControllerBase
       }
       var harnessNativeWebSearch = selectedHarness?.Definition.Capabilities.SupportsNativeWebSearch
         ?? false;
-      var hostWebSearch = selectedHarness?.Definition.Capabilities.SupportsToolEvents == true
-        && await _webSearch.IsAvailableAsync(cancellationToken);
-      if (harnessNativeWebSearch || hostWebSearch)
-      {
-        capabilities = capabilities with
-        {
-          WebSearch = true,
-          ApplicationWebSearch = capabilities.ApplicationWebSearch || hostWebSearch,
-          Citations = capabilities.Citations || hostWebSearch
-        };
-      }
-      var webSource = capabilities.ProviderNativeWebSearch
-        ? "provider-native"
-        : harnessNativeWebSearch && hostWebSearch
-          ? "host-and-harness-native"
-          : harnessNativeWebSearch
-            ? "harness-native"
-            : capabilities.ApplicationWebSearch
-              ? "host-mediated"
-              : null;
+      capabilities = await WebSearchCapability.ForRouteAsync(capabilities,
+        interactionMode == "execute", selectedHarness?.Definition, _webSearch, cancellationToken);
+      var webSource = WebSearchCapability.Source(capabilities, harnessNativeWebSearch);
       var isFallback = settings.Intentions.Values.Any(
         intent => string.Equals(
           intent.FallbackModel,
@@ -286,15 +269,19 @@ public sealed class CloudImagePrivacyController : ControllerBase
 [Route("api/web-search")]
 public sealed class WebSearchController : ControllerBase
 {
+  public sealed record SearxngSelection(string BaseUrl, string[] Engines);
+  private readonly ManagedSearxng _managed;
   private readonly IProtectedSecretStore _secretStore;
   private readonly ISettingsStore _settingsStore;
 
   public WebSearchController(
     IProtectedSecretStore secretStore,
-    ISettingsStore settingsStore
+    ISettingsStore settingsStore,
+    ManagedSearxng managed
   )
   {
     _secretStore = secretStore;
+    _managed = managed;
     _settingsStore = settingsStore;
   }
 
@@ -306,8 +293,9 @@ public sealed class WebSearchController : ControllerBase
     var settings = await _settingsStore.GetAsync(
       cancellationToken
     );
-    var hasKey = await _secretStore.ExistsAsync(
-      OllamaWebSearchService.SecretProviderId,
+    var local = settings.WebSearch.SearxngBaseUrl.Length > 0;
+    var hasKey = !local && await _secretStore.ExistsAsync(
+      HostWebSearchService.SecretProviderId,
       settings.WebSearch.OllamaSecretReference,
       cancellationToken
     );
@@ -315,20 +303,71 @@ public sealed class WebSearchController : ControllerBase
     return Ok(
       new
       {
-        provider = OllamaWebSearchService.SecretProviderId,
-        displayName = "Ollama Web Search",
-        enabled = settings.WebSearch.OllamaEnabled,
+        provider = local ? SearxngClient.ProviderId : HostWebSearchService.SecretProviderId,
+        displayName = local ? "SearXNG" : "Ollama Web Search",
+        enabled = local || settings.WebSearch.OllamaEnabled,
+        settings.WebSearch.SearxngBaseUrl,
+        settings.WebSearch.SearxngEngines,
+        managedSupported = _managed.Supported,
+        managedInstalled = _managed.Installed,
+        managedRunning = _managed.Running,
         hasKey,
-        state = settings.WebSearch.OllamaEnabled && hasKey
+        state = local || settings.WebSearch.OllamaEnabled && hasKey
           ? "available"
           : "unavailable",
         settings.WebSearch.MaxResults,
         settings.WebSearch.TimeoutSeconds,
-        diagnostic = settings.WebSearch.OllamaEnabled && hasKey
+        diagnostic = local || settings.WebSearch.OllamaEnabled && hasKey
           ? (string?)null
-          : "Configure the separate Ollama Web Search API key to enable application-mediated search for local models."
+          : "Configure local SearXNG or a separate Ollama Web Search key."
       }
     );
+  }
+
+  [HttpGet("searxng/engines")]
+  public async Task<IActionResult> Engines([FromQuery] string baseUrl, [FromServices] SearxngClient client, CancellationToken cancellationToken)
+  {
+    try
+    {
+      return Ok(new { engines = await client.ListEnginesAsync(baseUrl, cancellationToken) });
+    }
+    catch (CapabilityException ex)
+    {
+      return StatusCode(ex.HttpStatus ?? 400, new { code = ex.Code, message = ex.Message });
+    }
+    catch (Exception ex) when (ex is HttpRequestException or System.Text.Json.JsonException
+      || ex is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+    {
+      return StatusCode(502, new { code = "searxng-catalog-unavailable", message = "Could not read the engine catalog from the local SearXNG instance." });
+    }
+  }
+
+  [HttpPost("searxng/setup")]
+  [Consumes("application/json")]
+  public async Task<IActionResult> SetupSearxng([FromBody] System.Text.Json.JsonElement request, CancellationToken cancellationToken)
+  {
+    if (request.ValueKind != System.Text.Json.JsonValueKind.Object) return BadRequest();
+    try { await _managed.InstallAsync(cancellationToken); return await Get(cancellationToken); }
+    catch (CapabilityException ex)
+    { return StatusCode(ex.HttpStatus ?? 503, new { code = ex.Code, message = ex.Message }); }
+  }
+
+  [HttpPut("searxng")]
+  public async Task<IActionResult> ConfigureSearxng(SearxngSelection selection, CancellationToken cancellationToken)
+  {
+    var settings = await _settingsStore.GetAsync(cancellationToken);
+    var saved = await _settingsStore.SaveAsync(settings with
+    {
+      WebSearch = settings.WebSearch with
+      {
+        SearxngBaseUrl = selection.BaseUrl.Trim(),
+        SearxngEngines = selection.Engines.Distinct(StringComparer.Ordinal).ToArray(),
+        OllamaEnabled = false
+      }
+    }, cancellationToken);
+    if (!saved.IsValid)
+      return BadRequest(new { code = "searxng-invalid-settings", message = "Choose a loopback instance and at least one engine.", errors = saved.Errors });
+    return await Get(cancellationToken);
   }
 
   [HttpPut("key")]
@@ -360,7 +399,7 @@ public sealed class WebSearchController : ControllerBase
     try
     {
       newReference = await _secretStore.StoreAsync(
-        OllamaWebSearchService.SecretProviderId,
+        HostWebSearchService.SecretProviderId,
         request.ApiKey,
         cancellationToken
       );
@@ -379,7 +418,7 @@ public sealed class WebSearchController : ControllerBase
       if (!saved.IsValid)
       {
         await _secretStore.DeleteAsync(
-          OllamaWebSearchService.SecretProviderId,
+          HostWebSearchService.SecretProviderId,
           newReference,
           CancellationToken.None
         );
@@ -388,7 +427,7 @@ public sealed class WebSearchController : ControllerBase
           {
             code = "web-search-settings-invalid",
             stage = "web-search-settings",
-            provider = OllamaWebSearchService.SecretProviderId,
+            provider = HostWebSearchService.SecretProviderId,
             model = (string?)null,
             message = "The protected key was not attached because settings are invalid.",
             retryable = false,
@@ -401,7 +440,7 @@ public sealed class WebSearchController : ControllerBase
       }
 
       await _secretStore.DeleteAsync(
-        OllamaWebSearchService.SecretProviderId,
+        HostWebSearchService.SecretProviderId,
         settings.WebSearch.OllamaSecretReference,
         CancellationToken.None
       );
@@ -417,7 +456,7 @@ public sealed class WebSearchController : ControllerBase
       if (newReference is not null)
       {
         await _secretStore.DeleteAsync(
-          OllamaWebSearchService.SecretProviderId,
+          HostWebSearchService.SecretProviderId,
           newReference,
           CancellationToken.None
         );
@@ -474,7 +513,7 @@ public sealed class WebSearchController : ControllerBase
     }
 
     await _secretStore.DeleteAsync(
-      OllamaWebSearchService.SecretProviderId,
+      HostWebSearchService.SecretProviderId,
       settings.WebSearch.OllamaSecretReference,
       cancellationToken
     );
@@ -492,7 +531,7 @@ public sealed class WebSearchController : ControllerBase
     {
       code,
       stage = "web-search-settings",
-      provider = OllamaWebSearchService.SecretProviderId,
+      provider = HostWebSearchService.SecretProviderId,
       model = (string?)null,
       message,
       retryable = false,
