@@ -2101,7 +2101,7 @@ public sealed class OllamaClient : IOllamaClient
     );
   }
 
-  private static string Sanitize(
+  internal static string Sanitize(
     string value
   )
   {

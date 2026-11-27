@@ -233,7 +233,7 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
     _ => node.ToJsonString()
   };
 
-  public async Task ForwardAsync(Stream input, Stream output, Action<byte[], double> observe, Func<double> elapsedMilliseconds, CancellationToken token)
+  public async Task ForwardAsync(Stream input, Stream output, string? mediaType, Action<byte[], double> observe, Func<double> elapsedMilliseconds, CancellationToken token)
   {
     var id = "msg_" + Guid.NewGuid().ToString("N");
     var model = original["model"]?.GetValue<string>() ?? "";
@@ -301,8 +301,16 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
       { ["id"] = id, ["type"] = "message", ["role"] = "assistant", ["model"] = model, ["content"] = new JsonArray(), ["stop_reason"] = null, ["usage"] = Usage() }
     });
     if (streaming && protocol == "/v1/responses") await Emit("response.created", new() { ["response"] = Response("in_progress") });
-    await foreach (var frame in ReadFramesAsync(input, streaming, observe, elapsedMilliseconds, token))
+    var readLines = streaming && !string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase);
+    await foreach (var frame in ReadFramesAsync(input, readLines, observe, elapsedMilliseconds, token))
     {
+      if (streaming && protocol == "/v1/responses" && frame["error"] is JsonValue error && error.TryGetValue<string>(out var detail))
+      {
+        var failed = Response("failed");
+        failed["error"] = new JsonObject { ["code"] = "ollama-provider-error", ["message"] = OllamaClient.Sanitize(detail) };
+        await Emit("response.failed", new() { ["response"] = failed });
+        return;
+      }
       if (frame["error"] is not null) throw new JsonException("Native Ollama inference failed.");
       final = frame;
       var message = frame["message"];

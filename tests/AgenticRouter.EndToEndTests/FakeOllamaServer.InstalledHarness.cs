@@ -32,7 +32,7 @@ internal sealed partial class FakeOllamaServer
     var callNumber = InstalledHarnessRequests.Count;
     if (InstalledCodexJsonErrorProbe)
     {
-      await WriteJsonAsync(context.Response, HttpStatusCode.BadRequest, new { error = "JSON_PROVIDER_FAILURE" }, token);
+      await WriteJsonAsync(context.Response, HttpStatusCode.OK, new { error = "JSON_PROVIDER_FAILURE" }, token);
       return;
     }
     if (InstalledCodexDisconnectProbe && callNumber == 5)

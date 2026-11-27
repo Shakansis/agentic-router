@@ -263,7 +263,7 @@ public sealed class HarnessInferenceObserver(
       await using var input = await response.Content.ReadAsStreamAsync(cancellationToken);
       if (nativeWire is not null && response.IsSuccessStatusCode)
       {
-        await nativeWire.ForwardAsync(input, context.Response.OutputStream, (bytes, receivedAt) =>
+        await nativeWire.ForwardAsync(input, context.Response.OutputStream, responseContentType, (bytes, receivedAt) =>
         {
           observation?.ReadFrame(bytes, receivedAt, nativeWire.Streaming);
           turn.Publish();

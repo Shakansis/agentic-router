@@ -1046,7 +1046,7 @@ public sealed class DurableSupervisionEndToEndTests
   [DataRow(
     "qwen-code",
     "qwen-supervised.txt",
-    "Inspect the workspace and create qwen-supervised.txt through Qwen Code",
+    "Created qwen-supervised.txt and verified the Qwen worker activity.",
     "Create files",
     "List files"
   )]
