@@ -108,6 +108,37 @@ function handleSendStrategyKeyDown(event) {
   items[next].focus();
 }
 
+function updateComposerLock() {
+  let reason = "";
+  if (state.recovery?.safeMode) {
+    reason = "The composer is unavailable in Safe Mode.";
+  } else if (state.conversationTransitioning) {
+    reason = state.pendingConversationAction
+      ? "Choose what to do with the unsaved conversation to continue."
+      : "Wait for the conversation to finish switching.";
+  } else if (state.historyOperationActive) {
+    reason = "Wait while the previous turn is restored for editing.";
+  } else if (state.readOnlyConversation) {
+    reason = state.requestController
+      ? "Another conversation is still running. Return to that conversation, or wait and reopen this one."
+      : "Reopen this conversation to continue writing.";
+  } else if (setupOnboardingBlocksConversation()) {
+    reason = state.setup.coreReady
+      ? "Finish the local setup screen to start writing."
+      : state.setup.ollama.diagnostic
+        || "Install a compatible Ollama model from Local setup to start writing.";
+  }
+
+  elements.messageInput.disabled = Boolean(reason);
+  const notice = reason || (elements.messageInput.readOnly
+    ? "The restored questions can no longer be answered. Close the question panel to continue writing."
+    : "");
+  const label = elements.composerLockReason;
+  if (label.textContent !== notice) label.textContent = notice;
+  label.hidden = !notice;
+  return Boolean(reason);
+}
+
 function updateInteractionControls() {
   const isStreaming = Boolean(state.requestController || storyEditor.controller);
   const disabled = isStreaming
@@ -133,18 +164,11 @@ function updateInteractionControls() {
   elements.approvalPolicy.title = autonomous
     ? "Autonomous supervision approves every action the user could permit; hard Host boundaries remain enforced."
     : "";
-  elements.messageInput.disabled =
-    state.conversationTransitioning
-    || state.historyOperationActive
-    || onboardingBlocked
-    || state.readOnlyConversation;
+  const composerDisabled = updateComposerLock();
   elements.sendButton.disabled =
     Boolean(storyEditor.controller)
     || (toolWorkspace.active === "agent-browser" && !agentBrowser.view)
-    || state.conversationTransitioning
-    || state.historyOperationActive
-    || onboardingBlocked
-    || state.readOnlyConversation;
+    || composerDisabled;
   const executeStrategyAvailable = state.interactionMode === "execute";
   elements.sendStrategyControl.classList.toggle(
     "strategy-visible",
@@ -217,6 +241,20 @@ function harnessDisplayLabel(definition) {
   return definition.displayName;
 }
 
+function harnessAvailabilityTitle({ definition, availability }) {
+  return availability.available
+    ? `${definition.description} Version: ${availability.version ?? "unknown"}.`
+    : availability.message ?? `${harnessDisplayLabel(definition)} is unavailable.`;
+}
+
+function harnessProviderIssue(harness, model) {
+  if (!model || model === "auto" || harness === "auto-model-harness") return null;
+  const definition = state.harnesses.find(item => item.definition.id === harness)?.definition;
+  const provider = providerFromModel(model);
+  if (!definition?.supportedProviders?.length || definition.supportedProviders.includes(provider)) return null;
+  return definition.displayName + " does not support " + providerLabel(provider) + ".";
+}
+
 function renderHarnesses() {
   const statuses = Array.isArray(state.harnesses)
     ? state.harnesses
@@ -231,9 +269,7 @@ function renderHarnesses() {
         ? label
         : `${label} — Unavailable`,
       disabled: !availability.available,
-      title: availability.available
-        ? `${definition.description} Version: ${availability.version ?? "unknown"}.`
-        : availability.message ?? `${label} is unavailable.`
+      title: harnessAvailabilityTitle(status)
     };
   });
   options.unshift({
@@ -267,7 +303,19 @@ function updateHarnessControls() {
   if (automaticOption) {
     automaticOption.disabled = state.interactionMode !== "execute";
   }
+  for (const option of elements.harnessSelector.options) {
+    if (option.value === "auto-model-harness") continue;
+    const status = state.harnesses.find(item => item.definition.id === option.value);
+    if (!status) continue;
+    const issue = state.interactionMode === "execute"
+      ? harnessProviderIssue(option.value, elements.modelSelector.value) : null;
+    option.disabled = !status.availability.available || Boolean(issue);
+    option.textContent = status.definition.displayName
+      + (!status.availability.available ? " — Unavailable" : issue ? " — Incompatible model" : "");
+    option.title = issue ?? harnessAvailabilityTitle(status);
+  }
   elements.harnessSelector.value = state.harness;
+  renderComposerOptions();
 }
 
 async function ensureConversationIdentity() {
@@ -342,6 +390,7 @@ async function requestConversationTransition(action) {
 
   if (hasMeaningfulConversation()) {
     state.pendingConversationAction = action;
+    updateComposerLock();
     elements.newConversationDialog.showModal();
     elements.newConversationEnableHistory.focus();
     return;
@@ -469,6 +518,7 @@ function clearConversationUi() {
   state.savedExecutionReviews = [];
   state.conversationWorkspaceId = null;
   state.conversationVersion++;
+  state.composerContextWindow = null;
   state.readOnlyConversation = false;
   state.history = [];
   state.persistedContext = null;
@@ -561,6 +611,7 @@ async function saveUnsavedConversationAndContinue() {
   const action = state.pendingConversationAction;
   elements.newConversationDialog.close();
   state.pendingConversationAction = null;
+  updateComposerLock();
   try {
     if (
       !action
@@ -581,6 +632,7 @@ async function discardUnsavedConversationAndContinue() {
   const action = state.pendingConversationAction;
   elements.newConversationDialog.close();
   state.pendingConversationAction = null;
+  updateComposerLock();
   try {
     if (action) {
       await action();
@@ -610,8 +662,6 @@ function setConversationTransitioning(isTransitioning) {
         || button.closest(".project-accordion")?.classList.contains("unavailable");
     }
   );
-  elements.messageInput.disabled = isTransitioning;
-  elements.sendButton.disabled = isTransitioning;
   updateInteractionControls();
   updateHarnessControls();
   if (
@@ -1239,7 +1289,7 @@ function handleComposerKeyDown(event) {
 }
 
 function handleComposerClick(event) {
-  if (event.target.closest("button, select, option, label, .message-buffer")) {
+  if (event.target.closest("button, select, option, label, .message-buffer, .composer-options")) {
     return;
   }
 
@@ -1530,12 +1580,17 @@ function scheduleDiagnosticInvestigation() {
 }
 
 function activeHarnessSupportsSteering() {
-  if (state.interactionMode !== "execute") {
-    return false;
-  }
-  const harnessId = state.activeHarness ?? state.harness;
+  const harnessId = activeSteeringHarness();
+  if (harnessId === "active") return true;
   return state.harnesses?.find(item => item.definition.id === harnessId)
     ?.definition?.capabilities?.supportsSteering === true;
+}
+
+function activeSteeringHarness() {
+  if (state.interactionMode === "chat") return "native";
+  if (state.activeAssistant?.supervisionProgress
+    || ["supervised", "autonomous"].includes(state.activeAssistant?.requestedExecutionStrategy)) return "active";
+  return state.activeHarness ?? state.harness;
 }
 
 async function steerBufferedMessage(id) {
@@ -1553,7 +1608,8 @@ async function steerBufferedMessage(id) {
   }
 
   const message = item.message;
-  const harnessId = state.activeHarness ?? state.harness;
+  const harnessId = activeSteeringHarness();
+  const activeHarnessId = state.activeHarness ?? state.harness;
   const assistant = state.activeAssistant;
   const messageId = `steer-${createSessionId()}`;
   state.steeringMessage = true;
@@ -1567,7 +1623,7 @@ async function steerBufferedMessage(id) {
   const steeredMessage = appendSteeredMessage(
     message,
     assistant,
-    harnessId,
+    harnessId === "active" ? activeHarnessId : harnessId,
     sentAt
   );
 
@@ -1603,7 +1659,7 @@ async function steerBufferedMessage(id) {
     } else {
       state.history.push(historyMessage);
     }
-    settleSteeredMessage(steeredMessage, harnessId, true);
+    settleSteeredMessage(steeredMessage, result.harnessId ?? harnessId, true);
     state.messageQueue = state.messageQueue.filter(candidate => candidate.id !== id);
     if (assistant) {
       addActivity(
@@ -1612,7 +1668,7 @@ async function steerBufferedMessage(id) {
           type: "harness.steer.accepted",
           message: t(
             "steer.accepted",
-            { harness: benchmarkHarnessLabel(harnessId) }
+            { harness: benchmarkHarnessLabel(result.harnessId ?? harnessId) }
           ),
           elapsedMilliseconds: elapsedSince(assistant)
         },
@@ -1709,7 +1765,7 @@ function appendSteeredMessage(message, assistant, harnessId, sentAt) {
   content.textContent = message;
   const note = document.createElement("small");
   note.className = "message-attachment-note";
-  note.textContent = `Sending steering to ${benchmarkHarnessLabel(harnessId)}…`;
+  note.textContent = `Waiting for ${benchmarkHarnessLabel(harnessId)} to confirm steering…`;
   content.append(note);
   element.append(timestamp, content);
   elements.messages.append(element);
@@ -1750,6 +1806,7 @@ function settleSteeredMessage(
 function finishAssistantSegmentForSteering(assistant) {
   closeAssistantContent(assistant);
   assistant.sessionHeader.classList.remove("is-live");
+  if (assistant.supervisionStatus) assistant.supervisionStatus.hidden = true;
   cancelAnimationFrame(assistant.clockFrame);
   assistant.progress.hidden = true;
   assistant.runningIndicator.hidden = true;
@@ -1822,6 +1879,13 @@ async function handleComposerSubmit(event) {
   }
 
   if (requestInteractionMode === "execute") {
+    const issue = harnessProviderIssue(state.harness, elements.modelSelector.value);
+    if (issue) {
+      if (queuedMessage) state.messageQueue.unshift(queuedMessage);
+      elements.composerStatus.textContent = issue;
+      renderMessageQueue();
+      return;
+    }
     try {
       if (!await ensureExecuteSnapshotDecision(workspaceId)) return;
     } catch (error) {
@@ -1835,6 +1899,8 @@ async function handleComposerSubmit(event) {
   const selectedModel = autoModelHarness
     ? "auto"
     : elements.modelSelector.value;
+  const contextWindowOverrideTokens = hiddenUserMessage ? null : composerContextWindowTokens(selectedModel);
+  const contextWindowConversationId = state.conversationSessionId;
 
   if (
     !hiddenUserMessage
@@ -1906,19 +1972,7 @@ async function handleComposerSubmit(event) {
       item => !item.hidden && item.content.length <= 8_000
     ).slice(-2)
     : contextHistory;
-  const modelHistory = requestHistory.filter((item, index, messages) => {
-    const failedAssistant = item.role === "assistant" && item.diagnostic?.terminalState === "failed";
-    const failedUserTurn = item.role === "user"
-      && messages[index + 1]?.role === "assistant"
-      && messages[index + 1]?.diagnostic?.terminalState === "failed";
-    return !failedAssistant && !failedUserTurn;
-  }).map(
-    item => ({
-      role: item.role,
-      content: item.content,
-      createdAt: item.createdAt
-    })
-  );
+  const modelHistory = toModelHistory(requestHistory);
   const sentAt = new Date();
   state.history = [
     ...retainedHistory,
@@ -1998,6 +2052,7 @@ async function handleComposerSubmit(event) {
           history: modelHistory,
           interactionMode: requestInteractionMode,
           thinking: elements.thinkingSelector.value || null,
+          contextWindowOverrideTokens,
           specialist: state.specialist,
           harness: state.harness,
           approvalPolicy: state.approvalPolicy,
@@ -2028,7 +2083,8 @@ async function handleComposerSubmit(event) {
     if (!response.ok) {
       rejectedStatus = response.status;
       const failure = await response.json().catch(() => null);
-      throw new Error(failure?.message ?? failure?.title ?? `HTTP ${response.status}`);
+      throw new Error(failure?.message ?? failure?.title
+        ?? (response.status === 413 ? requestTooLargeMessage : `HTTP ${response.status}`));
     }
     if (!response.body) {
       throw new Error(`HTTP ${response.status}`);
@@ -2041,6 +2097,9 @@ async function handleComposerSubmit(event) {
     const outcome = await consumeEventStream(response.body, assistant, {
       cooperative: true, events: reconnectChatEvents(response.body, chatRunId, controller.signal)
     });
+    if (!hiddenUserMessage && outcome.timeline.some(event => event.type === "session-persisted" || event.type === "session-created")) {
+      forgetSubmittedComposerContextWindow(workspaceId, contextWindowConversationId, selectedModel, contextWindowOverrideTokens);
+    }
 
     if (editSnapshot && outcome.terminalState === "failed"
       && !outcome.timeline.some(event => event.type === "session-persisted" || event.type === "session-created")
@@ -2383,7 +2442,7 @@ function closeImageReview() {
   elements.imageReviewMetadata.textContent = "";
 }
 
-function createMessageTimestamp(value) {
+function createMessageTimestamp(value, timeOnly = false) {
   const timestamp = document.createElement("time");
   timestamp.className = "message-timestamp";
   const parsed = value ? new Date(value) : null;
@@ -2397,7 +2456,7 @@ function createMessageTimestamp(value) {
   timestamp.textContent = parsed.toLocaleString(
     window.AgenticRouterI18n.locale,
     {
-      dateStyle: "short",
+      ...(timeOnly ? {} : { dateStyle: "short" }),
       timeStyle: "medium"
     }
   );
@@ -2643,7 +2702,7 @@ function startElapsedClock(assistant) {
     if (timestamp - assistant.lastClockUpdate >= 250) {
       if (
         assistant.supervisionProgress
-        && !["completed", "blocked", "cancelled"].includes(
+        && !["completed", "partial", "blocked", "cancelled"].includes(
           assistant.supervisionProgress.state
         )
       ) {
@@ -2716,6 +2775,9 @@ function renderSupervisionExecutionPlan(assistant, supervision) {
           status: item.status === "active" || item.status === "verifying"
             ? "in-progress"
             : item.status,
+          attemptCount: item.attemptCount,
+          lastDiscrepancy: item.lastDiscrepancy,
+          planSteps: item.planOutline?.split("\n"),
           dependencies: []
         })),
         currentStepId: supervision.workItemId,
@@ -2761,7 +2823,7 @@ function renderSupervisionSessionHeader(assistant, supervision) {
   assistant.sessionHeader.hidden = false;
   assistant.sessionHeader.replaceChildren();
   const stateLabel = document.createElement("strong");
-  stateLabel.textContent = supervision.state;
+  stateLabel.textContent = supervision.state === "awaiting-user" ? "Awaiting user" : supervision.state;
   const route = document.createElement("span");
   const strategy = supervision.executionStrategy === "autonomous"
     ? "Autonomous"
@@ -2769,7 +2831,9 @@ function renderSupervisionSessionHeader(assistant, supervision) {
   route.textContent = supervision.workerModel || supervision.supervisorModel
     ? `Worker: ${supervision.workerModel || "unavailable"} / ${supervision.workerGpu || "Auto"} / ${supervision.workerRuntime || "runtime"} · `
       + `Supervisor: ${supervision.supervisorModel || "unavailable"} / ${supervision.supervisorGpu || "Auto"} / ${supervision.supervisorRuntime || "runtime"} · `
-      + `Harness: ${supervision.harness || "unavailable"} · ${strategy}`
+      + (supervision.supervisorHarness
+        ? `Harnesses: Worker ${supervision.harness} / Supervisor ${supervision.supervisorHarness} · ${strategy}`
+        : `Harness: ${supervision.harness || "unavailable"} · ${strategy}`)
     : `Target: ${supervision.model || "unavailable"} · `
       + `Harness: ${supervision.harness || "unavailable"} · ${strategy}`;
   route.title = [
@@ -2788,7 +2852,7 @@ function renderSupervisionSessionHeader(assistant, supervision) {
     role,
     supervision.totalItems > 0
       ? `${supervision.completedItems}/${supervision.totalItems} items`
-      : "building queue",
+      : supervision.state === "completed" ? "Read-only consultation" : "building queue",
     supervisionPhaseLabel(supervision.phase),
     supervision.approvalPolicy
       ? `approval ${supervision.approvalPolicy}`
@@ -2835,17 +2899,22 @@ function supervisionProgressMessage(streamEvent, supervision) {
     return `Verifying: ${itemTitle}.`;
   }
   if (streamEvent.type === "supervision.work-queued") {
-    return `Plan ready with ${supervision.totalItems} work item(s).`;
+    return `Work queued · ${supervision.totalItems} ${supervision.totalItems === 1 ? "item" : "items"}.`;
   }
   return streamEvent.message ?? "Supervision state updated.";
 }
 
+function supervisionRoleLabel(role) {
+  return { worker: "Worker", supervisor: "Supervisor", host: "Host" }[role] ?? null;
+}
+
 function supervisionProgressSource(streamEvent) {
-  return streamEvent.supervisionProgress.role === "worker"
-    ? "Worker"
-    : streamEvent.type.startsWith("supervision.action-")
-      ? "Host"
-      : "Supervisor";
+  if (streamEvent.type === "supervision.worker-check-in" || streamEvent.type === "supervision.worker-intervention") {
+    return "Supervisor";
+  }
+  const role = streamEvent.supervisionProgress.role;
+  if (role === "worker") return "Worker";
+  return role === "host" || streamEvent.type.startsWith("supervision.action-") ? "Host" : "Supervisor";
 }
 
 function renderSupervisionProgress(assistant, streamEvent) {
@@ -2872,13 +2941,26 @@ function renderSupervisionProgress(assistant, streamEvent) {
     assistant,
     supervision
   );
-  if (streamEvent.message) {
+  if (streamEvent.message && supervisionTimelineEvents.has(streamEvent.type)) {
+    closeAssistantContent(assistant);
     assistant.workActivity.hidden = false;
-    ensureWorkNarrative(
-      assistant,
-      `${supervisionProgressSource(streamEvent)}: ${supervisionProgressMessage(streamEvent, supervision)}`,
-      true
-    );
+    const message = document.createElement("p");
+    message.className = "supervision-update";
+    message.dataset.timelineKind = "supervision-update";
+    message.dataset.supervisionEvent = streamEvent.type;
+    message.append(createSupervisionTimestamp(streamEvent.timestamp),
+      `${supervisionProgressSource(streamEvent)}: ${supervisionProgressMessage(streamEvent, supervision)}`);
+    assistant.workActivity.append(message);
+    if (assistant.supervisionStatus) assistant.supervisionStatus.hidden = true;
+  } else if (streamEvent.type === "supervision.turn-status" && !assistant.replayingHistory) {
+    if (!assistant.supervisionStatus) {
+      assistant.supervisionStatus = document.createElement("p");
+      assistant.supervisionStatus.className = "assistant-work-narrative";
+      assistant.workActivity.before(assistant.supervisionStatus);
+    }
+    assistant.supervisionStatus.hidden = false;
+    assistant.supervisionStatus.textContent =
+      `${supervisionProgressSource(streamEvent)}: ${supervisionProgressMessage(streamEvent, supervision)}`;
   }
   if (streamEvent.slowRequest) {
     renderSlowRequestAlert(
@@ -2887,11 +2969,13 @@ function renderSupervisionProgress(assistant, streamEvent) {
       false
     );
   }
-  const terminal = ["completed", "blocked", "cancelled"].includes(
+  const terminal = ["completed", "partial", "blocked", "cancelled"].includes(
     supervision.state
   );
-  assistant.progress.hidden = terminal;
-  if (!terminal) {
+  const active = !terminal && supervision.state !== "awaiting-user";
+  if (!active && assistant.supervisionStatus) assistant.supervisionStatus.hidden = true;
+  assistant.progress.hidden = !active;
+  if (active) {
     const strategy = supervision.executionStrategy === "autonomous"
       ? "Autonomous"
       : "Supervisor";
@@ -2899,6 +2983,19 @@ function renderSupervisionProgress(assistant, streamEvent) {
       `${strategy} · ${supervisionPhaseLabel(supervision.phase)} · `
       + formatElapsed(elapsedSince(assistant));
   }
+}
+
+const supervisionTimelineEvents = new Set([
+  "supervision.turn-commentary", "supervision.supervisor-started", "supervision.work-queued",
+  "supervision.worker-started", "supervision.worker-recovery-started", "supervision.verification-started", "supervision.work-accepted",
+  "supervision.work-rejected", "supervision.work-deferred", "supervision.work-unresolved",
+  "supervision.retry-started", "supervision.worker-check-in", "supervision.worker-intervention"
+]);
+
+function createSupervisionTimestamp(value) {
+  const time = createMessageTimestamp(value, true);
+  time.className = "supervision-event-time";
+  return time;
 }
 
 function renderModelSelection(assistant, model, origin) {
@@ -2927,7 +3024,7 @@ function flushAssistantReasoning(reasoning, scrollToEnd) {
   }
 }
 
-function appendAssistantReasoning(assistant, delta, contentBlockId = null) {
+function appendAssistantReasoning(assistant, delta, contentBlockId = null, authorRole = null, timestamp = null) {
   if (!delta) {
     return;
   }
@@ -2935,8 +3032,8 @@ function appendAssistantReasoning(assistant, delta, contentBlockId = null) {
   closeAssistantResponse(assistant);
   if (
     assistant.activeReasoning
-    && contentBlockId
-    && assistant.activeReasoning.contentBlockId !== contentBlockId
+    && (assistant.activeReasoning.authorRole !== authorRole
+      || (contentBlockId && assistant.activeReasoning.contentBlockId !== contentBlockId))
   ) {
     closeAssistantReasoning(assistant);
   }
@@ -2952,8 +3049,11 @@ function appendAssistantReasoning(assistant, delta, contentBlockId = null) {
     }
     details.open = !assistant.supervisionProgress && !assistant.replayingHistory;
     const summary = document.createElement("summary");
-    summary.textContent = "Thinking";
-    summary.setAttribute("aria-label", "Reasoning provided by the model");
+    const author = supervisionRoleLabel(authorRole);
+    summary.textContent = author ? `${author} thinking` : "Thinking";
+    if (assistant.supervisionProgress && timestamp) summary.append(createSupervisionTimestamp(timestamp));
+    summary.setAttribute("aria-label", author ? `${author} reasoning` : "Reasoning provided by the model");
+    if (author) details.dataset.authorRole = authorRole;
     const body = document.createElement("div");
     body.className = "assistant-reasoning-body";
     details.append(summary, body);
@@ -2964,6 +3064,7 @@ function appendAssistantReasoning(assistant, delta, contentBlockId = null) {
       body,
       chunks: [],
       contentBlockId,
+      authorRole,
       pendingDeltas: [],
       flushFrame: null
     };
@@ -3004,10 +3105,13 @@ function closeAssistantReasoning(assistant) {
 function ensureAssistantResponse(
   assistant,
   contentBlockId = null,
-  promoteLatest = true
+  promoteLatest = true,
+  authorRole = null,
+  timestamp = null
 ) {
   if (
     assistant.activeResponse
+    && assistant.activeResponse.authorRole === authorRole
     && (
       !contentBlockId
       || assistant.activeResponse.contentBlockId === contentBlockId
@@ -3037,12 +3141,28 @@ function ensureAssistantResponse(
     delete body.dataset.contentBlockId;
   }
   assistant.workActivity.hidden = false;
+  const author = supervisionRoleLabel(authorRole);
+  if (author) {
+    body.dataset.authorRole = authorRole;
+    const label = document.createElement("div");
+    label.className = "assistant-response-author";
+    label.textContent = author;
+    if (assistant.supervisionProgress && timestamp) {
+      const heading = document.createElement("div");
+      heading.className = "supervision-response-heading";
+      heading.append(label, createSupervisionTimestamp(timestamp));
+      assistant.workActivity.append(heading);
+    } else {
+      assistant.workActivity.append(label);
+    }
+  }
   assistant.workActivity.append(body);
   assistant.hasResponse = true;
   assistant.activeResponse = {
     body,
     chunks: [],
-    contentBlockId
+    contentBlockId,
+    authorRole
   };
   return assistant.activeResponse;
 }
@@ -3053,7 +3173,9 @@ function appendAssistantResponse(
   renderedHtml,
   contentBlockId,
   aggregateMarkdown,
-  promoteLatest = true
+  promoteLatest = true,
+  authorRole = null,
+  timestamp = null
 ) {
   if (!delta) {
     return;
@@ -3063,7 +3185,9 @@ function appendAssistantResponse(
   const response = ensureAssistantResponse(
     assistant,
     contentBlockId,
-    promoteLatest
+    promoteLatest,
+    authorRole,
+    timestamp
   );
   response.chunks.push(delta);
   response.body.dataset.deltaCount = String(
@@ -3268,7 +3392,7 @@ function currentActivityTarget(action) {
 
 function currentActivityWorkItem(assistant) {
   const supervision = assistant.supervisionProgress;
-  if (supervision && !["completed", "blocked", "cancelled"].includes(supervision.state)) {
+  if (supervision && !["completed", "partial", "blocked", "cancelled"].includes(supervision.state)) {
     const item = supervision.workItems?.find(
       candidate => candidate.id === supervision.workItemId
     );
@@ -3483,7 +3607,7 @@ function renderCurrentActivity(assistant, streamEvent) {
     setCurrentActivity(assistant, "Awaiting your decision", false);
   } else if (type.startsWith("supervision.")) {
     const supervision = assistant.supervisionProgress;
-    if (supervision && !["completed", "blocked", "cancelled"].includes(supervision.state)) {
+    if (supervision && !["completed", "partial", "blocked", "cancelled"].includes(supervision.state)) {
       setCurrentActivity(assistant, supervisionPhaseLabel(supervision.phase));
     }
   }
@@ -3631,7 +3755,15 @@ function upsertWorkAction(assistant, streamEvent) {
     const preview = document.createElement("pre");
     preview.className = "work-action-preview";
     body.append(path, preview);
-    summary.append(icon, label, link, status);
+    summary.append(icon, label, link);
+    if (assistant.supervisionProgress && streamEvent.timestamp) {
+      const meta = document.createElement("span");
+      meta.className = "supervision-action-meta";
+      meta.append(createSupervisionTimestamp(streamEvent.timestamp), status);
+      summary.append(meta);
+    } else {
+      summary.append(status);
+    }
     details.append(summary, body);
     (discovery ? assistant.activityList : assistant.workActivity).append(details);
     item = {

@@ -38,6 +38,23 @@ public sealed class SettingsValidator : ISettingsValidator
       );
     }
 
+    if (settings.StrataUrl != "" && (!Uri.TryCreate(settings.StrataUrl, UriKind.Absolute, out var strataUri)
+      || strataUri.Scheme is not ("http" or "https") || !strataUri.IsLoopback
+      || strataUri.AbsolutePath != "/" || strataUri.UserInfo != "" || strataUri.Query != "" || strataUri.Fragment != ""))
+    {
+      AddError(errors, "strataUrl", "Strata URL must be a loopback HTTP or HTTPS server address, without /v1.");
+    }
+    if (settings.StrataCliPath != "" && (settings.StrataCliPath is null || !Path.IsPathFullyQualified(settings.StrataCliPath)
+      || settings.StrataCliPath.IndexOf('\0') >= 0))
+    {
+      AddError(errors, "strataCliPath", "Use the absolute path to the Strata Terminal entry point.");
+    }
+    if (settings.StrataInstallDirectory != "" && (settings.StrataInstallDirectory is null || !Path.IsPathFullyQualified(settings.StrataInstallDirectory)
+      || settings.StrataInstallDirectory.IndexOf('\0') >= 0))
+    {
+      AddError(errors, "strataInstallDirectory", "Use the absolute path to the Strata install directory.");
+    }
+
     ValidateRequiredModel(
       errors,
       "coordinatorModel",
@@ -1540,7 +1557,7 @@ public sealed class SettingsValidator : ISettingsValidator
 
     if (ProviderModelReference.Parse(
       primary
-    ).IsLocal)
+    ).IsLocalInference)
     {
       return;
     }
@@ -1848,29 +1865,17 @@ public sealed class SettingsValidator : ISettingsValidator
     OllamaRoleRuntimeSettings profile
   )
   {
-    if (
-      profile.MinimumContextTokens < 1_024
-      || profile.MinimumContextTokens > profile.TargetContextTokens
-      || profile.TargetContextTokens > profile.MaximumContextTokens
-    )
+    if (profile.ContextTokens < 1_024)
     {
-      AddError(
-        errors,
-        prefix,
-        "Context minimum must be at least 1024 tokens, with minimum <= target <= maximum. "
-          + $"Received minimum {profile.MinimumContextTokens}, target {profile.TargetContextTokens}, maximum {profile.MaximumContextTokens}."
-      );
+      AddError(errors, $"{prefix}.contextTokens", "Context window must be at least 1024 tokens.");
     }
 
-    if (
-      profile.OutputTokenLimit is < 128
-      || profile.OutputTokenLimit >= profile.MaximumContextTokens
-    )
+    if (profile.OutputTokenLimit is < 128 || profile.OutputTokenLimit >= profile.ContextTokens)
     {
       AddError(
         errors,
         $"{prefix}.outputTokenLimit",
-        "Output token limit must be at least 128 and smaller than the role maximum context."
+        "Output token limit must be at least 128 and smaller than the context window."
       );
     }
 

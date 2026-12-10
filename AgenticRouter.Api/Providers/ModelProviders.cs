@@ -28,6 +28,8 @@ public static class ModelEffortLevels
 public static class ModelProviderIds
 {
   public const string OllamaLocal = "ollama-local";
+  public const string Strata = "strata";
+  public const string Seppia = "seppia";
   public const string OpenAi = "openai";
   public const string Groq = "groq";
   public const string GoogleAiStudio = "google-ai-studio";
@@ -50,6 +52,8 @@ public static class ModelProviderIds
     return providerId switch
     {
       OllamaLocal => "Ollama Local",
+      Strata => "Strata",
+      Seppia => "Seppia",
       OpenAi => "OpenAI",
       Groq => "Groq",
       GoogleAiStudio => "Google AI Studio",
@@ -71,6 +75,10 @@ public sealed record ProviderModelReference(
     ModelProviderIds.OllamaLocal,
     StringComparison.Ordinal
   );
+
+  public bool IsLocalInference => IsLocal || UsesManagedLocalProvider;
+
+  public bool UsesManagedLocalProvider => ProviderId is ModelProviderIds.Strata or ModelProviderIds.Seppia;
 
   public string Qualified => IsLocal
     ? ModelId
@@ -124,8 +132,24 @@ public sealed record ProviderModelCapabilities(
   IReadOnlyList<string>? AdapterGenerationParameters = null,
   IReadOnlyList<string>? ThinkingModes = null,
   IReadOnlyList<ProviderRuntimeOptionCapability>? RuntimeOptions = null,
-  bool NativeWebSearchWithHostTools = false
+  bool NativeWebSearchWithHostTools = false,
+  [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+  ProviderContextOverrideLimits? ContextOverrideLimits = null,
+  [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+  ProviderContextLimit? ContextLimit = null
 );
+
+public sealed record ProviderContextLimit(int Tokens, string Kind, string Source)
+{
+  public const string ModelWindow = "model-window";
+  public const string Input = "input-limit";
+  public const string RuntimeWindow = "runtime-window";
+}
+
+public sealed record ProviderContextOverrideLimits(int MinimumTokens, int MaximumTokens)
+{
+  public bool Includes(int tokens) => tokens >= MinimumTokens && tokens <= MaximumTokens;
+}
 
 public sealed record ProviderRuntimeOptionCapability(
   string Id,
@@ -213,7 +237,8 @@ public static class ProviderGenerationProfiles
     string interactionMode,
     bool supervisedExecution,
     double? requestTemperatureOverride = null,
-    string? requestThinkingOverride = null
+    string? requestThinkingOverride = null,
+    int? requestSeedOverride = null
   )
   {
     var id = supervisedExecution
@@ -221,7 +246,7 @@ public static class ProviderGenerationProfiles
       : intention;
     if (!profiles.TryGetValue(id, out var profile))
     {
-      return Deterministic with { Seed = RandomNumberGenerator.GetInt32(1, int.MaxValue) };
+      return Deterministic with { Seed = requestSeedOverride ?? RandomNumberGenerator.GetInt32(1, int.MaxValue) };
     }
     return new ProviderGenerationProfile(
       id,
@@ -234,7 +259,7 @@ public static class ProviderGenerationProfiles
       Thinking: supervisedExecution
         ? InferenceThinkingModes.Auto
         : requestThinkingOverride == ModelEffortLevels.None ? InferenceThinkingModes.Disabled : requestThinkingOverride ?? profile.Thinking,
-      Seed: profile.Seed ?? RandomNumberGenerator.GetInt32(1, int.MaxValue)
+      Seed: requestSeedOverride ?? profile.Seed ?? RandomNumberGenerator.GetInt32(1, int.MaxValue)
     );
   }
 }

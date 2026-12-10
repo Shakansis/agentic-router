@@ -100,9 +100,17 @@ public sealed class OpenAiEndToEndTests : ChatEndToEndTestBase<OpenAiEndToEndTes
     await card.Locator("[data-openai-option=serviceTier]").SelectOptionAsync("default");
     await card.Locator("[data-openai-option=verbosity]").SelectOptionAsync("low");
     await card.Locator("[data-cloud-billing=openai]").SelectOptionAsync("paid");
+    var refreshHealth = Page.Locator("#refresh-provider-health");
+    await Page.RunAndWaitForResponseAsync(() => refreshHealth.ClickAsync(),
+      response => response.Url.EndsWith("/api/provider-health", StringComparison.Ordinal));
+    await Expect(refreshHealth).ToBeEnabledAsync();
+    await Expect(card.Locator("[data-openai-option=organizationId]")).ToHaveValueAsync("org-openai-test");
+    await Expect(card.Locator("[data-cloud-billing=openai]")).ToHaveValueAsync("paid");
     await Page.Locator("#save-settings").ClickAsync();
     await Expect(Page.Locator("#save-status")).ToHaveTextAsync("Saved");
     await Expect(Page.Locator("#default-model optgroup[label=OpenAI]")).ToContainTextAsync("gpt-6-sol");
+    await Expect(Page.Locator("#default-model option[value='openai::gpt-6.2-sol']")).ToHaveCountAsync(1);
+    await Expect(Page.Locator("#default-model option[value='openai::gpt-6.2-astra']")).ToHaveCountAsync(1);
     await Expect(Page.Locator("#default-model option[value='openai::text-embedding-3-small']")).ToHaveCountAsync(0);
 
     var diskSettings = await File.ReadAllTextAsync(_environment.SettingsPath);
@@ -262,6 +270,8 @@ public sealed class OpenAiEndToEndTests : ChatEndToEndTestBase<OpenAiEndToEndTes
   [DataRow("gpt-6.1-terra", "low", "low")]
   [DataRow("gpt-6.1-terra", "max", "max")]
   [DataRow("gpt-6.1-sol", "disabled", null)]
+  [DataRow("gpt-6.2-sol", "disabled", null)]
+  [DataRow("gpt-6.2-astra", "max", "max")]
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task OpenAiProfilesApplyModelSupportedControls(string model, string thinking, string? expectedEffort)
   {

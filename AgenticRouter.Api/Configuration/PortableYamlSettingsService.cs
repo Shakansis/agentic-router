@@ -74,6 +74,7 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
       "url",
       settings.OllamaUrl
     );
+    if (settings.StrataUrl.Length != 0) Scalar(yaml, 1, "strata_url", settings.StrataUrl);
     yaml.AppendLine(
       "models:"
     );
@@ -782,7 +783,8 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
       provider,
       [
         "type",
-        "url"
+        "url",
+        "strata_url"
       ],
       "provider",
       errors
@@ -816,7 +818,8 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
         settings.OllamaUrl,
         "provider.url",
         errors
-      )
+      ),
+      StrataUrl = ReadString(provider, "strata_url", settings.StrataUrl, "provider.strata_url", errors)
     };
   }
 
@@ -1537,7 +1540,7 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
         ? current.ModelOverrides
         : overrides
     };
-    if (importedRuntime.ProfileSchemaVersion == 1)
+    if (importedRuntime.ProfileSchemaVersion is 1 or 2)
     {
       importedRuntime = OllamaRuntimeDefaults.Upgrade(importedRuntime);
     }
@@ -1558,56 +1561,26 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
     ValidateKeys(
       node,
       [
-        "minimum_context_tokens",
-        "target_context_tokens",
-        "maximum_context_tokens",
-        "output_token_limit",
-        // Accepted only to import older files; this removed setting is ignored.
-        "file_creation_output_token_limit",
-        "keep_alive"
+        "context_tokens", "minimum_context_tokens", "target_context_tokens", "maximum_context_tokens",
+        "output_token_limit", "file_creation_output_token_limit", "keep_alive"
       ],
       path,
       errors
     );
 
-    return fallback with
-    {
-      MinimumContextTokens = ReadInt(
-        node,
-        "minimum_context_tokens",
-        fallback.MinimumContextTokens,
-        $"{path}.minimum_context_tokens",
-        errors
-      ),
-      TargetContextTokens = ReadInt(
-        node,
-        "target_context_tokens",
-        fallback.TargetContextTokens,
-        $"{path}.target_context_tokens",
-        errors
-      ),
-      MaximumContextTokens = ReadInt(
-        node,
-        "maximum_context_tokens",
-        fallback.MaximumContextTokens,
-        $"{path}.maximum_context_tokens",
-        errors
-      ),
-      OutputTokenLimit = ReadInt(
-        node,
-        "output_token_limit",
-        fallback.OutputTokenLimit,
-        $"{path}.output_token_limit",
-        errors
-      ),
-      KeepAlive = ReadInt(
-        node,
-        "keep_alive",
-        fallback.KeepAlive,
-        $"{path}.keep_alive",
-        errors
-      )
-    };
+    int? ReadContext(string key) => node.Children?.ContainsKey(key) == true
+      ? ReadInt(node, key, fallback.ContextTokens, $"{path}.{key}", errors)
+      : null;
+
+    return OllamaRuntimeDefaults.ReadRoleProfile(
+      fallback,
+      ReadContext("context_tokens"),
+      ReadContext("target_context_tokens"),
+      ReadContext("maximum_context_tokens"),
+      ReadContext("minimum_context_tokens"),
+      ReadInt(node, "output_token_limit", fallback.OutputTokenLimit, $"{path}.output_token_limit", errors),
+      ReadInt(node, "keep_alive", fallback.KeepAlive, $"{path}.keep_alive", errors)
+    );
   }
 
   private static ApplicationSettings ApplyWebSearch(
@@ -3249,24 +3222,7 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
     OllamaRoleRuntimeSettings profile
   )
   {
-    Scalar(
-      yaml,
-      level,
-      "minimum_context_tokens",
-      profile.MinimumContextTokens
-    );
-    Scalar(
-      yaml,
-      level,
-      "target_context_tokens",
-      profile.TargetContextTokens
-    );
-    Scalar(
-      yaml,
-      level,
-      "maximum_context_tokens",
-      profile.MaximumContextTokens
-    );
+    Scalar(yaml, level, "context_tokens", profile.ContextTokens);
     Scalar(
       yaml,
       level,

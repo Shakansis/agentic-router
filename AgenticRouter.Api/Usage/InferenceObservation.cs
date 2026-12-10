@@ -5,7 +5,8 @@ using AgenticRouter.Api.Runtime;
 namespace AgenticRouter.Api.Usage;
 
 // Measures the provider dispatch, not policy resolution, model discovery or tool time.
-public sealed class InferenceObservation(Action<InferenceProgressView>? progressObserver = null) : IDisposable
+public sealed class InferenceObservation(Action<InferenceProgressView>? progressObserver = null,
+  Action? firstTokenObserver = null) : IDisposable
 {
   private readonly Stopwatch _clock = new();
   public DateTimeOffset? DispatchedAt { get; private set; }
@@ -24,8 +25,11 @@ public sealed class InferenceObservation(Action<InferenceProgressView>? progress
 
   public void ObserveToken()
   {
-    if (DispatchedAt is not null)
-      TimeToFirstTokenMilliseconds ??= _clock.Elapsed.TotalMilliseconds;
+    if (DispatchedAt is not null && TimeToFirstTokenMilliseconds is null)
+    {
+      TimeToFirstTokenMilliseconds = _clock.Elapsed.TotalMilliseconds;
+      firstTokenObserver?.Invoke();
+    }
     Progress?.Generating();
   }
 

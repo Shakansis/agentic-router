@@ -2,6 +2,7 @@
 .composer-input { display: block; width: 100%; min-height: 64px; max-height: 180px; padding: 12px 5px 10px; overflow-y: auto; border: 0; outline: 0; color: var(--text); background: transparent; font: inherit; font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
 .composer-input[data-empty="true"]::before { content: attr(data-placeholder); color: var(--subtle); pointer-events: none; position: absolute; }
 .composer-input[aria-disabled="true"] { opacity: .6; cursor: default; }
+.composer-lock-reason { margin: 0; padding: 0 5px 6px; color: var(--warning); font-size: 12px; line-height: 1.4; }
 .composer-file-badge { display: inline-flex; align-items: center; vertical-align: baseline; gap: 5px; max-width: 100%; padding: 1px 7px; border-radius: 6px; border: 1px solid var(--border-strong); background: rgba(104, 133, 255, .16); color: var(--text); font-size: 12px; line-height: 1.7; white-space: nowrap; }
 .composer-file-badge > span { overflow: hidden; text-overflow: ellipsis; }
 .composer-file-remove { padding: 0 2px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font: inherit; }

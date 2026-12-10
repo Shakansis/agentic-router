@@ -19,7 +19,9 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
   public async Task SelectedRoleContextUsesOnlyModelCapacityWithoutChangingGlobalSettings(bool exactOverride, int modelMaximum, int requested)
   {
     _environment.FakeOllama.SetDeclaredContext("alpha:latest", modelMaximum);
+    _environment.FakeOllama.SetDeclaredContext("qwen3.8:27b-gpu0", Math.Max(modelMaximum, requested));
     await _environment.RestartApplicationAsync();
+    await SelectRoutingModelsAsync("qwen3.8:27b-gpu0");
     var before = await SettingsAsync();
     var providerCeiling = before["context"]!["providerContextTokens"]!.GetValue<int>();
     Assert.IsLessThan(65536, providerCeiling);
@@ -28,17 +30,25 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     await Page.Locator("[data-settings-target=ollama-context]").ClickAsync();
     foreach (var role in new[] { "specialist", "primary", "webSearchSynthesis", "visionRequest" })
     {
-      await Page.Locator($"#runtime-role-{role}-targetContextTokens").FillAsync(requested.ToString());
-      await Page.Locator($"#runtime-role-{role}-maximumContextTokens").FillAsync(requested.ToString());
+      var slider = Page.Locator("#runtime-role-" + role + "-contextTokens");
+      await Expect(slider).ToHaveAttributeAsync("max", Math.Max(modelMaximum, requested).ToString());
+      await slider.FillAsync(requested.ToString());
     }
+    var effective = Math.Min(requested, modelMaximum);
     if (exactOverride)
     {
       await Page.Locator("#runtime-override-model").EvaluateAsync("el => el.closest('details').open = true");
       await Page.Locator("#runtime-override-model").SelectOptionAsync("alpha:latest");
       await Page.Locator("#runtime-override-role").SelectOptionAsync("primary");
-      await Page.Locator("#runtime-override-minimum").FillAsync("131072");
-      await Page.Locator("#runtime-override-target").FillAsync(requested.ToString());
-      await Page.Locator("#runtime-override-maximum").FillAsync(requested.ToString());
+      var slider = Page.Locator("#runtime-override-context");
+      await Expect(slider).ToHaveAttributeAsync("max", modelMaximum.ToString());
+      await slider.PressAsync("Home");
+      if (effective == modelMaximum)
+        await slider.PressAsync("End");
+      else
+        await slider.FillAsync(effective.ToString());
+      await Expect(slider).ToHaveValueAsync(effective.ToString());
+      await Expect(Page.Locator("output[for=runtime-override-context]")).ToContainTextAsync("tokens");
       await Page.Locator("#runtime-override-output").FillAsync("4096");
       await Page.Locator("#save-runtime-override").ClickAsync();
     }
@@ -49,7 +59,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     var saved = await SettingsAsync();
     Assert.IsTrue(JsonNode.DeepEquals(before["context"], saved["context"]));
     foreach (var role in new[] { "specialist", "primary", "webSearchSynthesis", "visionRequest" })
-      Assert.AreEqual(requested, saved["ollamaRuntime"]!["roleDefaults"]![role]!["targetContextTokens"]!.GetValue<int>());
+      Assert.AreEqual(requested, saved["ollamaRuntime"]!["roleDefaults"]![role]!["contextTokens"]!.GetValue<int>());
     var yaml = await _environment.HttpClient.GetStringAsync("api/settings/yaml");
     await _environment.RestartApplicationAsync();
     using var imported = await _environment.HttpClient.PutAsJsonAsync("api/settings/yaml", new { yaml });
@@ -60,27 +70,25 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     await Page.ReloadAsync();
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SendMessageAsync("Hello, reply briefly.");
-    var effective = Math.Min(requested, modelMaximum);
     Assert.AreEqual(effective, _environment.FakeOllama.Requests.Last(request => request.Stream && request.Model == "alpha:latest").ContextTokens);
     await Page.Locator("#context-usage-summary").ClickAsync();
-    if (requested > modelMaximum)
+    if (!exactOverride && requested > modelMaximum)
       await Expect(Page.Locator("#context-usage-warning")).ToContainTextAsync("Requested 262,144 tokens; effective 131,072 tokens (model maximum)");
     else
       await Expect(Page.Locator("#context-usage-warning")).ToBeHiddenAsync();
     await Expect(Page.Locator("#context-usage-limit-details")).ToContainTextAsync(effective.ToString("N0", System.Globalization.CultureInfo.GetCultureInfo("en-US")));
     if (requested >= 1000000)
       await Expect(Page.Locator("#context-usage-summary")).ToContainTextAsync(requested == 1000000000 ? "1.0B" : "10.0M");
-    Assert.IsTrue(await Page.Locator(".context-usage-popover").EvaluateAsync<bool>("el => el.getBoundingClientRect().top >= 12"));
+    Assert.IsTrue(await Page.GetByRole(AriaRole.Region, new() { Name = "Context usage details" }).EvaluateAsync<bool>("el => el.getBoundingClientRect().top >= 12"));
     await Page.ScreenshotAsync(new() { Path = Path.Combine(_environment.RepositoryRoot, ".artifacts", "rpg-editor", "visual-review", $"selected-context-{exactOverride}-{modelMaximum}-{requested}.png") });
     var invalid = restored.DeepClone();
     var profile = exactOverride
       ? invalid["ollamaRuntime"]!["modelOverrides"]![0]!["overrides"]!["primary"]!
       : invalid["ollamaRuntime"]!["roleDefaults"]!["primary"]!;
-    profile["targetContextTokens"] = 2048;
-    profile["minimumContextTokens"] = 8192;
+    profile["contextTokens"] = 1023;
     using var rejected = await _environment.HttpClient.PutAsJsonAsync("api/settings", invalid);
     Assert.AreEqual(HttpStatusCode.BadRequest, rejected.StatusCode);
-    Assert.Contains("Received minimum 8192, target 2048", await rejected.Content.ReadAsStringAsync());
+    Assert.Contains("Context window must be at least 1024", await rejected.Content.ReadAsStringAsync());
     Assert.IsTrue(JsonNode.DeepEquals(restored, await SettingsAsync()));
   }
 
@@ -91,6 +99,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     const string largeModel = "qwen3.8:27b-gpu0";
     _environment.FakeOllama.SetDeclaredContext(largeModel, 1_048_576);
     await _environment.RestartApplicationAsync();
+    await SelectRoutingModelsAsync(largeModel);
     await Page.GotoAsync("/");
     await OpenSettingsAsync();
     foreach (var value in new[] { 250_000, 2_000_000, 1_048_576 })
@@ -101,9 +110,13 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
       await Page.Locator("[data-settings-target=ollama-context]").ClickAsync();
       foreach (var role in new[] { "specialist", "primary", "modelTest" })
       {
-        await Page.Locator($"#runtime-role-{role}-targetContextTokens").FillAsync(value.ToString());
-        await Page.Locator($"#runtime-role-{role}-maximumContextTokens").FillAsync(value.ToString());
-        Assert.IsTrue(await Page.Locator($"#runtime-role-{role}-maximumContextTokens").EvaluateAsync<bool>("el => el.checkValidity()"));
+        var slider = Page.Locator("#runtime-role-" + role + "-contextTokens");
+        await Expect(slider).ToHaveAttributeAsync("max", "1048576");
+        if (value > 1_048_576)
+          await slider.PressAsync("End");
+        else
+          await slider.FillAsync(value.ToString());
+        await Expect(slider).ToHaveValueAsync(Math.Min(value, 1_048_576).ToString());
       }
       var response = await Page.RunAndWaitForResponseAsync(() => Page.Locator("#save-settings").ClickAsync(),
         response => response.Url.EndsWith("/api/settings", StringComparison.Ordinal) && response.Request.Method == "PUT");
@@ -111,13 +124,12 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
       await Expect(Page.Locator("#save-status")).ToHaveTextAsync("Saved");
       var saved = await SettingsAsync();
       Assert.AreEqual(value, saved["context"]!["providerContextTokens"]!.GetValue<int>());
-      Assert.AreEqual(value, saved["ollamaRuntime"]!["roleDefaults"]!["specialist"]!["maximumContextTokens"]!.GetValue<int>());
+      Assert.AreEqual(Math.Min(value, 1_048_576), saved["ollamaRuntime"]!["roleDefaults"]!["specialist"]!["contextTokens"]!.GetValue<int>());
     }
     await Page.Locator("#runtime-override-model").EvaluateAsync("el => el.closest('details').open = true");
     await Page.Locator("#runtime-override-model").SelectOptionAsync(largeModel);
     await Page.Locator("#runtime-override-role").SelectOptionAsync("primary");
-    await Page.Locator("#runtime-override-target").FillAsync("1048576");
-    await Page.Locator("#runtime-override-maximum").FillAsync("1048576");
+    await Page.Locator("#runtime-override-context").PressAsync("End");
     await Page.Locator("#runtime-override-output").FillAsync("64000");
     await Page.Locator("#save-runtime-override").ClickAsync();
     await Page.Locator("#save-settings").ClickAsync();
@@ -137,8 +149,8 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     await Page.ReloadAsync();
     await OpenSettingsAsync();
     await Page.Locator("[data-settings-target=ollama-context]").ClickAsync();
-    await Expect(Page.Locator("#runtime-role-specialist-maximumContextTokens")).ToHaveValueAsync("1048576");
-    await Page.Locator("#runtime-role-specialist-maximumContextTokens").ScrollIntoViewIfNeededAsync();
+    await Expect(Page.Locator("#runtime-role-specialist-contextTokens")).ToHaveValueAsync("1048576");
+    await Page.Locator("#runtime-role-specialist-contextTokens").ScrollIntoViewIfNeededAsync();
     var screenshot = Path.Combine(_environment.RepositoryRoot, ".artifacts", "rpg-editor", "visual-review", "million-token-context.png");
     await Page.ScreenshotAsync(new() { Path = screenshot });
     await Page.Locator("#close-settings").ClickAsync();
@@ -152,7 +164,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task LargeContextValidatesOrderingButAllowsPreferencesAboveModelCapability()
+  public async Task LargeContextValidatesWindowButAllowsImportedPreferencesAboveModelCapability()
   {
     var before = await SettingsAsync();
     foreach (var field in new[] { "defaultContextTokens", "providerContextTokens" })
@@ -163,10 +175,10 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
       Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
       Assert.Contains(field, await response.Content.ReadAsStringAsync());
     }
-    var unordered = before.DeepClone();
-    unordered["context"]!["providerContextTokens"] = 1_048_576;
-    unordered["ollamaRuntime"]!["roleDefaults"]!["specialist"]!["targetContextTokens"] = 1_000_000;
-    using var ordering = await _environment.HttpClient.PutAsJsonAsync("api/settings", unordered);
+    var invalidWindow = before.DeepClone();
+    invalidWindow["context"]!["providerContextTokens"] = 1_048_576;
+    invalidWindow["ollamaRuntime"]!["roleDefaults"]!["specialist"]!["contextTokens"] = 1023;
+    using var ordering = await _environment.HttpClient.PutAsJsonAsync("api/settings", invalidWindow);
     Assert.AreEqual(HttpStatusCode.BadRequest, ordering.StatusCode);
     var invalidLadder = before.DeepClone();
     invalidLadder["ollamaRuntime"]!["contextEscalationLadder"] = new JsonArray(4096, 1024);
@@ -184,9 +196,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
       {
         ["primary"] = new JsonObject
         {
-          ["minimumContextTokens"] = 8192,
-          ["targetContextTokens"] = 262144,
-          ["maximumContextTokens"] = 1000000,
+          ["contextTokens"] = 262144,
           ["outputTokenLimit"] = 4096,
           ["keepAlive"] = 300
         }
@@ -202,26 +212,24 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     await Expect(Page.Locator("#context-usage-warning")).ToContainTextAsync("Requested 262,144 tokens; effective 65,536 tokens (model maximum)");
     await Expect(Page.Locator("#context-usage-limit-details")).ToContainTextAsync("262,144");
     await Expect(Page.Locator("#context-usage-limit-details")).ToContainTextAsync("65,536");
-    Assert.IsTrue(await Page.Locator(".context-usage-popover").EvaluateAsync<bool>("el => el.getBoundingClientRect().top >= 12"));
+    Assert.IsTrue(await Page.GetByRole(AriaRole.Region, new() { Name = "Context usage details" }).EvaluateAsync<bool>("el => el.getBoundingClientRect().top >= 12"));
     await Page.ScreenshotAsync(new() { Path = Path.Combine(_environment.RepositoryRoot, ".artifacts", "rpg-editor", "visual-review", "requested-effective-context.png") });
     var saved = await SettingsAsync();
-    Assert.AreEqual(262144, saved["ollamaRuntime"]!["modelOverrides"]![0]!["overrides"]!["primary"]!["targetContextTokens"]!.GetValue<int>());
+    Assert.AreEqual(262144, saved["ollamaRuntime"]!["modelOverrides"]![0]!["overrides"]!["primary"]!["contextTokens"]!.GetValue<int>());
   }
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task ModelMaximumBetweenLadderEntriesIsUsableButOversizedInputStillFails()
+  public async Task FixedWindowBetweenPresetsIsUsableButOversizedInputDoesNotExpandIt()
   {
-    _environment.FakeOllama.SetDeclaredContext("alpha:latest", 12288);
+    _environment.FakeOllama.SetDeclaredContext("alpha:latest", 65_536);
     await _environment.RestartApplicationAsync();
     var configured = await SettingsAsync();
     configured["context"]!["defaultContextTokens"] = 65536;
     configured["context"]!["providerContextTokens"] = 65536;
     foreach (var role in configured["ollamaRuntime"]!["roleDefaults"]!.AsObject())
     {
-      role.Value!["minimumContextTokens"] = 1024;
-      role.Value["targetContextTokens"] = 8192;
-      role.Value["maximumContextTokens"] = 65536;
+      role.Value!["contextTokens"] = 12_288;
       role.Value["outputTokenLimit"] = 1024;
     }
     configured["ollamaRuntime"]!["contextEscalationLadder"] = new JsonArray(4096, 8192, 16384, 32768, 65536);
@@ -243,7 +251,7 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task SelectedRoleRetainsHistoryBeyondGlobalDefaultAndIgnoresOtherRoleTargets()
+  public async Task SelectedRoleRetainsHistoryBeyondGlobalDefaultAndIgnoresOtherRoleWindows()
   {
     _environment.FakeOllama.SetDeclaredContext("alpha:latest", 1048576);
     await _environment.RestartApplicationAsync();
@@ -252,11 +260,9 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     settings["defaultModel"] = "alpha:latest";
     foreach (var intention in settings["intentions"]!.AsObject()) intention.Value!["model"] = "alpha:latest";
     var primary = settings["ollamaRuntime"]!["roleDefaults"]!["primary"]!;
-    primary["targetContextTokens"] = 262144;
-    primary["maximumContextTokens"] = 262144;
+    primary["contextTokens"] = 262144;
     var specialist = settings["ollamaRuntime"]!["roleDefaults"]!["specialist"]!;
-    specialist["targetContextTokens"] = 1048576;
-    specialist["maximumContextTokens"] = 1048576;
+    specialist["contextTokens"] = 1048576;
     using var saved = await _environment.HttpClient.PutAsJsonAsync("api/settings", settings);
     Assert.AreEqual(HttpStatusCode.OK, saved.StatusCode, await saved.Content.ReadAsStringAsync());
     var priorUser = "RETAIN-USER " + new string('x', 70000);
@@ -276,6 +282,50 @@ public sealed class LargeContextEndToEndTests : ChatEndToEndTestBase<LargeContex
     Assert.IsTrue(wire.Messages.Any(message => message.Content == priorUser));
     Assert.IsTrue(wire.Messages.Any(message => message.Content == priorAssistant));
     Assert.IsTrue(JsonNode.DeepEquals(originalContext, (await SettingsAsync())["context"]));
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task SharedRoleSliderUsesSmallestSelectedWindowAndIdentifiesIt()
+  {
+    const string smaller = "beta:code";
+    const string larger = "alpha:latest";
+    _environment.FakeOllama.SetDeclaredContext(smaller, 20_000);
+    _environment.FakeOllama.SetDeclaredContext(larger, 65_536);
+    await _environment.RestartApplicationAsync();
+    await SelectRoutingModelsAsync(larger, smaller);
+    await Page.GotoAsync("/");
+    await OpenSettingsAsync();
+    await Page.Locator("[data-settings-target=ollama-context]").ClickAsync();
+    var scope = Page.Locator("[data-role=specialist]");
+    var slider = scope.Locator("input[type=range]");
+    await Expect(slider).ToHaveAttributeAsync("max", "20000");
+    await Expect(scope.Locator(".context-window-footer")).ToContainTextAsync(smaller);
+    await Expect(scope.Locator(".runtime-context-warning")).ToContainTextAsync("smallest context");
+    await Expect(scope.GetByRole(AriaRole.Button, new() { Name = "Help: Context window" }))
+      .ToHaveAttributeAsync("data-tooltip", new System.Text.RegularExpressions.Regex("smallest declared window"));
+    await slider.PressAsync("Home");
+    await slider.PressAsync("End");
+    await Expect(slider).ToHaveValueAsync("20000");
+    await Page.Locator("#save-settings").ClickAsync();
+    await Expect(Page.Locator("#save-status")).ToHaveTextAsync("Saved");
+    Assert.AreEqual(20_000, (await SettingsAsync())["ollamaRuntime"]!["roleDefaults"]!["specialist"]!["contextTokens"]!.GetValue<int>());
+  }
+
+  private async Task SelectRoutingModelsAsync(string primary, string? secondary = null)
+  {
+    var settings = await SettingsAsync();
+    settings["defaultModel"] = primary;
+    settings["coordinatorModel"] = primary;
+    foreach (var intention in settings["intentions"]!.AsObject())
+    {
+      intention.Value!["model"] = primary;
+      intention.Value["fallbackModel"] = primary;
+    }
+    if (secondary is not null)
+      settings["intentions"]!["software-architecture"]!["model"] = secondary;
+    using var saved = await _environment.HttpClient.PutAsJsonAsync("api/settings", settings);
+    Assert.AreEqual(HttpStatusCode.OK, saved.StatusCode, await saved.Content.ReadAsStringAsync());
   }
 
   private async Task<JsonObject> SettingsAsync() => (await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/settings"))!;

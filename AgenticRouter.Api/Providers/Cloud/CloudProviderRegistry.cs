@@ -536,6 +536,16 @@ public sealed class CloudProviderRegistry : ICloudProviderRegistry
       // Reapply adapter-owned compatibility without a hidden provider refresh.
       if (cached?.SchemaVersion == 1 && providerId == ModelProviderIds.OpenAi)
         cached = cached with { Models = cached.Models.Select(OpenAiCloudProvider.WithCurrentCapabilities).ToArray() };
+      if (cached?.SchemaVersion == 1 && providerId is ModelProviderIds.Groq or ModelProviderIds.Cerebras or ModelProviderIds.GoogleAiStudio)
+      {
+        var kind = providerId == ModelProviderIds.GoogleAiStudio ? ProviderContextLimit.Input : ProviderContextLimit.ModelWindow;
+        cached = cached with
+        {
+          Models = cached.Models.Select(model => model.Capabilities is { ContextLimit: null, ContextTokens: > 0 } capabilities
+            ? model with { Capabilities = capabilities with { ContextLimit = new(capabilities.ContextTokens.Value, kind, "cached-provider-model-metadata") } }
+            : model).ToArray()
+        };
+      }
 
       if (cached?.SchemaVersion == 1)
       {

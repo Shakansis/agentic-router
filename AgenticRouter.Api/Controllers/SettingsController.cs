@@ -167,6 +167,11 @@ public sealed class SettingsController : ControllerBase
     CancellationToken cancellationToken
   )
   {
+    if (settings.OllamaRuntime.ProfileSchemaVersion is 1 or 2)
+    {
+      settings = settings with { OllamaRuntime = OllamaRuntimeDefaults.Upgrade(settings.OllamaRuntime) };
+    }
+
     var errors = _validator.Validate(
       settings
     );

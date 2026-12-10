@@ -88,6 +88,8 @@ public interface ICloudProviderAdapter
 
 public sealed class CloudProviderException : Exception
 {
+  internal const string ContextWindowExceeded = "provider-context-window-exceeded";
+
   public CloudProviderException(
     string code,
     string stage,
@@ -135,4 +137,5 @@ public sealed class CloudProviderException : Exception
   public TimeSpan? RetryAfter { get; }
 
   public string TraceId { get; }
+  public int? ContextWindowTokens { get; init; }
 }

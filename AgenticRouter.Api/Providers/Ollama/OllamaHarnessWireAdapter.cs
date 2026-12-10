@@ -233,7 +233,13 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
     _ => node.ToJsonString()
   };
 
-  public async Task ForwardAsync(Stream input, Stream output, string? mediaType, Action<byte[], double> observe, Func<double> elapsedMilliseconds, CancellationToken token)
+  public Task ForwardAsync(Stream input, Stream output, string? mediaType, Action<byte[], double> observe, Func<double> elapsedMilliseconds, CancellationToken token)
+  {
+    var readLines = Streaming && !string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase);
+    return ForwardFramesAsync(ReadFramesAsync(input, readLines, observe, elapsedMilliseconds, token), output, token);
+  }
+
+  internal async Task ForwardFramesAsync(IAsyncEnumerable<JsonObject> frames, Stream output, CancellationToken token)
   {
     var id = "msg_" + Guid.NewGuid().ToString("N");
     var model = original["model"]?.GetValue<string>() ?? "";
@@ -301,8 +307,7 @@ internal sealed class OllamaHarnessWireAdapter(string protocol, JsonObject origi
       { ["id"] = id, ["type"] = "message", ["role"] = "assistant", ["model"] = model, ["content"] = new JsonArray(), ["stop_reason"] = null, ["usage"] = Usage() }
     });
     if (streaming && protocol == "/v1/responses") await Emit("response.created", new() { ["response"] = Response("in_progress") });
-    var readLines = streaming && !string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase);
-    await foreach (var frame in ReadFramesAsync(input, readLines, observe, elapsedMilliseconds, token))
+    await foreach (var frame in frames.WithCancellation(token))
     {
       if (streaming && protocol == "/v1/responses" && frame["error"] is JsonValue error && error.TryGetValue<string>(out var detail))
       {

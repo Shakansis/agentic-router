@@ -6,6 +6,12 @@ public sealed record ApplicationSettings
 
   public string OllamaUrl { get; init; } = "http://localhost:11434";
 
+  public string StrataUrl { get; init; } = "";
+
+  public string StrataCliPath { get; init; } = "";
+
+  public string StrataInstallDirectory { get; init; } = "";
+
   public string RouterModel { get; init; } = "none";
 
   public string RouterGpu { get; init; } = "default";
@@ -23,6 +29,8 @@ public sealed record ApplicationSettings
   public string DefaultGpu { get; init; } = "auto";
 
   public string SupervisorModel { get; init; } = SupervisorModelSelection.SameAsWorker;
+
+  public bool ShowTechnicalDetails { get; init; }
 
   public Dictionary<string, string> ModelGpuAffinities { get; init; } = [];
 
@@ -622,13 +630,12 @@ public sealed record OllamaRuntimeSettings
   public OllamaRuntimeMemoryPolicy Memory { get; init; } = new();
 }
 
+[System.Text.Json.Serialization.JsonConverter(typeof(OllamaRoleRuntimeSettingsJsonConverter))]
 public sealed record OllamaRoleRuntimeSettings
 {
-  public int MinimumContextTokens { get; init; } = 4_096;
+  public int ContextTokens { get; init; } = 8_192;
 
-  public int TargetContextTokens { get; init; } = 8_192;
-
-  public int MaximumContextTokens { get; init; } = 16_384;
+  internal bool IsLegacyBenchmarkDefault { get; init; }
 
   public int KeepAlive { get; init; } = 300;
 
@@ -709,92 +716,37 @@ public static class OllamaRuntimeRoleIds
 
 public static class OllamaRuntimeDefaults
 {
-  public const int CurrentProfileSchemaVersion = 2;
+  public const int CurrentProfileSchemaVersion = 3;
 
   public static Dictionary<string, OllamaRoleRuntimeSettings> CreateRoleDefaults()
   {
-    return new Dictionary<string, OllamaRoleRuntimeSettings>(
-      StringComparer.Ordinal
-    )
+    return new Dictionary<string, OllamaRoleRuntimeSettings>(StringComparer.Ordinal)
     {
-      [OllamaRuntimeRoleIds.Router] = Profile(
-        4_096,
-        8_192,
-        8_192,
-        1_024
-      ),
-      [OllamaRuntimeRoleIds.ResidentCoordinator] = Profile(
-        4_096,
-        8_192,
-        16_384,
-        1_024,
-        -1
-      ),
-      [OllamaRuntimeRoleIds.Specialist] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      [OllamaRuntimeRoleIds.Primary] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      [OllamaRuntimeRoleIds.Fallback] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      [OllamaRuntimeRoleIds.Benchmark] = Profile(
-        32_768,
-        32_768,
-        40_960,
-        4_096
-      ),
-      [OllamaRuntimeRoleIds.ModelTest] = Profile(
-        4_096,
-        16_384,
-        16_384,
-        8_192
-      ),
-      [OllamaRuntimeRoleIds.WebSearchSynthesis] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      [OllamaRuntimeRoleIds.VisionRequest] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      )
+      [OllamaRuntimeRoleIds.Router] = Profile(8_192, 1_024),
+      [OllamaRuntimeRoleIds.ResidentCoordinator] = Profile(8_192, 1_024, -1),
+      [OllamaRuntimeRoleIds.Specialist] = Profile(32_768, 4_096),
+      [OllamaRuntimeRoleIds.Primary] = Profile(32_768, 4_096),
+      [OllamaRuntimeRoleIds.Fallback] = Profile(32_768, 4_096),
+      [OllamaRuntimeRoleIds.Benchmark] = Profile(32_768, 4_096),
+      [OllamaRuntimeRoleIds.ModelTest] = Profile(16_384, 8_192),
+      [OllamaRuntimeRoleIds.WebSearchSynthesis] = Profile(32_768, 4_096),
+      [OllamaRuntimeRoleIds.VisionRequest] = Profile(32_768, 4_096)
     };
   }
 
   public static OllamaRuntimeSettings Upgrade(OllamaRuntimeSettings runtime)
   {
-    if (runtime.ProfileSchemaVersion != 1)
+    if (runtime.ProfileSchemaVersion is not (1 or 2))
     {
       return runtime;
     }
 
-    var roles = runtime.RoleDefaults.ToDictionary(
-      pair => pair.Key,
-      pair => pair.Value,
-      StringComparer.Ordinal
-    );
-    if (
-      roles.TryGetValue(OllamaRuntimeRoleIds.Benchmark, out var benchmark)
-      && IsLegacyBenchmarkDefault(benchmark)
-    )
+    var roles = new Dictionary<string, OllamaRoleRuntimeSettings>(runtime.RoleDefaults, StringComparer.Ordinal);
+    if (runtime.ProfileSchemaVersion == 1
+        && roles.TryGetValue(OllamaRuntimeRoleIds.Benchmark, out var benchmark)
+        && benchmark.IsLegacyBenchmarkDefault)
     {
-      roles[OllamaRuntimeRoleIds.Benchmark] = CreateRoleDefaults()[
-        OllamaRuntimeRoleIds.Benchmark
-      ];
+      roles[OllamaRuntimeRoleIds.Benchmark] = CreateRoleDefaults()[OllamaRuntimeRoleIds.Benchmark];
     }
 
     return runtime with
@@ -804,30 +756,39 @@ public static class OllamaRuntimeDefaults
     };
   }
 
-  private static bool IsLegacyBenchmarkDefault(OllamaRoleRuntimeSettings profile)
+  internal static OllamaRoleRuntimeSettings ReadRoleProfile(
+    OllamaRoleRuntimeSettings fallback,
+    int? context,
+    int? legacyTarget,
+    int? legacyMaximum,
+    int? legacyMinimum,
+    int output,
+    int keepAlive
+  )
   {
-    return profile.MinimumContextTokens == 4_096
-      && profile.TargetContextTokens == 8_192
-      && profile.MaximumContextTokens == 16_384
-      && profile.OutputTokenLimit == 1_024
-      && profile.KeepAlive == 300;
+    var window = context ?? legacyTarget ?? legacyMaximum ?? fallback.ContextTokens;
+    if (context is null && legacyTarget is >= 1_024 && output >= window && legacyMaximum > output)
+    {
+      output = window - 1;
+    }
+
+    return new OllamaRoleRuntimeSettings
+    {
+      ContextTokens = window,
+      OutputTokenLimit = output,
+      KeepAlive = keepAlive,
+      IsLegacyBenchmarkDefault = context is null && legacyTarget == 8_192 && legacyMaximum == 16_384
+        && legacyMinimum == 4_096 && output == 1_024 && keepAlive == 300
+    };
   }
 
-  private static OllamaRoleRuntimeSettings Profile(
-    int minimum,
-    int target,
-    int maximum,
-    int output,
-    int keepAlive = 300
-  )
+  private static OllamaRoleRuntimeSettings Profile(int context, int output, int keepAlive = 300)
   {
     return new OllamaRoleRuntimeSettings
     {
-      MinimumContextTokens = minimum,
-      TargetContextTokens = target,
-      MaximumContextTokens = maximum,
-      KeepAlive = keepAlive,
-      OutputTokenLimit = output
+      ContextTokens = context,
+      OutputTokenLimit = output,
+      KeepAlive = keepAlive
     };
   }
 }

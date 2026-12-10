@@ -164,6 +164,7 @@ public sealed class GeminiCloudProvider : ICloudProviderAdapter
       );
 
       var thinkingModes = SupportedThinkingModes(modelId);
+      var inputLimit = ReadInt32(model, "inputTokenLimit");
       var generationParameters = new List<string>
       {
         "temperature", "topP", "maximumOutputTokens", "seed"
@@ -189,10 +190,7 @@ public sealed class GeminiCloudProvider : ICloudProviderAdapter
             supportsChat,
             vision,
             webSearch,
-            ReadInt32(
-              model,
-              "inputTokenLimit"
-            ),
+            inputLimit,
             "provider-model-metadata",
             inputModalities.Count > 0 || supportedTools.Count > 0,
             StructuredOutput: supportsChat,
@@ -209,7 +207,8 @@ public sealed class GeminiCloudProvider : ICloudProviderAdapter
               ? CapabilityLimits.ImageMimeTypes
               : [],
             AdapterGenerationParameters: generationParameters,
-            ThinkingModes: thinkingModes
+            ThinkingModes: thinkingModes,
+            ContextLimit: inputLimit is > 0 ? new(inputLimit.Value, ProviderContextLimit.Input, "inputTokenLimit") : null
           ),
           supportsChat
         )

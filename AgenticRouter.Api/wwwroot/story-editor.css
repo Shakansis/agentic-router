@@ -115,6 +115,9 @@
 #story-status:not(:empty) { padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--text); }
 .story-repetition-panel, .story-editor-notice { padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
 .story-repetition-panel > label { font-size: 12px; }
+#story-context-findings article { margin-block: 8px; padding: 10px; overflow-wrap: anywhere; border: 1px solid var(--border); border-radius: 8px; }
+#story-context-findings p { margin-block: 6px; }
+#story-context-findings button { margin: 2px; }
 .story-repetition-results { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .story-repetition-results button { font-size: 11px; }
 .story-repetition-item { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px; border: 1px solid var(--border); border-radius: 8px; }
@@ -205,9 +208,10 @@
   .story-file-toolbar input { grid-column: 1 / -1; grid-row: 1; }
 }
 
-@container (max-width: 360px) {
-  .chat-header .runtime-compact-meters { flex-basis: 100%; gap: 4px; }
-  .chat-header .runtime-compact-indicator { gap: 3px; }
+@container (max-width: 400px) {
+  .chat-header .runtime-compact-meters { flex-basis: 100%; gap: 3px; }
+  .chat-header .runtime-compact-indicator { min-width: 0; gap: 2px; }
+  .chat-header .runtime-compact-meter { width: 12px; }
   .chat-header .runtime-compact-value { width: 24px; }
 }
 

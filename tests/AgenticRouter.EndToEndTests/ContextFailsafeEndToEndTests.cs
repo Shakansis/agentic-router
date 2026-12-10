@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text.Json.Nodes;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -60,6 +61,32 @@ public sealed class ContextFailsafeEndToEndTests : ChatEndToEndTestBase<ContextF
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ContextRecoveryUsesAnEvidenceIndexWhenDetailedToolOutputDoesNotFit()
+  {
+    await Page.GotoAsync("/");
+    var marker = Marker("qwen-code");
+    if (File.Exists(marker)) File.Delete(marker);
+    var effect = Path.Combine(_environment.WorkspaceDirectory, "context-effect.txt");
+    if (File.Exists(effect)) File.Delete(effect);
+    var events = await SendAsync("qwen-code", "reactive context fixture with committed effect and large evidence",
+      [new { role = "user", content = "USER-CONSTRAINT-KEEP: preserve the original file." }]);
+
+    Assert.HasCount(1, events.Where(IsTerminalStreamEvent));
+    Assert.IsFalse(events.Any(item => item["type"]!.GetValue<string>() == "error"));
+    var started = events.Single(item => item["type"]!.GetValue<string>() == "harness.context-recovery-started");
+    StringAssert.Contains(started["message"]!.GetValue<string>(), "compact index of Host evidence");
+    var prompts = (await File.ReadAllLinesAsync(marker)).Select(line => JsonNode.Parse(line)!).ToArray();
+    Assert.HasCount(2, prompts);
+    var recovered = prompts[1]["text"]!.GetValue<string>();
+    StringAssert.Contains(recovered, "USER-CONSTRAINT-KEEP");
+    StringAssert.Contains(recovered, "context-effect.txt");
+    StringAssert.Contains(recovered, "Current request (unchanged)");
+    Assert.IsFalse(recovered.Contains("LARGE_TRANSCRIPT_FIXTURE", StringComparison.Ordinal));
+    Assert.AreEqual("committed once\n", await File.ReadAllTextAsync(effect));
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task SupervisorDoesNotMultiplyExhaustedContextRetries()
   {
     await Page.GotoAsync("/");
@@ -69,6 +96,53 @@ public sealed class ContextFailsafeEndToEndTests : ChatEndToEndTestBase<ContextF
     Assert.HasCount(2, await File.ReadAllLinesAsync(marker));
     Assert.IsFalse(events.Any(item => item["type"]!.GetValue<string>() == "supervision.turn-harness-recovery"));
     StringAssert.Contains(string.Join("\n", events.Select(item => item.ToJsonString())), "harness-context-recovery-exhausted");
+  }
+
+  [TestMethod]
+  [DataRow(true, false)]
+  [DataRow(true, true)]
+  [DataRow(false, false)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task SupervisedContinuityOverflowDeliversAnOutcomeAndReviewsOnce(bool hasAcceptedWork, bool malformedReview)
+  {
+    await Page.GotoAsync("/");
+    _environment.FakeOllama.Reset();
+    var marker = Path.Combine(_environment.DataDirectory, "qwen-code-runtime", "fake-supervision-delivery-review.jsonl");
+    var effect = Path.Combine(_environment.WorkspaceDirectory, "qwen-supervised.txt");
+    if (File.Exists(marker)) File.Delete(marker);
+    if (File.Exists(effect)) File.Delete(effect);
+    const string historyMarker = "REQUIRED_ORIGINAL_HISTORY";
+    var objective = "supervised continuity overflow"
+      + (hasAcceptedWork ? "" : " without accepted work") + (malformedReview ? " malformed assessment" : "");
+    var events = await SendAsync("qwen-code", objective,
+      [new { role = "user", content = historyMarker }, new { role = "assistant", content = "Recorded." }],
+      "supervised", Guid.NewGuid().ToString("N"));
+
+    var terminal = events.Single(IsTerminalStreamEvent);
+    Assert.AreEqual("response.completed", (string?)terminal["type"], terminal.ToJsonString());
+    Assert.AreEqual(hasAcceptedWork ? "partial" : "blocked", (string?)terminal["supervisionProgress"]?["state"]);
+    Assert.AreEqual(hasAcceptedWork ? "partial" : "blocked", (string?)terminal["diagnostic"]?["terminalState"]);
+    Assert.HasCount(hasAcceptedWork ? 2 : 1, events.Where(item => (string?)item["type"] == "supervision.worker-started"));
+    var answer = events.Single(item => (string?)item["type"] == "response.delta")["delta"]!.GetValue<string>();
+    StringAssert.Contains(answer, hasAcceptedWork ? "## Partial delivery" : "## Work remains incomplete");
+    StringAssert.Contains(answer, "The original context was retained.");
+    StringAssert.Contains(answer, "Verify the unfinished continuity fixture");
+    Assert.AreEqual(!malformedReview, answer.Contains("Verify the unfinished result against its acceptance check in a focused run.", StringComparison.Ordinal));
+    var prompt = JsonNode.Parse((await File.ReadAllLinesAsync(marker)).Single())!["text"]!.GetValue<string>();
+    StringAssert.Contains(prompt, "Do not call tools or resume work.");
+    Assert.IsFalse(prompt.Contains(historyMarker, StringComparison.Ordinal));
+    Assert.IsTrue(prompt.Length < 15_000);
+    var reviewRequest = _environment.FakeOllama.Requests.Single(request => request.Messages.Any(message =>
+      message.Content == "Supervision delivery review tool inventory probe."));
+    Assert.HasCount(0, reviewRequest.AvailableTools);
+
+    var runId = (string)terminal["supervisionProgress"]!["runId"]!;
+    var run = await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/supervision/runs/{runId}");
+    Assert.AreEqual("harness-context-recovery-unavailable", (string?)run?["waitCode"]);
+    Assert.AreEqual(hasAcceptedWork ? 1 : 0, (int?)run?["runtime"]?["completedItems"]);
+    Assert.AreEqual(hasAcceptedWork, File.Exists(effect));
+    if (hasAcceptedWork)
+      Assert.AreEqual("visible Qwen activity", await File.ReadAllTextAsync(effect));
   }
 
   [TestMethod]

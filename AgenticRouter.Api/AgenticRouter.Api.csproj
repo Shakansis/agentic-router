@@ -6,21 +6,22 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>0.19.0-alpha</Version>
-    <AssemblyVersion>0.19.0.0</AssemblyVersion>
-    <FileVersion>0.19.0.0</FileVersion>
-    <InformationalVersion>0.19.0_alpha</InformationalVersion>
+    <Version>0.20.0-alpha</Version>
+    <AssemblyVersion>0.20.0.0</AssemblyVersion>
+    <FileVersion>0.20.0.0</FileVersion>
+    <InformationalVersion>0.20.0_alpha</InformationalVersion>
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="AgenticRouter.EndToEndTests" />
     <EmbeddedResource Include="Setup/Scripts/install-searxng.sh" LogicalName="searxng.install" />
     <EmbeddedResource Include="Setup/Scripts/serve-searxng.py" LogicalName="searxng.serve" />
     <Content Remove="data\**\*" />
     <None Remove="data\**\*" />
-    <PackageReference Include="HtmlSanitizer" Version="9.1.973" />
-    <PackageReference Include="Markdig" Version="1.3.2" />
+    <PackageReference Include="HtmlSanitizer" Version="11.0.75" />
+    <PackageReference Include="Markdig" Version="1.6.0" />
     <PackageReference Include="Markdown.ColorCode" Version="3.0.1" />
-    <PackageReference Include="Microsoft.Playwright" Version="1.61.0" />
+    <PackageReference Include="Microsoft.Playwright" Version="1.65.2" />
     <PackageReference Include="Vortice.DXGI" Version="3.8.3" />
   </ItemGroup>
 

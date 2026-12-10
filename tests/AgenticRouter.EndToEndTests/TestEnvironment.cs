@@ -89,7 +89,8 @@ internal sealed class TestEnvironment : IAsyncDisposable
 
   public string ApiOutput => _apiOutput.ToString();
 
-  public static async Task<TestEnvironment> StartAsync(Uri? openAiBaseUri = null, bool managedSearxng = false, Uri? http2Endpoint = null)
+  public static async Task<TestEnvironment> StartAsync(Uri? openAiBaseUri = null, bool managedSearxng = false,
+    Uri? http2Endpoint = null, Func<string, Task>? prepareDataDirectory = null, int? seppiaLoopbackPort = null)
   {
     var repositoryRoot = FindRepositoryRoot();
     var temporaryRoot = Path.Combine(
@@ -128,6 +129,7 @@ internal sealed class TestEnvironment : IAsyncDisposable
       settingsPath,
       baselineSettings.ToJson()
     );
+    if (prepareDataDirectory is not null) await prepareDataDirectory(dataDirectory);
 
     var port = GetAvailablePort();
     var baseUri = new Uri(
@@ -177,6 +179,9 @@ internal sealed class TestEnvironment : IAsyncDisposable
       RedirectStandardError = true
     };
     processStartInfo.Environment["AgenticRouter__DataDirectory"] = dataDirectory;
+    if (File.Exists(Path.Combine(dataDirectory, "seppia-runtime", "profile.json")))
+      processStartInfo.Environment["AgenticRouter__Seppia__LoopbackPort"] = (seppiaLoopbackPort ?? GetAvailablePort()).ToString();
+    processStartInfo.Environment["LOCALAPPDATA"] = Path.Combine(dataDirectory, "local-app-data");
     if (http2Endpoint is not null)
     {
       processStartInfo.Environment["Kestrel__Endpoints__Browser__Url"] = baseUri.ToString();

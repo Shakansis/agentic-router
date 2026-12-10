@@ -13,6 +13,8 @@ public sealed class RuntimeStatusService : IRuntimeStatusService
   private readonly IOllamaClient _ollamaClient;
   private readonly IOllamaGpuPlacementProvider _gpuPlacement;
   private readonly IOllamaManagedServerManager _managedServers;
+  private readonly StrataRuntime _strata;
+  private readonly SeppiaRuntime _seppia;
   private readonly ILogger<RuntimeStatusService> _logger;
 
   public RuntimeStatusService(
@@ -22,6 +24,8 @@ public sealed class RuntimeStatusService : IRuntimeStatusService
     IOllamaClient ollamaClient,
     IOllamaGpuPlacementProvider gpuPlacement,
     IOllamaManagedServerManager managedServers,
+    StrataRuntime strata,
+    SeppiaRuntime seppia,
     ILogger<RuntimeStatusService> logger
   )
   {
@@ -31,6 +35,8 @@ public sealed class RuntimeStatusService : IRuntimeStatusService
     _ollamaClient = ollamaClient;
     _gpuPlacement = gpuPlacement;
     _managedServers = managedServers;
+    _strata = strata;
+    _seppia = seppia;
     _logger = logger;
   }
 
@@ -218,6 +224,8 @@ public sealed class RuntimeStatusService : IRuntimeStatusService
       );
     }
 
+    var localRuntimes = await _strata.GetStatusAsync(cancellationToken);
+    if (_seppia.Status is { } seppia) localRuntimes = [.. localRuntimes, seppia];
     return new RuntimeStatusResponse(
       DateTimeOffset.UtcNow,
       ram,
@@ -231,7 +239,8 @@ public sealed class RuntimeStatusService : IRuntimeStatusService
       warnings.Count > 0,
       warnings.Distinct(
         StringComparer.Ordinal
-      ).ToArray()
+      ).ToArray(),
+      localRuntimes.Count == 0 ? null : localRuntimes
     );
   }
 

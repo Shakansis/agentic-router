@@ -152,6 +152,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
   public bool RejectModelUnload { get; set; }
   public bool IgnoreModelUnload { get; set; }
   public Action<RecordedChatRequest>? RequestObserved { get; set; }
+  public Func<RecordedChatRequest, bool>? GpuAllocationBlocked { get; set; }
   public Func<RecordedChatRequest, Task>? BeforeChatResponse { get; set; }
 
   public void Reset()
@@ -159,6 +160,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     RejectModelUnload = false;
     IgnoreModelUnload = false;
     RequestObserved = null;
+    GpuAllocationBlocked = null;
     BeforeChatResponse = null;
     _requests.Clear();
     CompatibilityRequests.Clear();
@@ -582,6 +584,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       return;
     }
 
+    var declaredContext = _declaredContexts.GetValueOrDefault(model, model == "qwen3.8:27b-gpu0" ? 262_144 : 65_536);
     await WriteJsonAsync(
       context.Response,
       HttpStatusCode.OK,
@@ -589,14 +592,10 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       {
         model_info = new Dictionary<string, object>
         {
+          ["general.architecture"] = "qwen3",
           ["qwen3.nextn_predict_layers"] = _runtimeDraftModels.GetValueOrDefault(model) ? 1 : 0,
-          ["general.context_length"] = _declaredContexts.TryGetValue(model, out var declaredContext) ? declaredContext : string.Equals(
-            model,
-            "qwen3.8:27b-gpu0",
-            StringComparison.Ordinal
-          )
-            ? 262_144
-            : 65_536
+          ["qwen3.context_length"] = declaredContext,
+          ["clip.context_length"] = declaredContext + 2048L
         },
         details = new
         {
@@ -723,7 +722,13 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     }
     if (fixture.Contains("nonstream first", StringComparison.Ordinal) && call == 0)
     {
-      await WriteJsonAsync(context.Response, HttpStatusCode.OK, final, cancellationToken);
+      var untimed = fixture.Contains("untimed", StringComparison.Ordinal);
+      if (untimed)
+      {
+        final.Remove("timings");
+        final.Remove("eval_duration");
+      }
+      await WriteJsonAsync(context.Response, HttpStatusCode.OK, final, cancellationToken, includeDefaultUsage: !untimed);
       return;
     }
     var native = path is "/api/generate" or "/api/chat";
@@ -975,6 +980,280 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     RequestObserved?.Invoke(recorded);
     if (BeforeChatResponse is { } beforeResponse)
       await beforeResponse(recorded).WaitAsync(cancellationToken);
+
+    if (messages.Any(message => message.Role == "user"
+      && message.Content.Contains("history-checkpoint read fixture", StringComparison.Ordinal)))
+    {
+      var observed = messages.Count(message => message.Role == "tool" &&
+        message.ToolName is "search_text" or "read_file" or "read_files");
+      const string fixture = "history-checkpoint.txt";
+      object? call = observed switch
+      {
+        0 => new { id = "history-search", function = new { name = "search_text", arguments = new { path = fixture, query = "checkpoint" } } },
+        1 => new { id = "history-read", function = new { name = "read_file", arguments = new { path = fixture } } },
+        2 => new { id = "history-read-files", function = new { name = "read_files", arguments = new { files = new[] { new { path = fixture } } } } },
+        _ => null
+      };
+      await WriteStreamingToolResponseAsync(context.Response, model,
+        call is null ? "The history checkpoint fixture completed." : $"Inspecting the fixture in step {observed}.",
+        $"Reasoning for history checkpoint step {observed}.", call is null ? null : new[] { call }, 0, cancellationToken);
+      return;
+    }
+
+    if (messages.Any(message => message.Role == "user"
+      && message.Content.Contains("unicode process output fixture", StringComparison.Ordinal)))
+    {
+      var ran = messages.Any(message => message.Role == "tool" && message.ToolName == "run_process");
+      object? call = ran ? null
+        : availableTools.Contains("run_process", StringComparer.Ordinal)
+          ? new { id = "unicode-process", function = new { name = "run_process", arguments = new { executable = "node", arguments = new[] { "unicode-process.js" }, workingDirectory = "." } } }
+          : new { id = "grant-process", function = new { name = LocalActionPlanner.RequestToolsetTool, arguments = new { tools = new[] { "run_process" }, reason = "Run the requested diagnostic." } } };
+      await WriteStreamingToolResponseAsync(context.Response, model,
+        ran ? "The diagnostic completed with a nonzero exit code." : "I will run the diagnostic and inspect its result.",
+        null, call is null ? null : new[] { call }, 0, cancellationToken);
+      return;
+    }
+
+    if (messages.Any(message => message.Role == "user"
+      && message.Content.StartsWith("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal)
+      && message.Content.Contains("supervisor inspection coverage fixture", StringComparison.Ordinal)))
+    {
+      const string path = "inspection-proof.txt";
+      var count = messages.Count(message => message.Role == "tool" && message.ToolName is "read_file" or "search_text");
+      object? call = count switch
+      {
+        0 => new { id = "first", function = new { name = "read_file", arguments = new { path, offsetBytes = 0, lengthBytes = 12 } } },
+        1 => new { id = "overlap", function = new { name = "read_file", arguments = new { path, offsetBytes = 10, lengthBytes = 8 } } },
+        2 => new { id = "covered", function = new { name = "read_file", arguments = new { path, offsetBytes = 2, lengthBytes = 4 } } },
+        3 => new { id = "new-bytes", function = new { name = "read_file", arguments = new { path, offsetBytes = 18, lengthBytes = 8 } } },
+        4 => new { id = "first-search", function = new { name = "search_text", arguments = new { path, query = "missing flag" } } },
+        5 => new { id = "second-search", function = new { name = "search_text", arguments = new { path, query = "absent toggle" } } },
+        _ => null
+      };
+      var nextTool = count < 4 ? "read_file" : "search_text";
+      if (call is not null && !availableTools.Contains(nextTool, StringComparer.Ordinal))
+        call = new
+        {
+          id = $"grant-{nextTool}",
+          function = new { name = LocalActionPlanner.RequestToolsetTool, arguments = new { tools = new[] { nextTool }, reason = "Inspect the fixture." } }
+        };
+      await WriteStreamingToolResponseAsync(context.Response, model,
+        call is null ? """{"decision":"complete_read_only","finalAnswer":"Inspected the fixture."}""" : "I will inspect the relevant file ranges and check the requested search terms.",
+        null, call is null ? null : new[] { call }, 0, cancellationToken);
+      return;
+    }
+
+    var replaceRecoveryRole = messages.LastOrDefault(message => message.Role == "user"
+      && message.Content.StartsWith("SUPERVISION_", StringComparison.Ordinal)
+      && message.Content.Contains("stale replace supervised fixture", StringComparison.Ordinal));
+    if (replaceRecoveryRole is not null)
+    {
+      const string path = "hello.txt";
+      const string criterion = "Preserve the first edit and set the status to done.";
+      const string initial = "confirmed first edit; status=pending";
+      var current = replaceRecoveryRole.Content;
+      var needsUser = current.Contains("choose status", StringComparison.Ordinal);
+      var repairingProposal = messages.Any(message => message.Role == "user"
+        && message.Content.StartsWith("STRUCTURED_ACTION_CORRECTION", StringComparison.Ordinal));
+      var tools = messages.Where(message => message.Role == "tool").ToArray();
+      var correction = current.StartsWith("SUPERVISION_CORRECTION_V1", StringComparison.Ordinal);
+      var answer = "I will apply and verify the two changes to hello.txt.";
+      object? call = null;
+      if (current.StartsWith("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal))
+      {
+        var objective = needsUser ? "stale replace supervised fixture choose status" : "stale replace supervised fixture";
+        answer = $$"""{"decision":"dispatch_work","items":[{"objective":"{{objective}}","acceptanceCriteria":["{{criterion}}"],"evidencePaths":["{{path}}"]}]}""";
+      }
+      else if (current.StartsWith("SUPERVISION_WORKER_RECOVERY_DECISION_V1", StringComparison.Ordinal))
+        answer = needsUser
+          ? """{"decision":"await_user","question":"Should the status be set to done now?","brief":"Set status to done using the current file and preserve the first edit."}"""
+          : """{"decision":"retry","brief":"Set status to done using the current file and preserve the first edit."}""";
+      else if (current.StartsWith("SUPERVISION_VERIFY_V1", StringComparison.Ordinal))
+        answer = current.Contains("\"content\":\"confirmed first edit; status=done\"", StringComparison.Ordinal)
+          ? $$"""{"decision":"accept_work","evidenceRevision":{{ExtractSupervisionEvidenceRevision(current)}},"coveredCriteria":["{{criterion}}"],"summary":"Verified both edits."}"""
+          : """{"decision":"stop_blocked","summary":"The required edits were not observed."}""";
+      else if (current.StartsWith("SUPERVISION_COMPLETE_V1", StringComparison.Ordinal))
+        answer = """{"decision":"complete_goal","finalAnswer":"Verified both edits."}""";
+      else if (current.StartsWith("SUPERVISION_PARTIAL_REVIEW_V1", StringComparison.Ordinal))
+        answer = """{"summary":"The first edit was preserved."}""";
+      else if (!availableTools.Contains(correction ? "replace_text" : "create_file", StringComparer.Ordinal))
+        call = new { id = "grant-edits", function = new { name = LocalActionPlanner.RequestToolsetTool, arguments = new { tools = new[] { "create_file", "replace_text" }, reason = "Apply the requested edits." } } };
+      else if (!correction && !tools.Any(message => message.ToolName == "create_file"))
+        call = new { id = "first-edit", function = new { name = "create_file", arguments = new { path, content = initial } } };
+      else if (!availableTools.Contains("replace_text", StringComparer.Ordinal))
+        call = new { id = "grant-replace", function = new { name = LocalActionPlanner.RequestToolsetTool, arguments = new { tools = new[] { "replace_text" }, reason = "Apply the remaining change." } } };
+      else if (!tools.Any(message => message.ToolName == "read_file") ||
+        (tools.LastOrDefault()?.ToolName == "replace_text" && correction))
+        call = new { id = $"read-{tools.Length}", function = new { name = "read_file", arguments = new { path } } };
+      else if (!correction || !tools.Any(message => message.ToolName == "replace_text"))
+      {
+        var oldText = correction ? "status=pending" : needsUser && repairingProposal ? "status=older" : "status=outdated";
+        call = new { id = "replace-status", function = new { name = "replace_text", arguments = new { path, oldText, newText = "status=done" } } };
+      }
+      else
+        answer = "Verified the current file after updating the status.";
+
+      await WriteStreamingToolResponseAsync(context.Response, model, answer, null,
+        call is null ? null : new[] { call }, 0, cancellationToken);
+      return;
+    }
+
+    var repetitionRole = messages.LastOrDefault(message => message.Role == "user"
+      && message.Content.StartsWith("SUPERVISION_", StringComparison.Ordinal)
+      && message.Content.Contains("repeated search progress fixture", StringComparison.Ordinal));
+    if (repetitionRole is not null)
+    {
+      const string criterion = "hello.txt must contain the exact text hello world today.";
+      var current = repetitionRole.Content;
+      var tools = messages.Where(message => message.Role == "tool").ToArray();
+      var searches = tools.Count(message => message.ToolName == "search_text");
+      var created = tools.Any(message => message.ToolName == "create_file");
+      static bool AskedToCompare(RecordedMessage message) => message.Content.StartsWith(NativeSteeringTurn.MessagePrefix, StringComparison.Ordinal)
+        && message.Content.Contains("state the hypothesis", StringComparison.Ordinal);
+      var asked = messages.Any(AskedToCompare);
+      var confirmed = messages.Any(message => message.Role == "assistant" && message.Content.StartsWith("WORKER CHECK-IN", StringComparison.Ordinal));
+      var verified = tools.Any(message => message.ToolName == "read_file");
+      var answer = "I will compare aliases for the same record and create the requested artifact.";
+      object? call = null;
+      if (current.StartsWith("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal))
+        answer = $$"""{"decision":"dispatch_work","items":[{"objective":"repeated search progress fixture create hello.txt","acceptanceCriteria":["{{criterion}}"],"evidencePaths":["hello.txt"]}]}""";
+      else if (current.StartsWith("SUPERVISION_WORKER_INTERVENTION_V1", StringComparison.Ordinal))
+        answer = """{"decision":"wait","summary":"Comparing aliases is valid and the Worker will now create the artifact."}""";
+      else if (current.StartsWith("SUPERVISION_VERIFY_V1", StringComparison.Ordinal)
+        && current.Contains("\"content\":\"hello world today\"", StringComparison.Ordinal))
+        answer = $$"""{"decision":"accept_work","evidenceRevision":{{ExtractSupervisionEvidenceRevision(current)}},"coveredCriteria":["{{criterion}}"],"summary":"Verified hello.txt."}""";
+      else if (current.StartsWith("SUPERVISION_VERIFY_V1", StringComparison.Ordinal))
+        answer = """{"decision":"stop_blocked","summary":"The Host did not observe the required artifact."}""";
+      else if (current.StartsWith("SUPERVISION_COMPLETE_V1", StringComparison.Ordinal))
+        answer = """{"decision":"complete_goal","finalAnswer":"Verified hello.txt."}""";
+      else if (asked && !confirmed)
+        answer = "WORKER CHECK-IN: I tested whether the aliases occur on different lines. They refer to one record, so I will create the requested artifact now.";
+      else if (searches < 4)
+      {
+        var queries = searches switch
+        {
+          0 => new[] { "anchor", "missing alias" },
+          1 or 2 => ["alias", "missing alias"],
+          _ => ["equivalent", "missing alias"]
+        };
+        call = new { id = $"compare-{searches}", function = new { name = "search_text", arguments = new { path = "search-progress.txt", queries } } };
+      }
+      else if (!confirmed)
+      {
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return;
+      }
+      else if (!created && !availableTools.Contains("create_file", StringComparer.Ordinal))
+        call = new { id = "grant-output", function = new { name = LocalActionPlanner.RequestToolsetTool, arguments = new { tools = new[] { "create_file" }, reason = "Deliver the artifact." } } };
+      else if (!created)
+        call = new { id = "write-output", function = new { name = "create_file", arguments = new { path = "hello.txt", content = "hello world today" } } };
+      else if (!verified)
+        call = new { id = "read-output", function = new { name = "read_file", arguments = new { path = "hello.txt" } } };
+      else answer = "Created and verified hello.txt.";
+
+      await WriteStreamingToolResponseAsync(context.Response, model, answer, null,
+        call is null ? null : new[] { call }, 0, cancellationToken);
+      return;
+    }
+
+    var manualSupervisorSteer = messages.Any(message => message.Role == "user"
+      && message.Content.Contains("manual supervisor steering fixture", StringComparison.Ordinal));
+    if (manualSupervisorSteer || messages.Any(message => message.Role == "user"
+      && message.Content.Contains("equivalent reads supervisor fixture", StringComparison.Ordinal)))
+    {
+      if (messages.Any(message => message.Role == "user" && message.Content.StartsWith("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal)))
+      {
+        var objectiveMarker = manualSupervisorSteer ? "manual supervisor steering fixture" : "equivalent reads supervisor fixture";
+        if (!manualSupervisorSteer && !messages.Any(message => message.ToolName == "read_files"))
+        {
+          var read = new { id = "supervisor-handoff-read", function = new { name = "read_files", arguments = new { files = new[] { new { path = "supervisor-proof.txt" }, new { path = "steering-proof.txt" } } } } };
+          await WriteStreamingToolResponseAsync(context.Response, model, "I will read both relevant files before assigning the work.",
+            null, new[] { read }, 0, cancellationToken);
+          return;
+        }
+        await WriteStreamingToolResponseAsync(context.Response, model,
+          $$"""{"decision":"dispatch_work","items":[{"objective":"{{objectiveMarker}} create file hello.txt with exact text hello world today","acceptanceCriteria":["hello.txt must contain the exact text hello world today."],"evidencePaths":["hello.txt","supervisor-proof.txt","steering-proof.txt"],"findings":["Confirmed the data contract in supervisor-proof.txt."],"planSteps":["Read the source files again","Create and check the expected artifact"]}]}""",
+          null, null, 0, cancellationToken);
+        return;
+      }
+      if (messages.Any(message => message.Role == "user" && message.Content.StartsWith("SUPERVISION_WORKER_INTERVENTION_V1", StringComparison.Ordinal)))
+      {
+        await WriteStreamingToolResponseAsync(context.Response, model,
+          """{"decision":"retry","summary":"Use the verified read of steering-proof.txt and create hello.txt without repeating that inspection."}""",
+          null, null, 0, cancellationToken);
+        return;
+      }
+      var hasManualSteer = manualSupervisorSteer && messages.Any(message => message.Role == "user"
+        && message.Content == NativeSteeringTurn.MessagePrefix + "Create the artifact now. MANUAL_SUPERVISED_STEER");
+      if (hasManualSteer || messages.Any(message => message.Role == "user"
+        && message.Content.StartsWith("SUPERVISION_CORRECTION_V1", StringComparison.Ordinal)))
+      {
+        var created = messages.Any(message => message.Role == "tool" && message.ToolName == "create_file");
+        var verified = created && messages.Any(message => message.Role == "tool" && message.ToolName == "read_file");
+        object? call = verified ? null : created
+          ? new { id = "verify-correction", function = new { name = "read_file", arguments = new { path = "hello.txt" } } }
+          : availableTools.Contains("create_file", StringComparer.Ordinal)
+            ? new { id = "create-correction", function = new { name = "create_file", arguments = new { path = "hello.txt", content = "hello world today" } } }
+            : new
+            {
+              id = "grant-correction",
+              function = new
+              {
+                name = LocalActionPlanner.RequestToolsetTool,
+                arguments = new { tools = new[] { "create_file" }, reason = "Create the requested artifact." }
+              }
+            };
+        await WriteStreamingToolResponseAsync(context.Response, model,
+          verified ? "Created and verified hello.txt." : "I will create and verify the requested artifact.",
+          null, call is null ? null : new[] { call }, 0, cancellationToken);
+        return;
+      }
+      if (messages.Any(message => message.Role == "user" && message.Content.StartsWith("SUPERVISION_WORKER_V1", StringComparison.Ordinal))
+        && !messages.Any(message => message.Role == "user" && message.Content.StartsWith("SUPERVISION_CORRECTION_V1", StringComparison.Ordinal)))
+      {
+        if (manualSupervisorSteer)
+        {
+          await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+          return;
+        }
+        var seen = messages.Count(message => message.Role == "tool");
+        if (seen < 2)
+        {
+          object call = seen == 0
+            ? new { id = "cover-batch", function = new { name = "read_files", arguments = new { files = new[] { new { path = "steering-proof.txt" } } } } }
+            : new { id = "repeat-slice", function = new { name = "read_file", arguments = new { path = "steering-proof.txt", offsetBytes = 0, lengthBytes = 5 } } };
+          await WriteStreamingToolResponseAsync(context.Response, model, "I will inspect the relevant file.", null,
+            new[] { call }, 0, cancellationToken);
+          return;
+        }
+        if (messages.Any(message => message.Role == "user" && message.Content.StartsWith(NativeSteeringTurn.MessagePrefix, StringComparison.Ordinal)))
+        {
+          context.Response.ContentType = "application/x-ndjson";
+          context.Response.SendChunked = true;
+          await WriteToolChunkAsync(context.Response, model, "", "Reviewing the question.", null, false, cancellationToken);
+        }
+        await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        return;
+      }
+    }
+
+    if (messages.Any(message => message.Role == "user" && message.Content.StartsWith("Native steering fixture:", StringComparison.Ordinal)))
+    {
+      var steered = messages.Any(message => message is { Role: "user", Content: NativeSteeringTurn.MessagePrefix + "Please confirm the steering proof now." });
+      var firstRead = !steered && !messages.Any(message => message.Role == "tool");
+      var calls = firstRead ? new[] { new { id = "steering-read", function = new { name = "read_file", arguments = new { path = "steering-proof.txt" } } } } : null;
+      await WriteStreamingToolResponseAsync(context.Response, model,
+        steered ? "Steering proof confirmed." : firstRead ? "I will inspect the requested file." : "Superseded answer.",
+        null, calls, 0, cancellationToken);
+      return;
+    }
+
+    if (GpuAllocationBlocked?.Invoke(recorded) == true)
+    {
+      await WriteJsonAsync(context.Response, HttpStatusCode.InternalServerError,
+        new { error = "CUDA out of memory" }, cancellationToken);
+      return;
+    }
 
     var backgroundPrompt = messages.LastOrDefault(message => message.Role == "user" && message.Content.StartsWith("Background source fixture ", StringComparison.Ordinal));
     if (backgroundPrompt is not null)
@@ -2639,6 +2918,46 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       entry => IsExecuteObjective(entry.message)
     ).Last();
     var current = currentEntry.message.Content;
+    if (hasTools && current.Contains("NATIVE_EXISTING_FILE_RECOVERY", StringComparison.Ordinal))
+    {
+      const string path = "existing.txt";
+      var toolResults = messages.Skip(currentEntry.index + 1).Where(message => message.Role == "tool").ToArray();
+      object Call(string id, string name, object arguments) => new { id, function = new { name, arguments } };
+      var batch = current.Contains("batch", StringComparison.Ordinal);
+      var create = batch ? "create_files" : "create_file";
+      object? call = toolResults.Length switch
+      {
+        0 => Call("grant", LocalActionPlanner.RequestToolsetTool, new
+        {
+          tools = new[] { create, "get_file_info", "read_file", "write_file", "replace_text" },
+          reason = "Inspect and edit the existing file safely."
+        }),
+        1 => Call("metadata", "get_file_info", new { path }),
+        2 when batch => Call("create", create, new
+        {
+          files = new[]
+          {
+            new { path = "unapplied-sibling.txt", content = "must remain absent" },
+            new { path, content = "blind replacement" }
+          }
+        }),
+        2 => Call("create", create, new { path, content = "blind replacement" }),
+        3 => Call("blind-write", "write_file", new { path, content = "blind replacement" }),
+        4 => Call("inspect", "read_file", new { path }),
+        5 => Call("edit", "replace_text", new { path, oldText = "before", newText = "after" }),
+        6 => Call("verify", "read_file", new { path }),
+        _ => null
+      };
+      var reply = call is null ? "NATIVE_EXISTING_FILE_RECOVERY_OK" : "I will inspect the existing file and preserve its unrelated content.";
+      var calls = call is null ? null : new[] { call };
+      if (stream)
+        await WriteStreamingToolResponseAsync(response, model, reply, null, calls, 0, cancellationToken);
+      else
+        await WriteJsonAsync(response, HttpStatusCode.OK,
+          new { model, message = new { role = "assistant", content = reply, tool_calls = calls }, done = true }, cancellationToken);
+      return;
+    }
+
     if (current.Contains("NATIVE_MULTITOOL_V1", StringComparison.Ordinal))
     {
       var prior = messages.Skip(currentEntry.index + 1).Where(message => message.Role == "tool").ToArray();
@@ -2845,10 +3164,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       && availableTools.Contains("create_file", StringComparer.Ordinal)
       && (
         current.Contains("always output limit", StringComparison.OrdinalIgnoreCase)
-        || !activeMessages.Any(message => message.Content.StartsWith(
-          "LOCAL_ACTION_PLANNING_CORRECTION",
-          StringComparison.Ordinal
-        ))
+        || _generationAttempts.TryAdd($"planner-output-limit:{model}:{current}", 1)
       )
     )
     {
@@ -3522,6 +3838,18 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
         actionResults,
         allContent
       );
+    }
+    else if (current.Contains("deferred queue independent item", StringComparison.Ordinal))
+    {
+      var created = actionResults.Any(result => result.ToolName == "create_file");
+      var read = actionResults.Any(result => result.ToolName == "read_file");
+      plan = new
+      {
+        tool = !created ? "create_file" : !read ? "read_file" : null,
+        arguments = !created ? (object)new { path = "ready.txt", content = "ready" }
+          : !read ? new { path = "proof.txt" } : new { },
+        explanation = "Write the independent result and read the related proof."
+      };
     }
     else if (!hasPlan)
     {
@@ -4528,9 +4856,17 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     const string validHtml = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Snake Game</title><link rel=\"stylesheet\" href=\"styles.css\"></head><body><main><h1>Snake Game</h1><p id=\"score\">Score: 0</p><canvas id=\"game\" width=\"320\" height=\"320\"></canvas><button id=\"start\" type=\"button\">Start game</button></main><script src=\"app.js\"></script></body></html>";
     const string css = "body{margin:0;min-height:100vh;display:grid;place-items:center;background:#111827;color:#f8fafc;font-family:system-ui}main{text-align:center}canvas{display:block;background:#0f172a;border:2px solid #7c9cff;border-radius:12px;margin:1rem auto}button{padding:.7rem 1rem;border:0;border-radius:999px;background:#7c9cff;color:#07111f;font-weight:700}";
     const string script = "const canvas=document.querySelector('#game');const context=canvas.getContext('2d');let x=8;function draw(){context.clearRect(0,0,320,320);context.fillStyle='#7c9cff';context.fillRect(x*16,8*16,16,16)}document.querySelector('#start').addEventListener('click',()=>{x=(x+1)%20;draw()});draw();";
-    var html = string.Equals(failureMode, "missing-asset", StringComparison.Ordinal)
-      ? validHtml.Replace("<main>", "<img src=\"missing-board.png\" alt=\"Board\"><main>", StringComparison.Ordinal)
-      : validHtml;
+    var html = failureMode switch
+    {
+      "missing-asset" => validHtml.Replace("<main>", "<img src=\"missing-board.png\" alt=\"Board\"><main>", StringComparison.Ordinal),
+      "unquoted-assets" => validHtml
+        .Replace("rel=\"stylesheet\" href=\"styles.css\"", "rel=stylesheet href=styles.css", StringComparison.Ordinal)
+        .Replace("src=\"app.js\"", "src=app.js", StringComparison.Ordinal),
+      "commented-assets" => validHtml
+        .Replace("<link rel=\"stylesheet\" href=\"styles.css\">", "<!-- <link rel=\"stylesheet\" href=\"styles.css\"> -->", StringComparison.Ordinal)
+        .Replace("<script src=\"app.js\"></script>", "<!-- <script src=\"app.js\"></script> -->", StringComparison.Ordinal),
+      _ => validHtml
+    };
     var createdFiles = string.Equals(failureMode, "extra-collection-files", StringComparison.Ordinal)
       ? new[]
       {
@@ -5412,6 +5748,9 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       "Recover after malformed process",
       StringComparison.OrdinalIgnoreCase
     ) || objective.Contains(
+      "Recover after the Windows Python shortcut",
+      StringComparison.OrdinalIgnoreCase
+    ) || objective.Contains(
       "Recover after outside process path",
       StringComparison.OrdinalIgnoreCase
     ) || objective.Contains(
@@ -5426,6 +5765,27 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     string allContent
   )
   {
+    if (objective.Contains("Recover after the Windows Python shortcut", StringComparison.OrdinalIgnoreCase))
+    {
+      if (results.Any(result => result.Content.Contains("PYTHON_FALLBACK_OK", StringComparison.Ordinal)))
+        return new { tool = (string?)null, arguments = (object)new { }, explanation = "The Python validation passed." };
+
+      var alternativeOffered = results.Any(result => result.ToolName == "run_process"
+        && result.Content.Contains("PROCESS_EXECUTABLE_UNAVAILABLE", StringComparison.Ordinal));
+      return new
+      {
+        tool = (string?)"run_process",
+        arguments = (object)new
+        {
+          executable = alternativeOffered ? "python" : "python3",
+          arguments = new[] { "alias-recovery.py" },
+          workingDirectory = ".",
+          timeoutSeconds = 10
+        },
+        explanation = "Run the Python validation in the workspace."
+      };
+    }
+
     if (objective.Contains(
       "Qwen premature completion correction",
       StringComparison.OrdinalIgnoreCase
@@ -6574,6 +6934,11 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     out string decision
   )
   {
+    if (current.Contains("SUPERVISION_PARTIAL_REVIEW_V1", StringComparison.Ordinal))
+    {
+      decision = """{"decision":"stop_blocked","summary":"Check the remaining acceptance criteria against the verified artifacts."}""";
+      return true;
+    }
     var incremental = current.Contains(
       "supervision incremental correction",
       StringComparison.OrdinalIgnoreCase
@@ -6581,6 +6946,67 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     var criterion = incremental
       ? "hello.txt must contain keep this followed by fixed."
       : "hello.txt must contain the exact text hello world today.";
+    const string deferredFirstCriterion = "The initial artifact must have the required final text.";
+    const string deferredSecondCriterion = "The independent artifact and its proof must both be present.";
+    if (current.Contains("deferred queue fixture", StringComparison.Ordinal)
+      && current.Contains("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal))
+    {
+      decision = JsonSerializer.Serialize(new
+      {
+        decision = "dispatch_work",
+        items = new[]
+        {
+          new
+          {
+            objective = current.Contains("accept after ready", StringComparison.Ordinal)
+              ? "deferred queue first item accept after ready: no progress supervision create file hello.txt"
+              : "deferred queue first item: no progress supervision create file hello.txt with content hello world today",
+            acceptanceCriteria = new[] { deferredFirstCriterion },
+            evidencePaths = new[] { "hello.txt", "ready.txt" }
+          },
+          new
+          {
+            objective = "deferred queue independent item: create ready.txt and read proof.txt",
+            acceptanceCriteria = new[] { deferredSecondCriterion },
+            evidencePaths = new[] { "ready.txt" }
+          }
+        }
+      }, CompactJsonOptions);
+      return true;
+    }
+
+    if (current.Contains("SUPERVISION_VERIFY_V1", StringComparison.Ordinal)
+      && current.Contains("deferred queue first item", StringComparison.Ordinal))
+    {
+      var canAccept = current.Contains("accept after ready", StringComparison.Ordinal)
+        && current.Contains("\"path\":\"ready.txt\",\"state\":\"read\"", StringComparison.Ordinal);
+      decision = JsonSerializer.Serialize(new
+      {
+        decision = canAccept ? "accept_work" : "reject_work",
+        evidenceRevision = ExtractSupervisionEvidenceRevision(current),
+        coveredCriteria = canAccept ? new[] { deferredFirstCriterion } : null,
+        summary = canAccept ? "The fresh review confirmed the independent artifact is now present." : null,
+        discrepancy = canAccept ? null : "The first artifact still has the old text.",
+        correctiveBrief = canAccept ? null : "Preserve the useful files and correct the first artifact."
+      }, CompactJsonOptions);
+      return true;
+    }
+
+    if (current.Contains("SUPERVISION_VERIFY_V1", StringComparison.Ordinal)
+      && current.Contains("deferred queue independent item", StringComparison.Ordinal))
+    {
+      var hasProof = current.Contains("\"path\":\"proof.txt\"", StringComparison.Ordinal)
+        && current.Contains("\"content\":\"proof from the independent workspace file\"", StringComparison.Ordinal);
+      decision = JsonSerializer.Serialize(new
+      {
+        decision = hasProof ? "accept_work" : "stop_blocked",
+        evidenceRevision = ExtractSupervisionEvidenceRevision(current),
+        coveredCriteria = new[] { deferredSecondCriterion },
+        summary = hasProof ? "The independent work has Host-observed proof." : "The snapshot omitted the read-only proof."
+      }, CompactJsonOptions);
+      return true;
+    }
+
     const string autonomousDeleteCriterion = "obsolete.txt must be absent.";
     const string autonomousExistingDownloadCriterion = "assets/model.glb stays unchanged and the replacement URL is reported.";
     var autonomousDelete = current.Contains(
@@ -6806,6 +7232,21 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     }
     if (current.Contains("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal))
     {
+      if (current.Contains("supervision large file ledger", StringComparison.OrdinalIgnoreCase))
+      {
+        decision = JsonSerializer.Serialize(new
+        {
+          decision = "dispatch_work",
+          items = Enumerable.Range(0, 2).Select(batch => new
+          {
+            objective = $"Verify evidence files for batch {batch + 1}.",
+            acceptanceCriteria = new[] { $"Evidence for batch {batch + 1} is present." },
+            evidencePaths = Enumerable.Range(batch * 33, 33).Select(index => $"ledger-{index:00}.txt")
+              .Append($"./ledger-{batch * 33:00}.txt").ToArray()
+          }).ToArray()
+        }, CompactJsonOptions);
+        return true;
+      }
       if (current.Contains(
         "supervision requirement modality",
         StringComparison.OrdinalIgnoreCase
@@ -7071,7 +7512,16 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
                       ? "Claude Code-3 (Jogo da Velha): criar o jogo em hello.txt com o conteúdo hello world today; long supervision reasoning stream with deliberately verbose implementation details that belong in the worker objective, not in the visible plan bullet"
                   : "create file hello.txt with content hello world today",
               acceptanceCriteria = new[] { criterion },
-              evidencePaths = new[] { "hello.txt" }
+               evidencePaths = new[] { "hello.txt" },
+               planSteps = current.Contains("compact supervisor plan title", StringComparison.OrdinalIgnoreCase)
+                 ? new[]
+                 {
+                   "Inspecionar o conteúdo existente de hello.txt",
+                   "Identificar a diferença em relação ao texto solicitado",
+                   "Aplicar apenas a alteração faltante",
+                   "Reler hello.txt e conferir o texto exato"
+                 }
+                 : null
             }
           }
         },
@@ -7161,7 +7611,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
             decision = "reject_work",
             evidenceRevision,
             discrepancy = "hello.txt does not contain the required word today.",
-            correctiveBrief = "write file hello.txt with content hello world today"
+            correctiveBrief = "write file hello.txt with content hello world today. Example expected line: hello world today. Verify by reading the resulting line."
           },
           CompactJsonOptions
         );
@@ -7443,7 +7893,8 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
         arguments = JsonSerializer.SerializeToElement(new { path = "read-b.txt", offsetBytes = 0, lengthBytes = 512 });
       var tool = adaptiveRead.Content.Contains("adaptive file read batch", StringComparison.Ordinal)
         ? "read_files" : adaptiveRead.Content.Contains("adaptive file read list", StringComparison.Ordinal)
-          ? "list_files" : "read_file";
+          ? "list_files" : adaptiveRead.Content.Contains("adaptive file read search", StringComparison.Ordinal)
+            ? "search_text" : "read_file";
       await WriteStreamingToolResponseAsync(response, model,
         completed ? "Adaptive file evidence collected." : string.Empty, null,
         completed ? null : new[] { new { function = new { name = tool, arguments } } },
@@ -7674,6 +8125,27 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
           index => $"Streaming paragraph {index}: {new string('s', 40)}"
         )
       );
+    }
+
+    if (current.Contains("plain code block layout", StringComparison.OrdinalIgnoreCase))
+    {
+      return """
+        Output before the blocks.
+
+        ```
+        first log line
+        ```
+
+        Text between the blocks.
+
+        ```tool-log
+        second log line
+        ```
+
+        ```csharp
+        Console.WriteLine("recognized language");
+        ```
+        """;
     }
 
     if (current.Contains(
@@ -8391,7 +8863,8 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
     HttpListenerResponse response,
     HttpStatusCode statusCode,
     object payload,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool includeDefaultUsage = true
   )
   {
     var node = JsonSerializer.SerializeToNode(
@@ -8399,7 +8872,7 @@ internal sealed partial class FakeOllamaServer : IAsyncDisposable
       TestJson.Options
     );
     if (
-      statusCode == HttpStatusCode.OK
+      includeDefaultUsage && statusCode == HttpStatusCode.OK
       && node is JsonObject root
       && root["done"]?.GetValue<bool>() == true
     )

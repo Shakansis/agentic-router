@@ -21,7 +21,7 @@ public sealed class HostFileReadPolicy(ITokenEstimator tokens)
   public const string Guidance = "Prefer one complete read of a relevant file when it fits the available context; "
     + "prefer read_files for multiple relevant files, ordered by priority, and native parallel reads when supported. "
     + "Avoid unnecessary chunks. Host file reads adapt to the aggregate remaining context, returning truncation metadata "
-    + "and nextOffsetBytes when partial. Continue at that exact byte offset only when more evidence is needed. "
+    + "and nextOffsetBytes when partial. If a batch returns nextFileIndex, continue from that zero-based entry in the original file list. Continue only when more evidence is needed. "
     + "A large file does not forbid a smaller read. When context is exhausted the Host compacts context and retries "
     + "the existing objective; do not bypass a read failure through a process or unrelated capability. "
     + "These Host limits do not limit harness-native file tools.";
@@ -242,15 +242,30 @@ public sealed class HostFileReadPolicy(ITokenEstimator tokens)
       if (read.Code is not null) result["code"] = read.Code;
       return result;
     }
-    string Envelope(IReadOnlyList<JsonObject> files) => JsonSerializer.Serialize(new { files, availableContextTokens });
+    string Envelope(IReadOnlyList<JsonObject> files) => JsonSerializer.Serialize(new
+    {
+      files,
+      availableContextTokens,
+      nextFileIndex = files.Count < requests.Count ? files.Count : (int?)null
+    });
     var budget = availableContextTokens ?? long.MaxValue;
     var candidates = loaded.Select((file, index) => Node(index, Prepare(file, availableContextTokens))).ToArray();
     var output = Envelope(candidates);
     if (MeasureResult(output) <= budget) return new HostFileRead(output, null, candidates.All(file => file["truncated"]?.GetValue<bool>() == false));
     var empty = loaded.Select((file, index) => Node(index, Prepare(file, 0))).ToArray();
+    var admitted = empty.Length;
+    if (MeasureResult(Envelope(empty)) > budget)
+    {
+      var metadataBudget = budget - Math.Min(UsefulReadTokens, budget / 4);
+      while (admitted > 0 && MeasureResult(Envelope(empty[..admitted])) > metadataBudget) admitted--;
+    }
+    if (admitted == 0)
+      return new HostFileRead("The read batch metadata does not fit the remaining context. Use fewer entries or compact the context.",
+        null, false, "FILE_READ_CONTEXT_EXHAUSTED");
+    empty = empty[..admitted];
     var remaining = Math.Max(0, budget - MeasureResult(Envelope(empty)));
     var allocated = new List<JsonObject>();
-    for (var index = 0; index < loaded.Length; index++)
+    for (var index = 0; index < admitted; index++)
     {
       var read = Prepare(loaded[index], remaining);
       var node = Node(index, read);
@@ -271,8 +286,9 @@ public sealed class HostFileReadPolicy(ITokenEstimator tokens)
       allocated[index] = Node(index, Prepare(loaded[index], reducedBudget));
       output = Envelope(allocated);
     }
-    return new HostFileRead(output, null, allocated.All(file => file["truncated"]?.GetValue<bool>() == false),
-      allocated.All(file => file["content"]?.GetValue<string>().Length == 0) ? "FILE_READ_CONTEXT_EXHAUSTED" : null);
+    return new HostFileRead(output, null, admitted == requests.Count && allocated.All(file => file["truncated"]?.GetValue<bool>() == false),
+      allocated.All(file => file["content"]?.GetValue<string>().Length == 0 && file["truncated"]?.GetValue<bool>() == true)
+        ? "FILE_READ_CONTEXT_EXHAUSTED" : null);
   }
 
   private sealed record LoadedFile(long Offset, int? RequestedLength, long Size, long Start,

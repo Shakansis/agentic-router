@@ -98,7 +98,9 @@ public sealed record ChatMessageContentBlock(
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
   string? Id = null,
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-  string? RenderedHtml = null
+  string? RenderedHtml = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? AuthorRole = null
 );
 
 public sealed record TraceDiagnosticReference(
@@ -153,7 +155,9 @@ public sealed record ChatRequest(
   int? HistoryMessageIndex = null,
   string? Specialist = null,
   AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow = null,
-  BackgroundBrowserReference? BackgroundBrowser = null
+  BackgroundBrowserReference? BackgroundBrowser = null,
+  int? Seed = null,
+  int? ContextWindowOverrideTokens = null
 )
 {
   [JsonIgnore]
@@ -308,6 +312,8 @@ public sealed record SessionSummaryRecord(
   bool Generated
 );
 
+public sealed record ConversationContextWindow(string Model, int? Tokens);
+
 public sealed record ConversationSessionRecord(
   int SchemaVersion,
   string Id,
@@ -341,7 +347,9 @@ public sealed record ConversationSessionRecord(
   int ContextProjectionTargetBytes = 0,
   [property: JsonIgnore]
   long LastHistoryWriteBytes = 0,
-  string? Specialist = null
+  string? Specialist = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  ConversationContextWindow? ComposerContextWindow = null
 );
 
 public sealed record RenameConversationSessionRequest(
@@ -493,7 +501,10 @@ public sealed record ContextUsageView(
   long? PromptEvalDurationNanoseconds = null,
   long? EvalDurationNanoseconds = null,
   int? RequestedContextTokens = null,
-  int? ModelMaximumContextTokens = null
+  int? ModelMaximumContextTokens = null,
+  long? PrefillTokens = null,
+  long? DraftTokens = null,
+  long? AcceptedDraftTokens = null
 );
 
 public sealed record TrustedWorkspaceRequest(
@@ -818,7 +829,9 @@ public sealed record ExecutionInferenceMetrics(
   double? ModelLoadMilliseconds = null,
   string? FirstTokenTimingSource = null,
   double? PrefillMilliseconds = null,
-  string? TelemetryError = null
+  string? TelemetryError = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  PartialExecutionInferenceMetrics? Partial = null
 )
 {
   public double? TokensPerSecond => OutputTokens is > 0 && GenerationMilliseconds is > 0
@@ -835,22 +848,60 @@ public sealed record ExecutionInferenceMetrics(
     var first = previous.FirstInferenceDispatchedAt is null
       || previous.FirstInferenceDispatchedAt <= next.FirstInferenceDispatchedAt
       || next.FirstInferenceDispatchedAt is null ? previous : next;
+    var outputTokens = previous.OutputTokens + next.OutputTokens;
+    var generationMilliseconds = previous.GenerationMilliseconds + next.GenerationMilliseconds;
     return new ExecutionInferenceMetrics(
-      previous.OutputTokens + next.OutputTokens,
-      previous.GenerationMilliseconds + next.GenerationMilliseconds,
+      outputTokens,
+      generationMilliseconds,
       first.FirstInferenceDispatchedAt,
       first.TimeToFirstTokenMilliseconds,
-      previous.GenerationTimingSource == next.GenerationTimingSource
-        ? previous.GenerationTimingSource
-        : previous.GenerationTimingSource is "request-estimate" or "mixed-estimate"
-          || next.GenerationTimingSource is "request-estimate" or "mixed-estimate" ? "mixed-estimate" : "mixed",
+      CombineTimingSources(previous.GenerationTimingSource, next.GenerationTimingSource),
       first.DispatchToFirstTokenMilliseconds,
       first.ModelLoadMilliseconds,
       first.FirstTokenTimingSource,
       previous.PrefillMilliseconds + next.PrefillMilliseconds,
-      previous.TelemetryError ?? next.TelemetryError
+      previous.TelemetryError ?? next.TelemetryError,
+      outputTokens is null || generationMilliseconds is null ? CombinePartial(previous, next) : null
     );
   }
+
+  private static PartialExecutionInferenceMetrics? CombinePartial(ExecutionInferenceMetrics previous, ExecutionInferenceMetrics next)
+  {
+    var first = previous.GetMeasuredMetrics();
+    var second = next.GetMeasuredMetrics();
+    if (first is null || second is null) return first ?? second;
+    return new(
+      first.OutputTokens + second.OutputTokens,
+      first.TimedOutputTokens + second.TimedOutputTokens,
+      (first.GenerationMilliseconds + second.GenerationMilliseconds) ?? first.GenerationMilliseconds ?? second.GenerationMilliseconds,
+      first.GenerationMilliseconds is null ? second.GenerationTimingSource
+        : second.GenerationMilliseconds is null ? first.GenerationTimingSource
+        : CombineTimingSources(first.GenerationTimingSource, second.GenerationTimingSource)
+    );
+  }
+
+  private PartialExecutionInferenceMetrics? GetMeasuredMetrics()
+  {
+    if (Partial is not null || OutputTokens is not >= 0) return Partial;
+    return GenerationMilliseconds is >= 0
+      ? new(OutputTokens.Value, OutputTokens.Value, GenerationMilliseconds.Value, GenerationTimingSource)
+      : new(OutputTokens.Value, 0, null, null);
+  }
+
+  private static string? CombineTimingSources(string? first, string? second) => first == second ? first
+    : first is "request-estimate" or "mixed-estimate" || second is "request-estimate" or "mixed-estimate"
+      ? "mixed-estimate" : "mixed";
+}
+
+public sealed record PartialExecutionInferenceMetrics(
+  long OutputTokens,
+  long TimedOutputTokens,
+  double? GenerationMilliseconds,
+  string? GenerationTimingSource
+)
+{
+  public double? TokensPerSecond => TimedOutputTokens > 0 && GenerationMilliseconds is > 0
+    ? TimedOutputTokens * 1000d / GenerationMilliseconds.Value : null;
 }
 
 public sealed record ExecutionTimingView(
@@ -876,7 +927,8 @@ public sealed record ExecutionRoutingEvidence(
   string Reason,
   bool Fallback,
   string? FallbackReason,
-  IReadOnlyList<string> SupportingRunIds
+  IReadOnlyList<string> SupportingRunIds,
+  string? SelectionBasis = null
 );
 
 public sealed record ExecutionFileReview(
@@ -1023,7 +1075,11 @@ public sealed record SupervisionWorkItemProgressView(
   string Id,
   string Objective,
   string Status,
-  int AttemptCount
+  int AttemptCount,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? LastDiscrepancy = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? PlanOutline = null
 );
 
 public sealed record SupervisionProgressView(
@@ -1050,7 +1106,14 @@ public sealed record SupervisionProgressView(
   string? SupervisorGpu = null,
   string? SupervisorRuntime = null,
   IReadOnlyList<string>? CompletionSummary = null,
-  ExecutionInferenceMetrics? InferenceMetrics = null
+  ExecutionInferenceMetrics? InferenceMetrics = null,
+  string? SupervisorHarness = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  ExecutionInferenceMetrics? WorkerInferenceMetrics = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  ExecutionInferenceMetrics? SupervisorInferenceMetrics = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? WaitCode = null
 );
 
 public sealed record ExecutionCompletionReport(string Status, string Model, string Text);
@@ -1098,7 +1161,9 @@ public sealed record ChatStreamEvent(
   AgenticRouter.Api.Sessions.HostFileProgress? HostFileProgress = null,
   NativeToolExecutionTelemetry? ToolExecution = null,
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-  AgenticRouter.Api.Chat.ToolWindowOutput? ToolWindow = null
+  AgenticRouter.Api.Chat.ToolWindowOutput? ToolWindow = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? AuthorRole = null
 );
 
 public sealed record NativeToolExecutionTelemetry(

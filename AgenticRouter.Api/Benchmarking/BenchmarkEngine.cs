@@ -114,13 +114,16 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
       providerEndpoint,
       cancellationToken
     );
-    gpu = (await _modelGpuAffinities.ResolveAsync(
-      settings, model.Name, settings.DefaultGpu, cancellationToken
-    )).GpuSelection;
-    providerEndpoint = (await _managedOllamaServers.ResolveAsync(
-      providerEndpoint, gpu, settings.DefaultGpu, contextTokens, cancellationToken
-    )).Endpoint;
+    if (model.Provider == ModelProviderIds.OllamaLocal)
+    {
+      gpu = (await _modelGpuAffinities.ResolveAsync(settings, model.Name, settings.DefaultGpu, cancellationToken)).GpuSelection;
+      providerEndpoint = (await _managedOllamaServers.ResolveAsync(
+        providerEndpoint, gpu, settings.DefaultGpu, contextTokens, cancellationToken)).Endpoint;
+    }
+    else gpu = OllamaGpuSelection.Auto;
     var harness = await ResolveHarnessAsync(request.Harness, cancellationToken);
+    if (model.Provider == ModelProviderIds.Strata && harness.Adapter.Definition.Id != HarnessIds.Native)
+      throw new BenchmarkRequestException("benchmark-harness-provider-unsupported", "Strata requires the Native harness.", "harness");
     return await RunTestAsync(
       test,
       model,
@@ -204,7 +207,7 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
       name,
       installedModels.FirstOrDefault(candidate =>
         string.Equals(candidate.Name, name, StringComparison.OrdinalIgnoreCase)
-        && string.Equals(candidate.Provider, ModelProviderIds.OllamaLocal, StringComparison.Ordinal))
+        && IsBenchmarkProvider(candidate.Provider))
     )).ToArray();
     await ValidateModelContextLimitsAsync(
       models,
@@ -325,12 +328,15 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
         }
         try
         {
-          var affinity = await _modelGpuAffinities.ResolveAsync(
-            settings, model.Installed!.Name, settings.DefaultGpu, lease.Token
-          );
-          var cellEndpoint = (await _managedOllamaServers.ResolveAsync(
-            providerEndpoint, affinity.GpuSelection, settings.DefaultGpu, contextTokens, lease.Token
-          )).Endpoint;
+          var cellGpu = OllamaGpuSelection.Auto;
+          var cellEndpoint = providerEndpoint;
+          if (model.Installed!.Provider == ModelProviderIds.OllamaLocal)
+          {
+            var affinity = await _modelGpuAffinities.ResolveAsync(settings, model.Installed.Name, settings.DefaultGpu, lease.Token);
+            cellGpu = affinity.GpuSelection;
+            cellEndpoint = (await _managedOllamaServers.ResolveAsync(
+              providerEndpoint, cellGpu, settings.DefaultGpu, contextTokens, lease.Token)).Endpoint;
+          }
           var result = await RunHarnessAsync(
             runId,
             harness,
@@ -341,7 +347,7 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
             request.TimeoutSeconds,
             scoreWeights,
             contextTokens,
-            affinity.GpuSelection,
+            cellGpu,
             lease.Token,
             progressSink,
             liveResults,
@@ -446,8 +452,13 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
     {
       runtimeVersion = null;
     }
+    var runtimeProvider = models.All(model => model.Installed?.Provider == ModelProviderIds.Strata) ? ModelProviderIds.Strata
+      : models.Any(model => model.Installed?.Provider == ModelProviderIds.Strata) ? "local-matrix" : ModelProviderIds.OllamaLocal;
+    if (runtimeProvider == ModelProviderIds.Strata)
+      runtimeVersion = identities.Select(identity => identity.EngineVersion).Distinct().Count() == 1 ? identities[0].EngineVersion : null;
+    else if (runtimeProvider == "local-matrix") runtimeVersion = null;
     var environment = _environmentSnapshots.Capture(
-      "ollama-local",
+      runtimeProvider,
       runtimeVersion,
       true,
       contextTokens
@@ -463,7 +474,7 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
       runId,
       models.Length == 1 ? models[0].RequestedName : "matrix",
       models.Length == 1 ? models[0].Installed?.Digest : null,
-      ModelProviderIds.OllamaLocal,
+      runtimeProvider,
       suite.Id,
       suite.Version,
       suite.FixtureId,
@@ -504,6 +515,11 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
           request.CustomPrompt,
           string.Join("", models.Select(item =>
           {
+            if (item.Installed?.Provider == ModelProviderIds.Strata)
+            {
+              var identity = identities.First(identity => identity.Model == item.RequestedName);
+              return $"\nmodel={item.RequestedName};digest={identity.Digest};engine={identity.EngineVersion}";
+            }
             var signature = ModelRuntimePerformance.Signature(ModelRuntimePerformance.Resolve(
               settings, ModelProviderIds.OllamaLocal, item.RequestedName, item.Installed?.Digest));
             return signature.Length == 0 ? string.Empty : $"\nmodel={item.RequestedName};digest={item.Installed?.Digest}{signature}";
@@ -1123,7 +1139,7 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
       : (int?)null;
     var target = OllamaGpuSelection.ResolveTarget(gpu, gpu);
     var promptTokensPerSecond = TokensPerSecond(
-      diagnostics?.InputTokens,
+      diagnostics?.PrefillTokens ?? diagnostics?.InputTokens,
       diagnostics?.PromptEvalDurationNanoseconds
     );
     var outputTokensPerSecond = TokensPerSecond(
@@ -1161,7 +1177,9 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
         ? raw.Error?.Stage ?? diagnostics?.TerminalReason ?? "harness-execution"
         : null,
       lastProgress,
-      observeRuntime ? CaptureDeviceMemorySample() : null
+      observeRuntime ? CaptureDeviceMemorySample() : null,
+      diagnostics?.DraftTokens is > 0 and var offered && diagnostics.AcceptedDraftTokens is long accepted && accepted <= offered
+        ? Math.Round(accepted * 100d / offered, 2) : null
     );
   }
 
@@ -1567,6 +1585,9 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
         values,
         value => value.EvalDurationNanoseconds
       ),
+      PrefillTokens = SumLongDiagnostics(values, value => value.PrefillTokens),
+      DraftTokens = SumLongDiagnostics(values, value => value.DraftTokens),
+      AcceptedDraftTokens = SumLongDiagnostics(values, value => value.AcceptedDraftTokens),
       TokenProvenance = values.All(value => value.TokenProvenance == BenchmarkEvidenceStatusIds.Measured)
         ? BenchmarkEvidenceStatusIds.Measured
         : values.Any(value => value.TokenProvenance != BenchmarkEvidenceStatusIds.Unavailable)
@@ -1672,18 +1693,20 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
     );
     var selected = installed.FirstOrDefault(candidate =>
       string.Equals(candidate.Name, model.Trim(), StringComparison.OrdinalIgnoreCase)
-      && string.Equals(candidate.Provider, ModelProviderIds.OllamaLocal, StringComparison.Ordinal)
+      && IsBenchmarkProvider(candidate.Provider)
     );
     if (selected is null)
     {
       throw new BenchmarkRequestException(
         "benchmark-model-unavailable",
-        $"Ollama Local model '{model}' is unavailable in the configured provider registry.",
+        $"Local benchmark model '{model}' is unavailable in the configured provider registry.",
         "model"
       );
     }
     return selected;
   }
+
+  private static bool IsBenchmarkProvider(string provider) => provider is ModelProviderIds.OllamaLocal or ModelProviderIds.Strata;
 
   private static IReadOnlyList<string> NormalizeHarnesses(
     IReadOnlyList<string>? harnesses
@@ -1759,7 +1782,7 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
       );
     }
 
-    var contextTokens = requestedContextTokens ?? profile.TargetContextTokens;
+    var contextTokens = requestedContextTokens ?? profile.ContextTokens;
     var minimum = settings.OllamaRuntime.ContextEscalationLadder.Min();
     var maximum = settings.Context.ProviderContextTokens;
     if (contextTokens < minimum || contextTokens > maximum)
@@ -1846,7 +1869,7 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
     {
       return new CellCompatibility(
         BenchmarkMatrixCellStatusIds.Unavailable,
-        $"Ollama Local model '{model.RequestedName}' is unavailable."
+        $"Local benchmark model '{model.RequestedName}' is unavailable."
       );
     }
     if (!harness.Availability.Available)
@@ -1857,10 +1880,11 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
       );
     }
     var providers = harness.Adapter.Definition.SupportedProviders;
-    if (providers is { Count: > 0 } && !providers.Contains(
+    if ((model.Installed.Provider == ModelProviderIds.Strata && harness.Adapter.Definition.Id != HarnessIds.Native)
+      || (providers is { Count: > 0 } && !providers.Contains(
       model.Installed.Provider,
       StringComparer.OrdinalIgnoreCase
-    ))
+    )))
     {
       return new CellCompatibility(
         BenchmarkMatrixCellStatusIds.Unsupported,
@@ -2011,6 +2035,16 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
         resolved.RequestedName,
         StringComparison.OrdinalIgnoreCase
       ));
+      string? engineVersion = null;
+      if (resolved.Installed?.Provider == ModelProviderIds.Strata)
+      {
+        try
+        {
+          engineVersion = await _ollamaClient.GetProtocolVersionAsync(providerEndpoint, resolved.RequestedName, cancellationToken);
+          if (engineVersion == "strata-version-unavailable") engineVersion = null;
+        }
+        catch (OllamaProviderException) { }
+      }
       identities.Add(new BenchmarkModelIdentity(
         resolved.RequestedName,
         resolved.Installed?.Digest,
@@ -2023,7 +2057,8 @@ public sealed class BenchmarkEngine : IBenchmarkEngine
         metadata?.ParameterSize,
         metadata?.Format,
         metadata?.Family,
-        running?.ContextLength
+        running?.ContextLength,
+        engineVersion
       ));
     }
     return identities;

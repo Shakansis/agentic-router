@@ -24,7 +24,9 @@ function enhanceCodeBlocks(container, markdown) {
   blocks.forEach(
     (pre, index) => {
       const parent = pre.parentElement;
-      const parentLanguage = parent?.tagName === "DIV"
+      const parentLanguage = parent !== container
+        && parent?.tagName === "DIV"
+        && parent.childElementCount === 1
         ? Array.from(parent.classList).find(name => name !== "code-block")
         : null;
       const codeLanguage = pre.querySelector("code")?.className
@@ -249,6 +251,152 @@ function setStreamingState(isStreaming) {
 function updateStreamingComposerActions() {
   elements.cancelRequest.hidden = !state.requestController;
   renderMessageQueue();
+}
+
+function composerModelCapabilities(model) {
+  const view = state.modelCapability;
+  if (view?.model === model && view.capabilities) return view.capabilities;
+  return state.models.find(item => item.name === model)?.capabilities ?? null;
+}
+
+function composerContextWindowLimits(model, capabilities = composerModelCapabilities(model)) {
+  if (!isLocalProvider(providerFromModel(model))) return null;
+  if (state.interactionMode === "execute"
+    && (state.harness === "auto-model-harness" || harnessProviderIssue(state.harness, model))) return null;
+  return capabilities?.contextOverrideLimits ?? null;
+}
+
+function composerContextWindowTokens(model) {
+  const window = state.composerContextWindow;
+  if (!window || window.model !== model || window.version !== state.conversationVersion) return null;
+  const limits = composerContextWindowLimits(model);
+  const reserve = state.settings?.context?.reservedResponseTokens ?? 0;
+  return limits && window.tokens >= limits.minimumTokens && window.tokens <= limits.maximumTokens && window.tokens > reserve
+    ? window.tokens : null;
+}
+
+function updateComposerContextWindow() {
+  state.composerContextWindow = {
+    model: elements.modelSelector.value,
+    version: state.conversationVersion,
+    tokens: elements.contextWindowSlider.valueAsNumber
+  };
+  renderComposerOptions();
+}
+
+function composerContextWindowDraftKey(workspaceId, conversationId) {
+  return `agentic-router.context-window.${workspaceId}.${conversationId}`;
+}
+
+function saveComposerContextWindowDraft() {
+  const workspace = activeWorkspaceProfile();
+  const conversationId = state.conversationSessionId;
+  if (!workspace?.historyEnabled || !conversationId) return;
+  const model = elements.modelSelector.value;
+  try {
+    localStorage.setItem(composerContextWindowDraftKey(workspace.id, conversationId),
+      JSON.stringify({ model, tokens: composerContextWindowTokens(model) }));
+  } catch { }
+}
+
+function forgetSubmittedComposerContextWindow(workspaceId, conversationId, model, tokens) {
+  if (!conversationId) return;
+  const key = composerContextWindowDraftKey(workspaceId, conversationId);
+  try {
+    if (localStorage.getItem(key) === JSON.stringify({ model, tokens })) localStorage.removeItem(key);
+  } catch { }
+}
+
+function restoreComposerContextWindow(session, previousRun) {
+  const model = elements.modelSelector.value;
+  let draft;
+  try {
+    draft = JSON.parse(localStorage.getItem(composerContextWindowDraftKey(session.workspaceId, session.id)));
+  } catch { }
+  const saved = draft?.model === model ? draft : session.composerContextWindow;
+  const tokens = saved?.model === model ? saved.tokens
+    : !saved && previousRun?.route?.model === model ? previousRun.route.workerContextWindowOverrideTokens : null;
+  if (Number.isInteger(tokens) && tokens > 0) {
+    state.composerContextWindow = { model, tokens, version: state.conversationVersion };
+  }
+}
+
+function resetComposerContextWindow() {
+  state.composerContextWindow = null;
+  saveComposerContextWindowDraft();
+  renderComposerOptions();
+  elements.contextWindowSlider.focus();
+}
+
+function renderComposerOptions() {
+  const harness = state.interactionMode === "execute"
+    ? elements.harnessSelector.selectedOptions[0]?.textContent?.trim() : "Native";
+  const effort = elements.thinkingSelector.value
+    ? elements.thinkingSelector.selectedOptions[0]?.textContent?.trim() : null;
+  elements.composerHarnessTag.textContent = harness ?? "";
+  elements.composerHarnessTag.hidden = !harness;
+  elements.composerThinkingTag.textContent = effort ? `Thinking · ${effort}` : "";
+  elements.composerThinkingTag.hidden = !effort;
+
+  const input = elements.contextWindowSlider;
+  const model = elements.modelSelector.value;
+  const capabilities = composerModelCapabilities(model);
+  const reportedLimit = capabilities?.contextLimit;
+  const cloud = !isLocalProvider(providerFromModel(model));
+  const reserve = state.settings?.context?.reservedResponseTokens ?? 0;
+  const limits = composerContextWindowLimits(model, capabilities);
+  const minimum = Math.max(limits?.minimumTokens ?? 0, reserve + 1);
+  input.hidden = cloud;
+  input.disabled = !limits || minimum > limits.maximumTokens || state.readOnlyConversation;
+  elements.contextWindowReset.hidden = input.disabled;
+  elements.contextWindowBadge.hidden = input.disabled;
+  const label = ["Composer options", harness, effort && `Thinking ${effort}`];
+  elements.composerOptionsToggle.setAttribute("aria-label", label.filter(Boolean).join(", "));
+  if (input.disabled) {
+    input.value = input.min;
+    input.removeAttribute("aria-valuetext");
+    const limitLabel = reportedLimit?.kind === "input-limit" ? "context.window_input"
+      : reportedLimit?.kind === "runtime-window" ? "context.window_runtime" : "context.window";
+    elements.contextWindowLabel.textContent = t(limitLabel);
+    elements.contextWindowValue.value = reportedLimit
+      ? t("context.window_tokens", { count: formatInteger(reportedLimit.tokens) }) : "";
+    elements.contextWindowReset.disabled = true;
+    elements.contextWindowDefault.textContent = cloud
+      ? reportedLimit ? "" : t("context.window_not_reported")
+      : (state.interactionMode === "execute" && harnessProviderIssue(state.harness, model))
+        || t(limits && minimum > limits.maximumTokens ? "context.window_reserve" : "context.window_unavailable");
+    return;
+  }
+  elements.contextWindowLabel.textContent = t("context.window");
+  input.min = String(minimum);
+  input.max = String(limits.maximumTokens);
+  const contextTokens = capabilities.contextTokens;
+  const override = composerContextWindowTokens(model);
+  const tokens = override ?? contextTokens;
+  input.value = String(tokens);
+  const exact = t("context.window_tokens", { count: formatInteger(tokens) });
+  input.setAttribute("aria-valuetext", exact);
+  elements.contextWindowValue.value = exact;
+  elements.contextWindowBadge.textContent = `Context · ${formatCompactTokens(tokens)}`;
+  elements.contextWindowBadge.title = exact;
+  elements.contextWindowDefault.textContent = t("context.window_default_max", {
+    count: formatInteger(contextTokens), maximum: formatInteger(limits.maximumTokens)
+  });
+  elements.contextWindowReset.disabled = override === null;
+  elements.contextWindowBadge.dataset.overridden = String(override !== null);
+  elements.composerOptionsToggle.setAttribute("aria-label", [...label, `Context ${exact}`].filter(Boolean).join(", "));
+}
+
+function fitComposerOptionsPopover() {
+  if (!elements.composerOptions.open) return;
+  elements.contextUsage.open = false;
+  const popover = elements.composerOptions.querySelector(".composer-options-popover");
+  const available = Math.max(0, elements.composerOptionsToggle.getBoundingClientRect().top - 18);
+  popover.style.maxHeight = `${Math.min(620, available)}px`;
+  popover.style.translate = "";
+  const bounds = popover.getBoundingClientRect();
+  const shift = Math.max(0, 8 - bounds.left) - Math.max(0, bounds.right - document.documentElement.clientWidth + 8);
+  popover.style.translate = `${shift}px 0`;
 }
 
 function renderPendingContextUsage() {
@@ -558,7 +706,8 @@ function updateComposerStatus() {
       ? harnessDisplayLabel(status.definition)
       : state.harness;
     elements.composerStatus.textContent =
-      `Execute · ${harness} · ${state.approvalPolicy === "ask" ? "ask for approval" : "automatic approval"}`;
+      harnessProviderIssue(state.harness, elements.modelSelector.value)
+      ?? `Execute · ${harness} · ${state.approvalPolicy === "ask" ? "ask for approval" : "automatic approval"}`;
   } else if (state.attachments.length > 0 || state.webEnabled) {
     elements.composerStatus.textContent = [
       state.attachments.length > 0

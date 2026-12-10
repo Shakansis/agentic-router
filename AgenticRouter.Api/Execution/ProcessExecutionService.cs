@@ -30,7 +30,8 @@ public sealed record ProcessExecutionResult(
   long DurationMilliseconds,
   bool StandardOutputTruncated,
   bool StandardErrorTruncated,
-  string? StandardOutputDigest = null
+  string? StandardOutputDigest = null,
+  bool ExitConfirmed = true
 );
 
 public sealed class ProcessExecutionService : IProcessExecutionService
@@ -62,6 +63,13 @@ public sealed class ProcessExecutionService : IProcessExecutionService
         RedirectStandardError = true
       }
     };
+
+    // Node writes UTF-8 to redirected streams, including on Windows hosts using an OEM code page.
+    if (string.Equals(Path.GetFileNameWithoutExtension(request.Executable), "node", StringComparison.OrdinalIgnoreCase))
+    {
+      process.StartInfo.StandardOutputEncoding = Encoding.UTF8;
+      process.StartInfo.StandardErrorEncoding = Encoding.UTF8;
+    }
 
     foreach (var argument in request.Arguments)
     {
@@ -103,15 +111,41 @@ public sealed class ProcessExecutionService : IProcessExecutionService
 
     try
     {
-      await process.WaitForExitAsync(
-        linked.Token
+      await process.WaitForExitAsync(linked.Token);
+      var output = await standardOutput;
+      var error = await standardError;
+      return new ProcessExecutionResult(
+        process.ExitCode,
+        output.Text,
+        error.Text,
+        false,
+        false,
+        stopwatch.ElapsedMilliseconds,
+        output.Truncated,
+        error.Truncated,
+        output.Digest
       );
     }
-    catch (OperationCanceledException)
+    catch (OperationCanceledException) when (linked.IsCancellationRequested)
     {
       TryKill(
         process
       );
+
+      var exitConfirmed = process.HasExited;
+      if (!exitConfirmed)
+      {
+        using var exitDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try
+        {
+          await process.WaitForExitAsync(exitDeadline.Token);
+          exitConfirmed = true;
+        }
+        catch (OperationCanceledException) when (exitDeadline.IsCancellationRequested)
+        {
+          exitConfirmed = process.HasExited;
+        }
+      }
 
       var cancelledOutput = await CompleteReadAsync(
         standardOutput
@@ -127,23 +161,10 @@ public sealed class ProcessExecutionService : IProcessExecutionService
         cancellationToken.IsCancellationRequested,
         stopwatch.ElapsedMilliseconds,
         cancelledOutput.Truncated,
-        cancelledError.Truncated
+        cancelledError.Truncated,
+        ExitConfirmed: exitConfirmed
       );
     }
-
-    var output = await standardOutput;
-    var error = await standardError;
-    return new ProcessExecutionResult(
-      process.ExitCode,
-      output.Text,
-      error.Text,
-      false,
-      false,
-      stopwatch.ElapsedMilliseconds,
-      output.Truncated,
-      error.Truncated,
-      output.Digest
-    );
   }
 
   private static async Task<BoundedOutput> ReadBoundedAsync(

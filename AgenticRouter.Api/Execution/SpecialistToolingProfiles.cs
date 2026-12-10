@@ -265,7 +265,7 @@ public sealed class SpecialistToolingProtocol : ISpecialistToolingProtocol
     CanonicalToolResult result
   )
   {
-    var safeOutput = result.Tool is "read_file" or "read_files" || result.Output.Length <= ToolOutputLimit
+    var safeOutput = result.Tool is "read_file" or "read_files" or "search_text" || result.Output.Length <= ToolOutputLimit
       ? result.Output
       : $"{result.Output[..ToolOutputLimit]}\n[tool result truncated]";
     var content = profile.Id == SpecialistToolingProfileIds.QwenCodeOllama

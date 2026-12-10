@@ -31,6 +31,7 @@ public sealed class OpenAiCloudProvider(
   // Keep unknown models visible in discovery, but do not claim unsupported modalities.
   private static readonly string[] ReasoningModels =
   [
+    "gpt-6.2-sol", "gpt-6.2-astra",
     "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
     "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
     "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2", "gpt-5.1",
@@ -42,6 +43,7 @@ public sealed class OpenAiCloudProvider(
   ];
   private static readonly string[] WebSearchModels =
   [
+    "gpt-6.2-sol", "gpt-6.2-astra",
     "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna",
     "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5",
     "gpt-5.4", "gpt-5.4-mini", "gpt-5.2", "gpt-5.1", "gpt-5", "gpt-5-mini",
@@ -67,7 +69,7 @@ public sealed class OpenAiCloudProvider(
   private static IReadOnlyList<string> ReasoningEfforts(string modelId)
   {
     if (!Matches(modelId, ReasoningModels)) return [];
-    if (Matches(modelId, ["gpt-6-astra", "gpt-6.1-sol"])) return ["low", "medium", "high", "xhigh", "max"];
+    if (Matches(modelId, ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"])) return ["low", "medium", "high", "xhigh", "max"];
     if (Matches(modelId, ["gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"]))
       return ["none", "low", "medium", "high", "xhigh", "max"];
     if (Matches(modelId, ["gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.2"]))
@@ -110,7 +112,8 @@ public sealed class OpenAiCloudProvider(
             ? ["disabled", "enabled", "low", "medium", "high", "max"]
             : ["enabled", "low", "medium", "high", "max"]
           : [],
-        NativeWebSearchWithHostTools: webSearch)
+        NativeWebSearchWithHostTools: webSearch,
+        ContextLimit: model.Capabilities?.ContextLimit)
     };
   }
 

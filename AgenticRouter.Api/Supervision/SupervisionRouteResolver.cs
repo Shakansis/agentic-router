@@ -42,6 +42,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
   private readonly IModelResolver _modelResolver;
   private readonly IOllamaManagedServerManager _managedOllamaServers;
   private readonly IModelGpuAffinityResolver _modelGpuAffinities;
+  private readonly StrataRuntime _strata;
+  private readonly SeppiaRuntime _seppia;
   private readonly ILogger<SupervisionRouteResolver> _logger;
 
   public SupervisionRouteResolver(
@@ -55,6 +57,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     IModelResolver modelResolver,
     IOllamaManagedServerManager managedOllamaServers,
     IModelGpuAffinityResolver modelGpuAffinities,
+    StrataRuntime strata,
+    SeppiaRuntime seppia,
     ILogger<SupervisionRouteResolver> logger
   )
   {
@@ -68,6 +72,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     _modelResolver = modelResolver;
     _managedOllamaServers = managedOllamaServers;
     _modelGpuAffinities = modelGpuAffinities;
+    _strata = strata;
+    _seppia = seppia;
     _logger = logger;
   }
 
@@ -76,18 +82,18 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     CancellationToken cancellationToken
   )
   {
-    var objective = request.Objective.Trim();
+    var objective = request.Objective?.Trim();
     if (request.Specialist is not null && !SettingsDefaults.IntentionNames.Contains(request.Specialist, StringComparer.Ordinal))
     {
       throw new SupervisionException("supervision-specialist-invalid", "supervision-prepare",
         "Choose a known specialist or Automatic.", true);
     }
-    if (objective.Length is < 1 or > 16_384)
+    if (string.IsNullOrEmpty(objective))
     {
       throw new SupervisionException(
         "supervision-objective-invalid",
         "supervision-prepare",
-        "The supervision objective must contain between 1 and 16,384 characters.",
+        "A supervision objective is required.",
         true
       );
     }
@@ -262,6 +268,16 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       true,
       409
     );
+    if (request.ContextWindowOverrideTokens is int window)
+    {
+      if (useAutoModel || request.AutoModelHarness
+        || model.Capabilities?.ContextOverrideLimits is not { } limits)
+        throw new SupervisionException("context-override-unavailable", "supervision-route",
+          "Select a model and harness that support a context window override.", true, 400);
+      if (!limits.Includes(window) || window <= settings.Context.ReservedResponseTokens)
+        throw new SupervisionException("context-override-out-of-range", "supervision-route",
+          $"Enter a context window between {limits.MinimumTokens} and {limits.MaximumTokens} tokens, above the {settings.Context.ReservedResponseTokens}-token response reserve.", true, 400);
+    }
     if (model.Provider == ModelProviderIds.OllamaLocal && string.IsNullOrWhiteSpace(
       model.Digest
     ))
@@ -308,12 +324,13 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     }
 
     var harness = await ResolveHarnessAsync(
-      selectedHarness,
-      cancellationToken, model.Provider, supervisorModel.Provider
+      selectedHarness, model.Provider, cancellationToken
     );
-    if (string.IsNullOrWhiteSpace(
-      harness.Availability.Version
-    ))
+    var supervisorHarness = SupportsProvider(harness.Definition, supervisorModel.Provider)
+      ? harness
+      : await ResolveHarnessAsync(HarnessIds.Native, supervisorModel.Provider, cancellationToken);
+    if (string.IsNullOrWhiteSpace(harness.Availability.Version)
+      || string.IsNullOrWhiteSpace(supervisorHarness.Availability.Version))
     {
       throw new SupervisionException(
         "supervision-harness-version-unavailable",
@@ -411,7 +428,10 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         supervisorRuntime,
         gpuPlacementConflict,
         workerRouteGpu,
-        settings.DefaultGpu
+        settings.DefaultGpu,
+        WorkerContextWindowOverrideTokens: request.ContextWindowOverrideTokens,
+        SupervisorHarness: supervisorHarness == harness ? null : supervisorHarness.Definition.Id,
+        SupervisorHarnessVersion: supervisorHarness == harness ? null : supervisorHarness.Availability.Version
       )
     );
   }
@@ -589,7 +609,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
 
       var harness = await ResolveHarnessAsync(
         checkpoint.Route.Harness,
-        cancellationToken, checkpoint.Route.Provider, checkpoint.Route.EffectiveSupervisorProvider
+        checkpoint.Route.Provider, cancellationToken
       );
       if (!string.Equals(
         harness.Availability.Version ?? "unavailable",
@@ -601,6 +621,15 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
           "The selected harness version changed."
         );
       }
+
+      var supervisorHarness = checkpoint.Route.SupervisorHarness is { } supervisorHarnessId
+        ? await ResolveHarnessAsync(supervisorHarnessId, checkpoint.Route.EffectiveSupervisorProvider, cancellationToken)
+        : harness;
+      if (!SupportsProvider(supervisorHarness.Definition, checkpoint.Route.EffectiveSupervisorProvider))
+        return Ineligible("The recorded Supervisor harness no longer supports the Supervisor provider.");
+      if (!string.Equals(supervisorHarness.Availability.Version, checkpoint.Route.EffectiveSupervisorHarnessVersion,
+        StringComparison.Ordinal))
+        return Ineligible("The recorded Supervisor harness version changed.");
 
       return new SupervisionResumeEligibility(
         true,
@@ -625,9 +654,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
 
   private async Task<HarnessStatus> ResolveHarnessAsync(
     string harnessId,
-    CancellationToken cancellationToken,
-    string workerProvider = ModelProviderIds.OllamaLocal,
-    string supervisorProvider = ModelProviderIds.OllamaLocal
+    string provider,
+    CancellationToken cancellationToken
   )
   {
     if (
@@ -649,16 +677,12 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
       );
     }
 
-    if (
-      adapter.Definition.SupportedProviders is { Count: > 0 }
-      && (!adapter.Definition.SupportedProviders.Contains(workerProvider, StringComparer.Ordinal)
-        || !adapter.Definition.SupportedProviders.Contains(supervisorProvider, StringComparer.Ordinal))
-    )
+    if (!SupportsProvider(adapter.Definition, provider))
     {
       throw new SupervisionException(
         "supervision-harness-provider-unsupported",
         "supervision-route",
-        "The selected harness does not support both the Worker and Supervisor providers. Choose compatible models or another harness.",
+        $"The {adapter.Definition.DisplayName} harness does not support {ModelProviderIds.DisplayName(provider)}. Choose a compatible model or harness.",
         false,
         409
       );
@@ -685,6 +709,10 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     );
   }
 
+  private static bool SupportsProvider(HarnessDefinition harness, string provider) =>
+    (provider != ModelProviderIds.Strata || harness.Id == HarnessIds.Native)
+    && (harness.SupportedProviders is not { Count: > 0 } supported || supported.Contains(provider, StringComparer.Ordinal));
+
   private static SupervisionResumeEligibility Ineligible(string reason)
   {
     return new SupervisionResumeEligibility(
@@ -705,6 +733,9 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     if (model.Provider == ModelProviderIds.OllamaLocal)
       return _managedOllamaServers.Plan(new Uri(settings.OllamaUrl), gpu.GpuSelection, settings.DefaultGpu,
         ModelRuntimePerformance.ResolveKvCacheType(settings, model.Name, model.Digest)).Endpoint;
+    if (model.Provider == ModelProviderIds.Strata)
+      return await _strata.PlanEndpointAsync(ProviderModelReference.Parse(model.Name), cancellationToken);
+    if (model.Provider == ModelProviderIds.Seppia) return _seppia.Endpoint;
     try
     {
       var provider = await _cloudProviders.OpenAsync(model.Provider, cancellationToken);

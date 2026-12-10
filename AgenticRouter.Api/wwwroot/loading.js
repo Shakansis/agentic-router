@@ -118,6 +118,7 @@ async function loadInitialApplicationState(autoReconnect = true, reconnectAttemp
     }
     renderSupervisionRecovery();
     setApplicationLoaderStep("conversation", "complete");
+    if (!storyRecovery.ready) await initializeStoryRecovery();
     finishApplicationLoader();
     setServerConnectionStatus(null);
     void restoreLiveChatRun();

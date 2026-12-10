@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text.Json;
 using AgenticRouter.Api.Contracts;
+using AgenticRouter.Api.Execution;
 using AgenticRouter.Api.WorkspaceProfiles;
 
 namespace AgenticRouter.Api.Sessions;
@@ -29,17 +30,30 @@ public interface IPersistentSessionStore
 
   bool Contains(string workspaceId, string sessionId);
 
+  bool HasTurnJournal(string workspaceId, string sessionId);
+
+  Task AppendTurnEventsAsync(string workspaceId, string sessionId, string turnId,
+    IReadOnlyList<ChatStreamEvent> events, CancellationToken cancellationToken);
+
+  Task WriteTurnCheckpointAsync(string workspaceId, string sessionId, string turnId,
+    ExecutionSessionReview? review, ExecutionSessionPersistenceSnapshot? snapshot, CancellationToken cancellationToken);
+
+  Task DeleteTurnJournalAsync(string workspaceId, string sessionId, string? turnId, CancellationToken cancellationToken);
+
   Task<ConversationSessionRecord?> ReadAsync(
     string workspaceId,
     string sessionId,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool includeContextProjection = true
   );
 
   Task<ConversationSessionRecord> WriteAsync(
     ConversationSessionRecord session,
     int compactionThresholdBytes,
     int compactionTargetBytes,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool includeContextProjection = true,
+    bool preserveContextProjection = false
   );
 
   Task DeleteAsync(
@@ -76,7 +90,8 @@ public sealed record ConversationSessionMetadata(
   long RecordBytes,
   long StorageBytes,
   bool HasFileChanges = false,
-  bool Compressed = false
+  bool Compressed = false,
+  int HistoryFormat = 0
 );
 
 public sealed class PersistentSessionStore : IPersistentSessionStore
@@ -105,6 +120,7 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
     public long RecordLength { get; init; }
     public long RecordWriteTicks { get; init; }
     public bool HasFileChanges { get; init; }
+    public int HistoryFormat { get; init; }
   }
 
   private sealed record SessionChangeCandidateFile
@@ -121,18 +137,25 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
     public JsonElement? Files { get; init; }
   }
 
-  private static readonly JsonSerializerOptions JsonOptions = new(
-    JsonSerializerDefaults.Web
-  )
+  private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+  // Storage encoding must not change the existing inference projection budget.
+  private static readonly JsonSerializerOptions ContextSizeJsonOptions = new(JsonSerializerDefaults.Web)
   {
     WriteIndented = true,
     NewLine = "\n"
+  };
+
+  private static JsonSerializerOptions RecordOptions() => new(JsonOptions)
+  {
+    Converters = { new StoredTimelineJsonConverter() }
   };
 
   private readonly string _dataDirectory;
   private string _creationVersion = Guid.NewGuid().ToString("N");
   public string CreationVersion => Volatile.Read(ref _creationVersion);
   private readonly ILogger<PersistentSessionStore> _logger;
+  private readonly TurnJournalStore _turnJournals = new();
   private readonly SemaphoreSlim _gate = new(
     1,
     1
@@ -189,7 +212,8 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
             stored.SessionSummary is { ValueKind: JsonValueKind.Object },
             stored.PreferredModelProfileId, stored.LastApprovalPolicy ?? "auto",
             stored.SelectedHarness ?? "native", stored.LastExecutionStrategy ?? "auto",
-            stored.TranscriptId, recordBytes, storageBytes, stored.HasFileChanges, path.EndsWith(".gz", StringComparison.Ordinal)
+            stored.TranscriptId, recordBytes, storageBytes, stored.HasFileChanges, path.EndsWith(".gz", StringComparison.Ordinal),
+            stored.HistoryFormat
           ));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
@@ -336,10 +360,44 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
     return File.Exists(path) || File.Exists(path + ".gz");
   }
 
+  public bool HasTurnJournal(string workspaceId, string sessionId) =>
+    _turnJournals.Exists(TurnJournalDirectory(workspaceId, sessionId));
+
+  public Task AppendTurnEventsAsync(string workspaceId, string sessionId, string turnId,
+    IReadOnlyList<ChatStreamEvent> events, CancellationToken cancellationToken) =>
+    UpdateTurnJournalAsync(() => _turnJournals.AppendAsync(TurnJournalDirectory(workspaceId, sessionId), turnId, events,
+      () => RequireJournalConversation(workspaceId, sessionId), cancellationToken));
+
+  public Task WriteTurnCheckpointAsync(string workspaceId, string sessionId, string turnId,
+    ExecutionSessionReview? review, ExecutionSessionPersistenceSnapshot? snapshot, CancellationToken cancellationToken) =>
+    UpdateTurnJournalAsync(() => _turnJournals.WriteCheckpointAsync(TurnJournalDirectory(workspaceId, sessionId), turnId, review, snapshot,
+      () => RequireJournalConversation(workspaceId, sessionId), cancellationToken));
+
+  public Task DeleteTurnJournalAsync(string workspaceId, string sessionId, string? turnId, CancellationToken cancellationToken) =>
+    UpdateTurnJournalAsync(() => _turnJournals.DeleteAsync(TurnJournalDirectory(workspaceId, sessionId), turnId, cancellationToken));
+
+  private static async Task UpdateTurnJournalAsync(Func<Task> update)
+  {
+    try { await update(); }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+    {
+      throw new WorkspaceProfileException("session-persistence-failed", "session-storage",
+        "The active conversation journal could not be saved.", true, exception);
+    }
+  }
+
+  private void RequireJournalConversation(string workspaceId, string sessionId)
+  {
+    if (!Contains(workspaceId, sessionId))
+      throw new WorkspaceProfileException("session-not-found", "session-storage",
+        "The active conversation record is no longer available.", false);
+  }
+
   public async Task<ConversationSessionRecord?> ReadAsync(
     string workspaceId,
     string sessionId,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool includeContextProjection = true
   )
   {
     ValidateId(
@@ -361,7 +419,7 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
       await using var stream = OpenRecord(path);
       var session = await JsonSerializer.DeserializeAsync<ConversationSessionRecord>(
         stream,
-        JsonOptions,
+        RecordOptions(),
         cancellationToken
       );
 
@@ -389,11 +447,7 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
       // Review data is optional in configuration backups and older records.
       session = session with
       {
-        ExecutionReviews = session.ExecutionReviews ?? [],
-        Messages = session.Messages.Select(message => message with
-        {
-          Timeline = PersistentSessionService.CoalesceTimeline(message.Timeline)
-        }).ToArray()
+        ExecutionReviews = session.ExecutionReviews ?? []
       };
       var storageBytes = new FileInfo(path).Length + (File.Exists(MetadataPath(path)) ? new FileInfo(MetadataPath(path)).Length : 0);
       if (session.TranscriptId is { } transcriptId)
@@ -407,17 +461,16 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
         session = session with
         {
           ContextMessages = session.Messages,
-          Messages = messages.Select(message => message with
-          {
-            Timeline = PersistentSessionService.CoalesceTimeline(message.Timeline)
-          }).ToArray()
+          Messages = messages
         };
         storageBytes += transcript.Length;
       }
+      session = await _turnJournals.MergeAsync(TurnJournalDirectory(workspaceId, sessionId), session,
+        cancellationToken);
       return session with
       {
         StorageBytes = storageBytes,
-        ContextMessages = session.ContextProjectionTargetBytes > 0
+        ContextMessages = includeContextProjection && session.ContextProjectionTargetBytes > 0
           ? (await PersistentSessionCompactor.CompactAsync(session, session.ContextProjectionTargetBytes, MeasureBytesAsync, cancellationToken)).Session.Messages
           : session.ContextMessages
       };
@@ -447,7 +500,9 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
     ConversationSessionRecord session,
     int compactionThresholdBytes,
     int compactionTargetBytes,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool includeContextProjection = true,
+    bool preserveContextProjection = false
   )
   {
     ValidateId(
@@ -462,18 +517,18 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
       TranscriptId = null,
       ContextMessages = null,
       PresentationOffset = 0,
-      ContextProjectionTargetBytes = 0,
-      ContextTruncated = session.ContextProjectionTargetBytes > 0 ? false : session.ContextTruncated
+      ContextProjectionTargetBytes = preserveContextProjection ? session.ContextProjectionTargetBytes : 0,
+      ContextTruncated = (preserveContextProjection || session.ContextProjectionTargetBytes <= 0) && session.ContextTruncated
     };
-    var bytes = await MeasureBytesAsync(persisted, cancellationToken);
+    var reachedThreshold = !preserveContextProjection
+      && await MeasureBytesAsync(persisted, compactionThresholdBytes, cancellationToken) >= compactionThresholdBytes;
     IReadOnlyList<ChatMessage>? context = null;
-    long processedBytes = bytes;
-    if (bytes >= compactionThresholdBytes)
+    long processedBytes;
+    if (reachedThreshold)
     {
-      context = (await PersistentSessionCompactor.CompactAsync(persisted, compactionTargetBytes, MeasureBytesAsync, cancellationToken)).Session.Messages;
+      if (includeContextProjection)
+        context = (await PersistentSessionCompactor.CompactAsync(persisted, compactionTargetBytes, MeasureBytesAsync, cancellationToken)).Session.Messages;
       persisted = persisted with { ContextProjectionTargetBytes = compactionTargetBytes, ContextTruncated = true };
-      bytes = await MeasureBytesAsync(persisted, cancellationToken);
-      processedBytes = bytes;
     }
 
     await _gate.WaitAsync(
@@ -496,14 +551,16 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
         directory,
         $".{session.Id}-{Guid.NewGuid():N}.tmp"
       );
-      var newSession = !File.Exists(path) && !File.Exists(path + ".gz");
+      var wasCompressed = File.Exists(path + ".gz");
+      var newSession = !File.Exists(path) && !wasCompressed;
 
       try
       {
         await using (var output = File.Create(temporary))
         {
-          await JsonSerializer.SerializeAsync(output, CanonicalRecord(persisted), JsonOptions, cancellationToken);
+          await JsonSerializer.SerializeAsync(output, CanonicalRecord(persisted), RecordOptions(), cancellationToken);
           await output.WriteAsync(new byte[] { 10 }, cancellationToken);
+          processedBytes = output.Position;
         }
         File.Move(
           temporary,
@@ -515,7 +572,7 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
         try
         {
           if (File.Exists(path + ".gz")) File.Delete(path + ".gz");
-          if (bytes >= compactionThresholdBytes)
+          if (reachedThreshold || (preserveContextProjection && wasCompressed))
             await CompressRecordCoreAsync(path, cancellationToken, (count, _) => processedBytes += count);
           await WriteMetadataAsync(persisted, File.Exists(path) ? path : path + ".gz", cancellationToken);
         }
@@ -583,16 +640,27 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
   private static ConversationSessionRecord CanonicalRecord(ConversationSessionRecord session) => session with
   { StorageBytes = 0, ContextMessages = null, PresentationOffset = 0 };
 
-  private static async Task<long> MeasureBytesAsync(ConversationSessionRecord session, CancellationToken token)
+  private static Task<long> MeasureBytesAsync(ConversationSessionRecord session, CancellationToken token) =>
+    MeasureBytesAsync(session, long.MaxValue, token);
+
+  private static async Task<long> MeasureBytesAsync(ConversationSessionRecord session, long limit, CancellationToken token)
   {
-    using var output = new ByteCountStream();
-    await JsonSerializer.SerializeAsync(output, CanonicalRecord(session), JsonOptions, token);
-    return output.Length + 1;
+    using var output = new ByteCountStream(limit);
+    try
+    {
+      await JsonSerializer.SerializeAsync(output, CanonicalRecord(session), ContextSizeJsonOptions, token);
+      return output.Length + 1;
+    }
+    catch (ContextSizeReachedException)
+    {
+      token.ThrowIfCancellationRequested();
+      return limit;
+    }
   }
 
   // Used by the inference projection only. Count streamed UTF-8 bytes without
-  // materializing a complete UTF-8 buffer and a second UTF-16 JSON document.
-  private sealed class ByteCountStream : Stream
+  // reserializing the rest of the history once a threshold check is decided.
+  private sealed class ByteCountStream(long limit) : Stream
   {
     private long _length;
     public override bool CanRead => false;
@@ -602,14 +670,22 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
     public override long Position { get => _length; set => throw new NotSupportedException(); }
     public override void Flush() { }
     public override Task FlushAsync(CancellationToken token) { token.ThrowIfCancellationRequested(); return Task.CompletedTask; }
-    public override void Write(byte[] buffer, int offset, int count) => _length += count;
-    public override void Write(ReadOnlySpan<byte> buffer) => _length += buffer.Length;
+    public override void Write(byte[] buffer, int offset, int count) => Advance(count);
+    public override void Write(ReadOnlySpan<byte> buffer) => Advance(buffer.Length);
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
-    { token.ThrowIfCancellationRequested(); _length += buffer.Length; return ValueTask.CompletedTask; }
+    { token.ThrowIfCancellationRequested(); Advance(buffer.Length); return ValueTask.CompletedTask; }
     public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
     public override void SetLength(long value) => throw new NotSupportedException();
+
+    private void Advance(int bytes)
+    {
+      _length += bytes;
+      if (_length >= limit - 1) throw new ContextSizeReachedException();
+    }
   }
+
+  private sealed class ContextSizeReachedException : Exception;
 
   public async Task DeleteAsync(
     string workspaceId,
@@ -644,6 +720,7 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
       }
       if (File.Exists(path + ".gz")) File.Delete(path + ".gz");
       if (File.Exists(path + ".index")) File.Delete(path + ".index");
+      await _turnJournals.DeleteAsync(TurnJournalDirectory(workspaceId, sessionId), null, cancellationToken);
       var directory = SessionDirectory(workspaceId);
       if (Directory.Exists(directory))
       {
@@ -792,7 +869,8 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
       SessionSummary = session.SessionSummary is null ? null : JsonSerializer.SerializeToElement(new { available = true }),
       RecordLength = info.Length,
       RecordWriteTicks = info.LastWriteTimeUtc.Ticks,
-      HasFileChanges = session.ExecutionRollbacks?.Any(item => item.Files.Count > 0) == true
+      HasFileChanges = session.ExecutionRollbacks?.Any(item => item.Files.Count > 0) == true,
+      HistoryFormat = StoredTimelineJsonConverter.FormatVersion
     }, token);
   }
 
@@ -841,6 +919,13 @@ public sealed class PersistentSessionStore : IPersistentSessionStore
       ),
       $"{sessionId}.json"
     );
+  }
+
+  private string TurnJournalDirectory(string workspaceId, string sessionId)
+  {
+    ValidateId(workspaceId);
+    ValidateId(sessionId);
+    return Path.Combine(SessionDirectory(workspaceId), ".turn-journals", sessionId);
   }
 
   private string TranscriptPath(string workspaceId, string sessionId, string transcriptId)

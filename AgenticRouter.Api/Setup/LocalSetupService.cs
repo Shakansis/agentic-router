@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Net;
 using AgenticRouter.Api.Configuration;
 using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Devices;
@@ -134,7 +135,11 @@ public sealed partial class LocalSetupService : ILocalSetupService
     }
     catch (OllamaProviderException exception)
     {
-      ollamaDiagnostic = exception.Message;
+      var endpoint = ollamaVersion is null ? "/api/version" : "/api/tags";
+      ollamaDiagnostic = exception.HttpStatus == (int)HttpStatusCode.NotFound
+        ? $"Ollama returned HTTP 404 for {endpoint}. Check the Ollama URL in Settings > General."
+        : exception.Message;
+      _logger.LogDebug(exception, "Ollama setup check failed for {Endpoint}.", endpoint);
     }
 
     if (OperatingSystem.IsLinux() && ollamaVersion is not null)

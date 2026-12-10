@@ -256,7 +256,7 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
       {
         await WriteJsonAsync(context.Response, new
         {
-          data = new[] { "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-4.1", "text-embedding-3-small", "gpt-6-unknown" }
+          data = new[] { "gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-4.1", "text-embedding-3-small", "gpt-6-unknown" }
             .Select(id => new { id, created = 1_700_000_000, owned_by = "openai" })
         }, cancellationToken);
         return;
@@ -388,7 +388,7 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
           new
           {
             id = "gpt-oss-120b",
-            context_window = 65_536,
+            limits = new { max_context_length = 65_536 },
             capabilities = new
             {
               chat = true,
@@ -605,7 +605,27 @@ internal sealed class FakeCloudProviderServer : IAsyncDisposable
         .Select(item => item.GetProperty("content").ValueKind == JsonValueKind.String ? item.GetProperty("content").GetString()
           : string.Join("\n", item.GetProperty("content").EnumerateArray().Where(part => part.TryGetProperty("text", out _)).Select(part => part.GetProperty("text").GetString()))))
       : input.GetString() ?? "";
-    if (FakeOllamaServer.TryCreateSupervisionDecision(currentText, out var supervision)) text = supervision;
+    if (currentText.Contains("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal)
+      && (currentText.Contains("O launcher chegou a ser criado?", StringComparison.Ordinal)
+        || currentText.Contains("Was the launcher created?", StringComparison.Ordinal))
+      && currentText.Contains("complete_read_only", StringComparison.Ordinal))
+    {
+      if (input.EnumerateArray().Any(item => item.TryGetProperty("type", out var kind)
+        && kind.GetString() == "function_call_output"))
+        text = body.Contains("python -m http.server", StringComparison.Ordinal)
+          ? """{"decision":"complete_read_only","finalAnswer":"Sim, encontrei iniciar-jogo.bat. Ele inicia um servidor HTTP com Python. A abertura do jogo ficou sem teste."}"""
+          : """{"decision":"complete_read_only","finalAnswer":"Não consegui verificar o conteúdo do launcher."}""";
+      else
+      {
+        output.Add(new { type = "message", role = "assistant", phase = "commentary", content = new[] { new { type = "output_text", text = "Vou conferir se o launcher existe e o que ele faz." } } });
+        output.Add(new { type = "function_call", call_id = "launcher-read", name = "read_file", arguments = "{\"path\":\"iniciar-jogo.bat\"}" });
+      }
+    }
+    else if ((currentText.Contains("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal)
+        || currentText.Contains("SUPERVISION_DECOMPOSITION_DECISION_RECOVERY_V1", StringComparison.Ordinal))
+      && currentText.Contains("Create hello.txt for read-only decision guard", StringComparison.Ordinal))
+      text = """{"decision":"complete_read_only","finalAnswer":"The file was created."}""";
+    else if (FakeOllamaServer.TryCreateSupervisionDecision(currentText, out var supervision)) text = supervision;
     else if (currentText.Contains("SUPERVISION_WORKER_V1", StringComparison.Ordinal)
       && root.TryGetProperty("tools", out var workerTools))
     {

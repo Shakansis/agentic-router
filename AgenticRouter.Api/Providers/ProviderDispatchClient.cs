@@ -22,6 +22,9 @@ public sealed class ProviderDispatchClient : IOllamaClient
   private readonly IProviderRetryPolicy _retryPolicy;
   private readonly IProviderHealthMonitor _health;
   private readonly ISettingsStore _settingsStore;
+  private readonly StrataRuntime _strata;
+  private readonly SeppiaRuntime _seppia;
+  private readonly IHttpClientFactory _http;
 
   public ProviderDispatchClient(
     OllamaClient ollama,
@@ -31,7 +34,10 @@ public sealed class ProviderDispatchClient : IOllamaClient
     IHostWebSearchService webSearch,
     IProviderRetryPolicy retryPolicy,
     IProviderHealthMonitor health,
-    ISettingsStore settingsStore
+    ISettingsStore settingsStore,
+    StrataRuntime strata,
+    SeppiaRuntime seppia,
+    IHttpClientFactory http
   )
   {
     _ollama = ollama;
@@ -42,6 +48,9 @@ public sealed class ProviderDispatchClient : IOllamaClient
     _retryPolicy = retryPolicy;
     _health = health;
     _settingsStore = settingsStore;
+    _strata = strata;
+    _seppia = seppia;
+    _http = http;
   }
 
   public async Task<IReadOnlyList<InstalledModel>> GetModelsAsync(
@@ -52,6 +61,8 @@ public sealed class ProviderDispatchClient : IOllamaClient
     var cloud = await _cloudProviders.GetSelectableModelsAsync(
       cancellationToken
     );
+    var strata = await _strata.GetProfilesAsync(cancellationToken);
+    var seppia = _seppia.Model;
     IReadOnlyList<InstalledModel> local;
 
     try
@@ -77,16 +88,30 @@ public sealed class ProviderDispatchClient : IOllamaClient
         exception.HttpStatus,
         exception.Stage
       );
-      if (cloud.Count == 0)
+      if (cloud.Count == 0 && strata.Count == 0 && seppia is null)
       {
         throw;
       }
       local = [];
     }
 
-    return local.Concat(
-      cloud
-    ).ToArray();
+    var installed = local.Concat(strata.Select(profile => profile.Model));
+    if (seppia is not null) installed = installed.Append(seppia);
+    return installed.Concat(cloud).ToArray();
+  }
+
+  private async Task<CloudProviderSession> OpenInferenceAsync(ProviderModelReference reference,
+    ProviderCallContext usageContext, CancellationToken cancellationToken)
+  {
+    if (reference.ProviderId == ModelProviderIds.Seppia)
+    {
+      _seppia.GetCapabilities(reference);
+      return new(new SeppiaProvider(_http, _seppia, reference, usageContext.ContextWindowOverrideTokens), "");
+    }
+    if (reference.ProviderId != ModelProviderIds.Strata)
+      return await _cloudProviders.OpenAsync(reference.ProviderId, cancellationToken);
+    var target = await _strata.ResolveAsync(reference, cancellationToken);
+    return new(new StrataProvider(_http, _strata, target), target.Profile.Key ?? "");
   }
 
   public Task<string> ClassifyAsync(
@@ -151,7 +176,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
       );
   }
 
-  public Task<string> GenerateTextAsync(
+  public async Task<string> GenerateTextAsync(
     Uri baseUri,
     string model,
     IReadOnlyList<ChatMessage> messages,
@@ -164,7 +189,14 @@ public sealed class ProviderDispatchClient : IOllamaClient
       model
     );
 
-    return reference.IsLocal
+    if (reference.UsesManagedLocalProvider)
+    {
+      var response = await GenerateToolCallAsync(baseUri, model,
+        messages.Select(message => new OllamaToolMessage(message.Role, message.Content)).ToArray(), [],
+        stage, usageContext, cancellationToken);
+      return response.Content ?? "";
+    }
+    return await (reference.IsLocal
       ? _ollama.GenerateTextAsync(
         baseUri,
         model,
@@ -180,7 +212,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
         stage,
         usageContext,
         cancellationToken
-      );
+      ));
   }
 
   public Task<string> GenerateStructuredAsync(
@@ -264,6 +296,14 @@ public sealed class ProviderDispatchClient : IOllamaClient
     var operationStopwatch = Stopwatch.StartNew();
     generationProfile = await ApplyExecutionOutputBudgetAsync(reference, usageContext,
       generationProfile ?? ProviderGenerationProfiles.Deterministic, cancellationToken);
+    if (reference.UsesManagedLocalProvider && generationProfile.Thinking == InferenceThinkingModes.Auto
+      && requestedEffort is not null)
+    {
+      generationProfile = generationProfile with
+      {
+        Thinking = requestedEffort == ModelEffortLevels.None ? InferenceThinkingModes.Disabled : requestedEffort
+      };
+    }
     var estimatedInput = _tokenEstimator.EstimateToolMessages(
       messages
     ) + tools.Sum(
@@ -281,17 +321,22 @@ public sealed class ProviderDispatchClient : IOllamaClient
     for (var attempt = 1; ; attempt++)
     {
       var attemptStopwatch = Stopwatch.StartNew();
-      using var inference = new InferenceObservation(usageContext.ProgressObserver);
+      using var inference = new InferenceObservation(usageContext.ProgressObserver, usageContext.FirstInferenceTokenObserver);
       CloudCallResult<OllamaToolResponse>? result = null;
 
       try
       {
-        session ??= await _cloudProviders.OpenAsync(
-          reference.ProviderId,
+        session ??= await OpenInferenceAsync(
+          reference,
+          usageContext,
           cancellationToken
         );
         inference.Dispatch();
-        result = await session.Adapter.GenerateToolCallAsync(
+        var streamed = session.Adapter is ManagedChatCompletionsProvider && (onThinkingDelta is not null || onContentDelta is not null);
+        result = streamed && session.Adapter is ManagedChatCompletionsProvider managed
+          ? await managed.StreamToolCallAsync(session.ApiKey, messages, tools, stage, generationProfile,
+            onThinkingDelta, onContentDelta, inference, cancellationToken)
+          : await session.Adapter.GenerateToolCallAsync(
           session.ApiKey,
           reference.ModelId,
           messages,
@@ -338,7 +383,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
           Activity = result.Activity
         };
         if (
-          onContentDelta is not null
+          !streamed && onContentDelta is not null
           && response.ToolCalls.Count == 0
           && !string.IsNullOrEmpty(
             response.Content
@@ -446,6 +491,16 @@ public sealed class ProviderDispatchClient : IOllamaClient
       );
     }
 
+    if (reference.UsesManagedLocalProvider)
+    {
+      var caps = await ManagedCapabilitiesAsync(reference, cancellationToken);
+      var labels = new List<string> { "chat", "streaming" };
+      if (caps.NativeTools) labels.Add("tools");
+      if (caps.Reasoning) labels.Add("thinking");
+      if (caps.Vision) labels.Add("vision");
+      return new(model, labels, caps.NativeTools, caps.ContextTokens, caps.ThinkingModes);
+    }
+
     var installed = await _cloudProviders.GetSelectableModelsAsync(
       cancellationToken
     );
@@ -509,7 +564,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
     );
   }
 
-  public Task<OllamaModelMetadata> GetModelMetadataAsync(
+  public async Task<OllamaModelMetadata> GetModelMetadataAsync(
     Uri baseUri,
     string model,
     CancellationToken cancellationToken
@@ -518,6 +573,12 @@ public sealed class ProviderDispatchClient : IOllamaClient
     var reference = ProviderModelReference.Parse(
       model
     );
+
+    if (reference.UsesManagedLocalProvider)
+    {
+      var caps = await ManagedCapabilitiesAsync(reference, cancellationToken);
+      return new(model, caps.ContextTokens, null, null, null, null, [], caps.Reasoning, caps.ThinkingModes);
+    }
 
     if (!reference.IsLocal)
     {
@@ -535,7 +596,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
       );
     }
 
-    return _ollama.GetModelMetadataAsync(
+    return await _ollama.GetModelMetadataAsync(
       baseUri,
       reference.ModelId,
       cancellationToken
@@ -551,6 +612,9 @@ public sealed class ProviderDispatchClient : IOllamaClient
     var reference = ProviderModelReference.Parse(
       model
     );
+
+    if (reference.UsesManagedLocalProvider)
+      return await ManagedCapabilitiesAsync(reference, cancellationToken);
 
     if (reference.IsLocal)
     {
@@ -620,6 +684,11 @@ public sealed class ProviderDispatchClient : IOllamaClient
       model
     );
 
+    if (reference.ProviderId == ModelProviderIds.Seppia)
+      return _seppia.GetVersion(reference) ?? "seppia-version-unavailable";
+    if (reference.ProviderId == ModelProviderIds.Strata)
+      return await _strata.GetVersionAsync(reference, cancellationToken) ?? "strata-version-unavailable";
+
     if (reference.IsLocal)
     {
       return await _ollama.GetProtocolVersionAsync(
@@ -649,6 +718,9 @@ public sealed class ProviderDispatchClient : IOllamaClient
 
   public Task UnloadModelAtEndpointAsync(Uri endpoint, string model, CancellationToken cancellationToken)
     => _ollama.UnloadModelAtEndpointAsync(endpoint, model, cancellationToken);
+
+  public Task<IAsyncDisposable> ReserveInferenceAsync(Uri endpoint, string model, CancellationToken cancellationToken) =>
+    _ollama.ReserveInferenceAsync(endpoint, model, cancellationToken);
 
   public Task SetModelResidencyAsync(
     Uri baseUri,
@@ -821,7 +893,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
     for (var attempt = 1; ; attempt++)
     {
       var attemptStopwatch = Stopwatch.StartNew();
-      using var inference = new InferenceObservation(usageContext.ProgressObserver);
+      using var inference = new InferenceObservation(usageContext.ProgressObserver, usageContext.FirstInferenceTokenObserver);
       var output = new System.Text.StringBuilder();
       ProviderTokenUsage? providerUsage = null;
       ProviderRateLimitSnapshot? rateLimit = null;
@@ -834,8 +906,9 @@ public sealed class ProviderDispatchClient : IOllamaClient
 
       try
       {
-        session ??= await _cloudProviders.OpenAsync(
-          reference.ProviderId,
+        session ??= await OpenInferenceAsync(
+          reference,
+          usageContext,
           cancellationToken
         );
         updates = session.Adapter.StreamChatAsync(
@@ -853,82 +926,76 @@ public sealed class ProviderDispatchClient : IOllamaClient
         failure = exception;
       }
 
-      while (failure is null && !completed)
+      await using (updates)
       {
-        OllamaChatUpdate? update = null;
-
-        try
+        while (failure is null && !completed)
         {
-          if (updates is not null) inference.Dispatch();
-          if (updates is null || !await updates.MoveNextAsync())
+          OllamaChatUpdate? update = null;
+
+          try
           {
-            completed = true;
+            if (updates is not null) inference.Dispatch();
+            if (updates is null || !await updates.MoveNextAsync())
+            {
+              completed = true;
+            }
+            else
+            {
+              update = updates.Current;
+            }
           }
-          else
+          catch (CloudProviderException exception)
           {
-            update = updates.Current;
+            failure = exception;
           }
-        }
-        catch (CloudProviderException exception)
-        {
-          failure = exception;
-        }
-        catch (OperationCanceledException)
-        {
-          if (updates is not null)
+          catch (OperationCanceledException)
           {
-            await updates.DisposeAsync();
+            await RecordAsync(
+              usageContext,
+              reference,
+              attemptStopwatch,
+              UsageStatuses.Cancellation,
+              providerUsage,
+              estimatedInput,
+              _tokenEstimator.EstimateText(
+                output.ToString()
+              ),
+              rateLimit,
+              inference: inference
+            );
+            throw;
           }
 
-          await RecordAsync(
-            usageContext,
-            reference,
-            attemptStopwatch,
-            UsageStatuses.Cancellation,
-            providerUsage,
-            estimatedInput,
-            _tokenEstimator.EstimateText(
-              output.ToString()
-            ),
-            rateLimit,
-            inference: inference
-          );
-          throw;
-        }
+          if (update is null)
+          {
+            continue;
+          }
 
-        if (update is null)
-        {
-          continue;
-        }
+          if (update.Done && (reference.ProviderId == ModelProviderIds.OpenAi || reference.UsesManagedLocalProvider))
+            inference.CompleteRequest();
 
-        if (update.Done && reference.ProviderId == ModelProviderIds.OpenAi) inference.CompleteRequest();
+          timeToFirstChunk ??= attemptStopwatch.Elapsed;
+          if (!string.IsNullOrEmpty(update.Delta) || !string.IsNullOrEmpty(update.ThinkingDelta))
+            inference.ObserveToken();
 
-        timeToFirstChunk ??= attemptStopwatch.Elapsed;
-        if (!string.IsNullOrEmpty(update.Delta) || !string.IsNullOrEmpty(update.ThinkingDelta))
-          inference.ObserveToken();
-
-        if (!string.IsNullOrEmpty(
-          update.Delta
-        ))
-        {
-          output.Append(
+          if (!string.IsNullOrEmpty(
             update.Delta
-          );
+          ))
+          {
+            output.Append(
+              update.Delta
+            );
+          }
+
+          providerUsage = update.Usage
+            ?? providerUsage;
+          rateLimit = update.RateLimit
+            ?? rateLimit;
+          activity = update.Activity
+            ?? activity;
+          emitted = true;
+          yield return update;
         }
-
-        providerUsage = update.Usage
-          ?? providerUsage;
-        rateLimit = update.RateLimit
-          ?? rateLimit;
-        activity = update.Activity
-          ?? activity;
-        emitted = true;
-        yield return update;
-      }
-
-      if (updates is not null)
-      {
-        await updates.DisposeAsync();
       }
 
       if (failure is not null)
@@ -1023,18 +1090,31 @@ public sealed class ProviderDispatchClient : IOllamaClient
     }
   }
 
+  private Task<ProviderModelCapabilities> ManagedCapabilitiesAsync(ProviderModelReference reference, CancellationToken cancellationToken) =>
+    reference.ProviderId == ModelProviderIds.Seppia
+      ? Task.FromResult(_seppia.GetCapabilities(reference))
+      : _strata.GetCapabilitiesAsync(reference, cancellationToken);
+
   private async Task<ProviderGenerationProfile> ApplyExecutionOutputBudgetAsync(
     ProviderModelReference reference, ProviderCallContext usageContext,
     ProviderGenerationProfile profile, CancellationToken cancellationToken)
   {
     if (usageContext.ExecutionSessionId is null) return profile;
     var settings = await _settingsStore.GetAsync(cancellationToken);
-    var models = await _cloudProviders.GetCachedModelsAsync(reference.ProviderId, cancellationToken);
-    var declaredContext = models.FirstOrDefault(model => model.Name == reference.Qualified)?.Capabilities?.ContextTokens;
+    var declaredContext = reference.UsesManagedLocalProvider
+      ? (await ManagedCapabilitiesAsync(reference, cancellationToken)).ContextTokens
+      : (await _cloudProviders.GetCachedModelsAsync(reference.ProviderId, cancellationToken))
+        .FirstOrDefault(model => model.Name == reference.Qualified)?.Capabilities?.ContextTokens;
     var contextTokens = new[] { usageContext.RuntimeContextTokens ?? settings.Context.DefaultContextTokens,
       settings.Context.ProviderContextTokens, declaredContext ?? int.MaxValue,
-      profile.MaximumContextTokens ?? int.MaxValue }.Min();
-    return profile with { MaximumOutputTokens = ExecutionProgressPolicy.OutputTokenLimit(contextTokens) };
+      profile.MaximumContextTokens ?? int.MaxValue, usageContext.ContextWindowOverrideTokens ?? int.MaxValue }.Min();
+    return profile with
+    {
+      MaximumOutputTokens = Math.Min(
+        ExecutionProgressPolicy.OutputTokenLimit(contextTokens),
+        usageContext.ContextRecoveryOutputLimit ?? int.MaxValue
+      )
+    };
   }
 
   private async Task<string> GenerateCloudStructuredAsync(
@@ -1065,13 +1145,14 @@ public sealed class ProviderDispatchClient : IOllamaClient
     for (var attempt = 1; ; attempt++)
     {
       var attemptStopwatch = Stopwatch.StartNew();
-      using var inference = new InferenceObservation(usageContext.ProgressObserver);
+      using var inference = new InferenceObservation(usageContext.ProgressObserver, usageContext.FirstInferenceTokenObserver);
       CloudCallResult<string>? result = null;
 
       try
       {
-        session ??= await _cloudProviders.OpenAsync(
-          reference.ProviderId,
+        session ??= await OpenInferenceAsync(
+          reference,
+          usageContext,
           cancellationToken
         );
         inference.Dispatch();

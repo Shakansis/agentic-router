@@ -137,3 +137,29 @@
   .runtime-capability-row { flex-direction: column; gap: .25rem; }
   .runtime-performance-panel, .runtime-profile-panel { padding: .8rem; }
 }
+
+
+.runtime-role-profile .runtime-profile-fields {
+  grid-template-columns: minmax(13rem, 2fr) repeat(2, minmax(5.5rem, 1fr));
+}
+
+.runtime-context-control {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.runtime-context-warning {
+  color: var(--warning);
+}
+
+@media (max-width: 650px) {
+  .runtime-role-profile .runtime-profile-fields {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .runtime-role-profile .runtime-context-control {
+    grid-column: 1 / -1;
+  }
+}

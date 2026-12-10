@@ -311,7 +311,7 @@ public sealed class BenchmarksController : ControllerBase
       defaultTimeoutSeconds = 120,
       minimumTimeoutSeconds = 5,
       maximumTimeoutSeconds = 1600,
-      defaultContextTokens = benchmarkContext.TargetContextTokens,
+      defaultContextTokens = benchmarkContext.ContextTokens,
       minimumContextTokens = settings.OllamaRuntime.ContextEscalationLadder.Min(),
       maximumContextTokens = settings.Context.ProviderContextTokens,
       contextPresets = settings.OllamaRuntime.ContextEscalationLadder

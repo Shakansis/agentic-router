@@ -221,13 +221,16 @@ public sealed class JsonlIncidentJournal : IIncidentJournal
       var failure = matches.LastOrDefault(item => item.Status == "failed");
       var last = matches[^1];
       var terminal = matches.LastOrDefault(item => item.Status is "failed" or "completed" or "blocked" or "partial" or "cancelled");
+      var reportedOutcome = terminal is { Stage: "response.completed", Status: "blocked" or "partial" } ? terminal : null;
+      if (reportedOutcome is not null && reportedOutcome.Code != reportedOutcome.Stage)
+        failure = reportedOutcome;
       var context = matches.LastOrDefault(item => item.ContextFit is not null)?.ContextFit;
       var completed = matches.Any(item => item.Completed == true);
       var review = matches.Any(item => item.ReviewAvailable == true);
       RecordLookup(lookupStarted, lookupFiles, lookupRecords);
       return new IncidentTraceReport(
         traceId,
-        failure is not null ? "failed" : completed ? "completed" : terminal?.Status ?? last.Status,
+        reportedOutcome?.Status ?? (failure is not null ? "failed" : completed ? "completed" : terminal?.Status ?? last.Status),
         failure?.Code,
         failure?.Stage,
         failure?.Provider ?? last.Provider,

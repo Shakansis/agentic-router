@@ -10,8 +10,11 @@ if (string.Equals(
   StringComparison.OrdinalIgnoreCase
 ))
 {
-  Console.WriteLine("0, GPU-nvidia-4090-fixture, NVIDIA GeForce RTX 4090, 24564");
-  Console.WriteLine("1, GPU-nvidia-2070-fixture, NVIDIA GeForce RTX 2070 SUPER, 8192");
+  var memory = args.Any(value => value.Contains("memory.used", StringComparison.Ordinal));
+  var usageFile = Path.ChangeExtension(Environment.ProcessPath!, ".gpu-used-mib");
+  var used = File.Exists(usageFile) && int.TryParse(await File.ReadAllTextAsync(usageFile), out var usedMiB) ? usedMiB : 0;
+  Console.WriteLine("0, GPU-nvidia-4090-fixture, NVIDIA GeForce RTX 4090, 24564" + (memory ? $", {used}" : ""));
+  Console.WriteLine("1, GPU-nvidia-2070-fixture, NVIDIA GeForce RTX 2070 SUPER, 8192" + (memory ? ", 0" : ""));
   return;
 }
 
@@ -30,15 +33,23 @@ if (args.Length == 2 && args[0] == "rm")
   return;
 }
 
-if (!args.SequenceEqual(["serve"], StringComparer.Ordinal))
+if (args.Take(3).SequenceEqual(["models", "list", "--installed"], StringComparer.Ordinal))
+{
+  Console.WriteLine(await File.ReadAllTextAsync(Path.ChangeExtension(Environment.ProcessPath!, ".strata-catalog.json")));
+  return;
+}
+
+var strataServe = args.Length > 1 && args[0] == "serve" && args.Contains("--offline", StringComparer.Ordinal);
+var seppiaServe = args.Length > 1 && args[0] == "serve" && args.Contains("--model-id", StringComparer.Ordinal);
+if (!strataServe && !seppiaServe && !args.SequenceEqual(["serve"], StringComparer.Ordinal))
 {
   Console.Error.WriteLine($"Unexpected fake Ollama arguments: {string.Join(' ', args)}");
   Environment.ExitCode = 2;
   return;
 }
 
-var host = Environment.GetEnvironmentVariable("OLLAMA_HOST")
-  ?? throw new InvalidOperationException("OLLAMA_HOST is required.");
+var host = strataServe || seppiaServe ? $"http://127.0.0.1:{args[Array.IndexOf(args, "--port") + 1]}"
+  : Environment.GetEnvironmentVariable("OLLAMA_HOST") ?? throw new InvalidOperationException("OLLAMA_HOST is required.");
 var prefix = host.StartsWith("http", StringComparison.OrdinalIgnoreCase)
   ? host
   : $"http://{host}";
@@ -106,6 +117,25 @@ void EmitBackend()
 }
 using var listener = new TcpListener(IPAddress.Parse(endpoint.Host), endpoint.Port);
 listener.Start();
+if (seppiaServe)
+{
+  await File.WriteAllTextAsync(Path.Combine(AppContext.BaseDirectory, "seppia-window.json"), JsonSerializer.Serialize(new
+  {
+    pid = Environment.ProcessId,
+    tokens = int.Parse(args[Array.IndexOf(args, "--ctx") + 1])
+  }));
+}
+if (strataServe)
+{
+  await File.WriteAllTextAsync(args[Array.IndexOf(args, "--ready-file") + 1], JsonSerializer.Serialize(new
+  {
+    instance_id = "strata-fixture-instance",
+    pid = Environment.ProcessId,
+    model_id = "alpha:latest",
+    bound_port = endpoint.Port,
+    model_state = "unloaded"
+  }));
+}
 
 while (true)
 {
@@ -154,6 +184,16 @@ async Task HandleClientAsync(TcpClient client)
   }
   var requestPath = requestLine.Split(' ', StringSplitOptions.RemoveEmptyEntries)
     .ElementAtOrDefault(1);
+  if (seppiaServe && requestPath == "/v1/models")
+  {
+    var modelId = args[Array.IndexOf(args, "--model-id") + 1];
+    var result = JsonSerializer.SerializeToUtf8Bytes(new { data = new[] { new { id = modelId } } });
+    await stream.WriteAsync(Encoding.ASCII.GetBytes(
+      $"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {result.Length}\r\nConnection: close\r\n\r\n"));
+    await stream.WriteAsync(result);
+    client.Dispose();
+    return;
+  }
   var forwardPath = Path.ChangeExtension(Environment.ProcessPath!, ".forward-url");
   var backendForwardPath = Path.ChangeExtension(Environment.ProcessPath!, $".forward-{library}.url");
   if (File.Exists(backendForwardPath)) forwardPath = backendForwardPath;
@@ -176,6 +216,18 @@ async Task HandleClientAsync(TcpClient client)
       contentLength = body.Length;
     }
     else if (contentLength > 0) await reader.ReadBlockAsync(body.AsMemory());
+    if (seppiaServe && requestPath == "/v1/chat/completions"
+      && new string(body) is var seppiaRequest
+      && seppiaRequest.Contains("SEPPIA_LONG_PREFILL_FIXTURE", StringComparison.Ordinal)
+      && !seppiaRequest.Contains("SEPPIA_STEERING_REPLY_FIXTURE", StringComparison.Ordinal))
+    {
+      var marker = Path.Combine(AppContext.BaseDirectory, "seppia-prefill.pid");
+      await File.WriteAllTextAsync(marker + ".tmp", Environment.ProcessId.ToString());
+      File.Move(marker + ".tmp", marker, overwrite: true);
+      // Simulates an engine that ignores a disconnected HTTP client during prefill.
+      await Task.Delay(Timeout.InfiniteTimeSpan);
+      return;
+    }
     var progressFixture = requestPath == "/api/chat"
       && new string(body).Contains("inference progress fixture", StringComparison.Ordinal);
     if (progressFixture)

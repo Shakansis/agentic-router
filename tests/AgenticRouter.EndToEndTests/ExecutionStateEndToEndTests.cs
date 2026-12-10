@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using AgenticRouter.Api.Benchmarking;
+using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Execution;
 using Microsoft.Playwright;
 using Microsoft.Playwright.MSTest;
@@ -165,7 +166,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
     await StartMessageAsync("sticky status fixture");
     await Expect(Page.Locator(".assistant-work")).ToContainTextAsync("Progress observation 90");
     var savedRun = await Page.EvaluateAsync<string>("JSON.parse(localStorage.getItem('agentic-router.live-chat-run')).id");
@@ -348,8 +349,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
         const sample = () => {
           const thinking = document.querySelector('[data-content-block-id="large-thinking"]');
           const count = Number(thinking?.dataset.deltaCount ?? 0);
-          if (count > 0 && count < 1500) window.historyReplayFrames++;
-          if (count < 1500) requestAnimationFrame(sample);
+          if (count > 0 && count < 30000) window.historyReplayFrames++;
+          if (count < 30000) requestAnimationFrame(sample);
         };
         requestAnimationFrame(sample);
       }
@@ -357,7 +358,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await Page.Locator(".see-more-history").ClickAsync();
     await Expect(Page.Locator(".see-more-history")).ToHaveCountAsync(0, new() { Timeout = 30_000 });
     var thinking = Page.Locator("[data-content-block-id=\"large-thinking\"]");
-    await Expect(thinking).ToHaveAttributeAsync("data-delta-count", "1500");
+    await Expect(thinking).ToHaveAttributeAsync("data-delta-count", "30000");
     var text = await thinking.Locator(".assistant-reasoning-body").TextContentAsync();
     Assert.AreEqual(string.Concat(Enumerable.Range(0, 30_000).Select(index => $"Observation {index}. ")), text);
     Assert.IsLessThan(100, await thinking.Locator(".assistant-reasoning-body")
@@ -375,6 +376,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     Assert.AreEqual(text, string.Concat(exportedTimeline
       .Where(item => item!["contentBlockId"]?.GetValue<string>() == "large-thinking")
       .Select(item => item!["reasoningDelta"]?.GetValue<string>())));
+    Assert.HasCount(30_000, exportedTimeline.Where(item =>
+      item!["contentBlockId"]?.GetValue<string>() == "large-thinking"));
     Assert.HasCount(1500, exportedTimeline.Where(item =>
       item!["requestId"]?.GetValue<string>() == "large-history"
       && item["type"]!.GetValue<string>() == "target.model-resolved"));
@@ -394,7 +397,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
     await StartMessageAsync("sticky status fixture");
     var assistant = Page.Locator(".message.assistant").Last;
     var header = assistant.Locator(".execution-session-header");
@@ -2650,6 +2653,30 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task NodeProcessWarningPreservesUnicodeAndLiteralLogLines()
+  {
+    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "unicode-process.js"), """
+      console.log("sessão pronta");
+      console.log("# ação concluída");
+      console.error("validação falhou");
+      console.error("- erro de execução");
+      process.exitCode = 1;
+      """);
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("Execute run_process for the unicode process output fixture.");
+
+    var warning = Page.Locator(".assistant-response li", new() { HasText = "run_process failed: Exit code: 1" });
+    var output = warning.Locator("pre code");
+    await Expect(output).ToBeVisibleAsync();
+    var text = await output.TextContentAsync();
+    StringAssert.Contains(text, "stdout:\nsessão pronta\n# ação concluída");
+    StringAssert.Contains(text, "stderr:\nvalidação falhou\n- erro de execução");
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task ApprovalFromWrongExecutionSessionIsRejected()
   {
     await Page.GotoAsync(
@@ -3762,6 +3789,37 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
+  [DataRow("Documente como testar o projeto.", "documentation")]
+  [DataRow("Please document how to test the project.", "documentation")]
+  [DataRow("Escreva um README sobre a arquitetura.", "documentation")]
+  [DataRow("Write a guide to debugging the build.", "documentation")]
+  [DataRow("Revise a documentação sobre os testes.", "review-and-testing")]
+  [DataRow("Verify the README instructions.", "review-and-testing")]
+  public async Task MixedChatRequestsRouteToTheRequestedDeliverable(string prompt, string expectedIntention)
+  {
+    await Page.GotoAsync("/");
+    await SendMessageAsync(prompt);
+    await Expect(Page.Locator("[data-event-type='router.classified']"))
+      .ToContainTextAsync(expectedIntention);
+    Assert.IsFalse(_environment.FakeOllama.Requests.Any(request =>
+      request.Model is "router:latest" or "functiongemma:270m"));
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  [DataRow("Revise isso e verifique os erros técnicos.", "review-and-testing")]
+  [DataRow("Continue.", "documentation")]
+  public async Task ChatFollowUpUsesCurrentDirectiveOrInheritsContext(string followUp, string expected)
+  {
+    await Page.GotoAsync("/");
+    await SendMessageAsync("Documente como testar o projeto.");
+    await SendMessageAsync(followUp);
+    await Expect(Page.Locator("[data-event-type='router.classified']").Last)
+      .ToContainTextAsync($"Intent: {expected}.");
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task KeywordAutoRoutingSelectsConfiguredApplicationIntentionWithoutModelRouter()
   {
     _environment.FakeOllama.Reset();
@@ -3997,10 +4055,10 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task NativeOutputLimitUsesOneIncrementalWriteCorrection()
   {
+    // Leave room for the corrective tool result and the Host's follow-up read
+    // while the provider fixture deliberately exhausts its generation budget.
     var specialist = new TestOllamaRoleRuntimeSettings(
-      4_096,
-      8_192,
-      40_960,
+      13_312,
       300,
       2_048
     );
@@ -4033,11 +4091,19 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await SetExecuteModeAsync("auto");
     await SendMessageAsync("execute output limit incremental recovery");
 
+    var recoveredPath = Path.Combine(_environment.WorkspaceDirectory, "output-limit-recovered.txt");
+    if (!File.Exists(recoveredPath))
+    {
+      TestContext.WriteLine(await Page.EvaluateAsync<string>("""
+        () => JSON.stringify(state.history.at(-1).timeline
+          .filter(event => event.type === "context.usage" || event.type.startsWith("request-context")
+            || event.type === "action.planning-retry" || event.type === "error")
+          .map(({type, message, contextUsage, incidentContextFit}) => ({type, message, contextUsage, incidentContextFit})))
+        """));
+    }
     Assert.AreEqual(
       "recovered incrementally",
-      await File.ReadAllTextAsync(
-        Path.Combine(_environment.WorkspaceDirectory, "output-limit-recovered.txt")
-      )
+      await File.ReadAllTextAsync(recoveredPath)
     );
     await Expect(Page.Locator(
       "[data-event-type=\"action.planning-retry\"]"
@@ -4061,9 +4127,9 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     Assert.IsTrue(planningRequests.Any(request =>
       !request.AvailableTools.Contains("create_file", StringComparer.Ordinal)));
     Assert.IsTrue(planningRequests.All(request =>
-      request.ContextTokens == specialist.TargetContextTokens
+      request.ContextTokens == specialist.ContextTokens
       && request.PredictTokens is > 0
-      && request.PredictTokens <= specialist.TargetContextTokens / 2));
+      && request.PredictTokens <= specialist.ContextTokens / 2));
     Assert.IsLessThan(planningRequests[0].PredictTokens!.Value,
       planningRequests[^1].PredictTokens!.Value,
       "Accumulated evidence must reduce the remaining output headroom.");
@@ -4324,7 +4390,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
 
     await Expect(Page.Locator("#context-usage-summary")).ToContainTextAsync("exact");
     await Page.Locator("#context-usage > summary").ClickAsync();
-    var details = Page.Locator(".context-usage-popover");
+    var details = Page.GetByRole(AriaRole.Region, new() { Name = "Context usage details", Exact = true });
     foreach (var category in new[]
     {
       "Current conversation",
@@ -5072,7 +5138,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       new() { Name = "Approve", Exact = true }
     ).ClickAsync();
     await Expect(Page.Locator("[data-event-type=\"file-conflict-detected\"]").Last)
-      .ToContainTextAsync("changed after the action was proposed");
+      .ToContainTextAsync("hello.txt: the file already exists with different content");
     Assert.AreEqual("external change during approval", await File.ReadAllTextAsync(target));
   }
 
@@ -5869,8 +5935,12 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "usage.updated",
       "harness.progress"
     ];
+    // The final save acknowledgement is sent after the durable timeline commits.
+    Assert.HasCount(2, originalActivityTypes.Where(type => type == "session-persisted"));
+    Assert.HasCount(1, persistedEventTypes.Where(type => type == "session-persisted"));
+    var finalSaveAcknowledgement = Array.LastIndexOf(originalActivityTypes, "session-persisted");
     var originalSemanticEventTypes = originalActivityTypes.Where(
-      type => !replaceableTimelineTypes.Contains(type, StringComparer.Ordinal)
+      (type, index) => index != finalSaveAcknowledgement && !replaceableTimelineTypes.Contains(type, StringComparer.Ordinal)
     ).ToArray();
     foreach (var replaceableType in replaceableTimelineTypes)
     {
@@ -6166,6 +6236,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await Expect(Page.Locator("#composer-status")).ToContainTextAsync(
       "Read-only"
     );
+    await Expect(Page.Locator("#composer-lock-reason")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#composer-lock-reason")).ToContainTextAsync("Another conversation is still running");
     await Expect(cancel).ToBeVisibleAsync();
     using var workspaces = await _environment.HttpClient.GetAsync(
       "api/workspaces"
@@ -6398,7 +6470,21 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       tallestAction
     );
 
-    await Page.Locator("#dismiss-session-details").ClickAsync();
+    var header = Page.Locator("#session-details-dialog .dialog-header");
+    var close = Page.Locator("#close-session-details");
+    foreach (var width in new[] { 1280, 640 })
+    {
+      await Page.SetViewportSizeAsync(width, 720);
+      var headerBounds = (await header.BoundingBoxAsync())!;
+      var closeBounds = (await close.BoundingBoxAsync())!;
+      var rightInset = headerBounds.X + headerBounds.Width - closeBounds.X - closeBounds.Width;
+      var topInset = closeBounds.Y - headerBounds.Y;
+      Assert.IsTrue(rightInset is >= 16 and <= 24, $"Close button right inset at {width}px: {rightInset}px.");
+      Assert.IsTrue(topInset is >= 14 and <= 22, $"Close button top inset at {width}px: {topInset}px.");
+    }
+    await close.ClickAsync();
+    await Expect(Page.Locator("#session-details-dialog")).ToBeHiddenAsync();
+    await Page.SetViewportSizeAsync(1280, 720);
     var openResponse = Page.WaitForResponseAsync(
       response => response.Url.EndsWith(
         "/api/sessions/compact-card-v0913/open",
@@ -6711,6 +6797,90 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     await Expect(Page.Locator("#approval-policy")).ToHaveValueAsync("ask");
     await Page.Locator(".persisted-continuity > summary").ClickAsync();
     await Expect(Page.Locator(".persisted-continuity pre")).ToContainTextAsync(marker);
+  }
+
+  [TestMethod]
+  [DoNotParallelize]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public async Task StartupDeduplicatesLegacyTimelineWithoutChangingReplayOrExport()
+  {
+    var workspaceId = await ActiveWorkspaceIdAsync();
+    using var history = await _environment.HttpClient.PutAsJsonAsync(
+      $"api/workspaces/{workspaceId}/history", new { enabled = true });
+    history.EnsureSuccessStatusCode();
+
+    const string sessionId = "legacy-repeated-activity";
+    var now = DateTimeOffset.UtcNow;
+    var output = "First line — exact output\n" + new string('x', 20_000) + "\nLast line";
+    ChatStreamEvent Thinking(string role, string text) => new("request", "reasoning.delta", now,
+      null, null, null, null, null, null, null,
+      ReasoningDelta: text, ContentBlockId: role + "-thinking", AuthorRole: role);
+    ChatStreamEvent Read(string id) => new("request", "action.output", now,
+      null, null, null, null, null, null, null,
+      LocalAction: new LocalActionEvent(id, "read_file", "Read file", null, "completed", false, ResultOutput: output),
+      AuthorRole: "worker");
+    ChatStreamEvent[] Timeline(string answer) =>
+    [
+      Thinking("supervisor", "Inspect the file."),
+      Read("first-read"),
+      Thinking("worker", "Verify the result."),
+      Read("second-read"),
+      new("request", "response.delta", now, null, answer, null, null, null, null, null, AuthorRole: "worker"),
+      new("request", "response.completed", now, null, null, null, null, null, null, null)
+    ];
+    var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = true };
+    var path = Path.Combine(_environment.DataDirectory, "workspaces", workspaceId, "sessions", sessionId + ".json");
+    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+    await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
+    {
+      schemaVersion = 1,
+      id = sessionId,
+      workspaceId,
+      title = "Repeated activity",
+      createdAt = now,
+      updatedAt = now,
+      state = "completed",
+      lastInteractionMode = "execute",
+      executionReviews = Array.Empty<object>(),
+      messages = new object[]
+      {
+        new { role = "user", content = "Inspect this file" },
+        new { role = "assistant", content = "Inspected the file.", timeline = Timeline("Inspected the file.") },
+        new { role = "user", content = "Confirm the result" },
+        new { role = "assistant", content = "Confirmed the result.", timeline = Timeline("Confirmed the result.") }
+      }
+    }, options));
+    var legacySize = new FileInfo(path).Length;
+
+    async Task<JsonNode> ExportAsync()
+    {
+      using var response = await _environment.HttpClient.GetAsync($"api/sessions/{sessionId}/export");
+      response.EnsureSuccessStatusCode();
+      return JsonNode.Parse(await response.Content.ReadAsStringAsync())!;
+    }
+
+    var before = await ExportAsync();
+    await _environment.RestartApplicationAsync();
+    Assert.IsLessThan(legacySize / 2, new FileInfo(path).Length);
+    var stored = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+    Assert.IsInstanceOfType<JsonArray>(stored["messages"]![1]!["timeline"]![0]);
+
+    var after = await ExportAsync();
+    Assert.IsTrue(JsonNode.DeepEquals(before["messages"], after["messages"]));
+    Assert.AreEqual(output, after["messages"]![3]!["timeline"]![3]!["localAction"]!["resultOutput"]!.GetValue<string>());
+
+    await Page.GotoAsync("/");
+    await Page.Locator("#session-history").EvaluateAsync("element => element.open = true");
+    await Page.Locator($".session-entry[data-session-id=\"{sessionId}\"] .session-entry-content").ClickAsync();
+    var assistant = Page.Locator(".message.assistant").Last;
+    await Expect(assistant.Locator(".assistant-reasoning-body")).ToHaveTextAsync(["Inspect the file.", "Verify the result."]);
+    var reads = assistant.Locator(".work-action[data-action-id]");
+    await Expect(reads).ToHaveCountAsync(2);
+    await Expect(reads.First).ToHaveAttributeAsync("data-action-id", "first-read");
+    await Expect(reads.Last).ToHaveAttributeAsync("data-action-id", "second-read");
+    await reads.Last.Locator("summary").ClickAsync();
+    await Expect(reads.Last.Locator(".work-action-preview")).ToContainTextAsync("First line — exact output");
+    await Expect(assistant.Locator(".assistant-answer")).ToHaveTextAsync("Confirmed the result.");
   }
 
   [TestMethod]
@@ -7172,20 +7342,10 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     );
 
     await _environment.RestartApplicationAsync();
-    Assert.AreEqual(
-      thresholdBytes - 1,
-      new FileInfo(
-        belowPath
-      ).Length
-    );
-    Assert.IsFalse(
-      (await File.ReadAllTextAsync(
-        belowPath
-      )).Contains(
-        marker,
-        StringComparison.Ordinal
-      )
-    );
+    Assert.IsLessThan(thresholdBytes, new FileInfo(belowPath).Length);
+    var belowJson = await File.ReadAllTextAsync(belowPath);
+    Assert.IsFalse(belowJson.Contains(marker, StringComparison.Ordinal));
+    Assert.AreEqual(0, JsonNode.Parse(belowJson)!["contextProjectionTargetBytes"]?.GetValue<int>() ?? 0);
     using (
       var settingsResponse = await _environment.HttpClient.GetAsync(
         "api/settings"
@@ -9556,11 +9716,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
       "[data-settings-target=\"models-routing\"]"
     ).ClickAsync();
     await Page.Locator(
-      ".model-organization-panel"
-    ).Nth(
-      0
-    ).Locator(
-      "summary"
+      "#settings-models details:has(#model-organization-list) > summary"
     ).ClickAsync();
 
     var organizationCards = Page.Locator(
@@ -9655,11 +9811,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     );
 
     await Page.Locator(
-      ".model-organization-panel"
-    ).Nth(
-      1
-    ).Locator(
-      "summary"
+      "#settings-models details:has(#model-profile-selector) > summary"
     ).ClickAsync();
     await Page.Locator(
       "#model-profile-selector"
@@ -9921,8 +10073,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     settings["context"]!["defaultContextTokens"] = 131_072;
     settings["context"]!["providerContextTokens"] = 131_072;
     var primary = settings["ollamaRuntime"]!["roleDefaults"]!["primary"]!.AsObject();
-    primary["targetContextTokens"] = 65_536;
-    primary["maximumContextTokens"] = 131_072;
+    primary["contextTokens"] = 131_072;
     using (var saved = await PutSettingsJsonAsync(settings))
     {
       saved.EnsureSuccessStatusCode();
@@ -10226,9 +10377,8 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     foreach (var role in new[] { "specialist", "primary", "fallback" })
     {
       var profile = settings["ollamaRuntime"]!["roleDefaults"]![role]!.AsObject();
-      profile["targetContextTokens"] = 8_192;
       // Half of 12k remains sufficient for mandatory guidance while old history must compact.
-      profile["maximumContextTokens"] = 12_288;
+      profile["contextTokens"] = 12_288;
     }
     using (var saved = await PutSettingsJsonAsync(settings))
     {
@@ -10276,8 +10426,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     foreach (var role in new[] { "specialist", "primary", "fallback" })
     {
       var profile = settings["ollamaRuntime"]!["roleDefaults"]![role]!.AsObject();
-      profile["targetContextTokens"] = 8_192;
-      profile["maximumContextTokens"] = 8_192;
+      profile["contextTokens"] = 8_192;
     }
     using (var saved = await PutSettingsJsonAsync(settings))
     {
@@ -10550,10 +10699,12 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     Assert.AreEqual("PROCESS_EXIT_NONZERO", process["code"]!.GetValue<string>());
     Assert.AreEqual("partial", process["effect"]!["state"]!.GetValue<string>());
     Assert.IsTrue(process["effect"]!["changed"]!.GetValue<bool>());
+    StringAssert.Contains(process.ToJsonString(), "The Host inspected the workspace and listed observed changes");
     Assert.AreEqual(
       "DETERMINISTIC_REPEAT",
       Result("processWithoutRefresh")["code"]!.GetValue<string>()
     );
+    Assert.AreEqual("PROCESS_COMPLETED", Result("recoveryProcess")["code"]!.GetValue<string>());
     Assert.IsTrue(marker.RootElement.GetProperty("refresh").GetProperty("Succeeded").GetBoolean());
     Assert.AreEqual(
       "PROCESS_EXIT_NONZERO",
@@ -10662,8 +10813,7 @@ public sealed class ExecutionStateEndToEndTests : ChatEndToEndTestBase<Execution
     foreach (var role in new[] { "specialist", "primary", "fallback" })
     {
       var profile = settings["ollamaRuntime"]!["roleDefaults"]![role]!.AsObject();
-      profile["targetContextTokens"] = 8_192;
-      profile["maximumContextTokens"] = 8_192;
+      profile["contextTokens"] = 8_192;
     }
     using (var saved = await PutSettingsJsonAsync(settings))
     {

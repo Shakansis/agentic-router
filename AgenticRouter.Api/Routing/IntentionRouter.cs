@@ -21,7 +21,15 @@ public sealed record IntentionRoutingResult(
 
 public sealed class IntentionRouter : IIntentionRouter
 {
-  public const string RouterVersion = "keyword-intention-router-v1";
+  public const string RouterVersion = "keyword-intention-router-v2";
+
+  private static readonly KeywordRule DocumentationRequest = Rule(
+    "documentation-request",
+    "documentation",
+    @"^\s*(?:(?:please|por favor)[,\s]+)?(?:documente\b|document\s+(?:how|why|the|this|our)\b"
+      + @"|(?:write|draft|create)\s+(?:(?:a|an|the)\s+)?(?:readme|guide|documentation)\b"
+      + @"|(?:escreva|redija|crie)\s+(?:(?:o|um|uma|a)\s+)?(?:readme|guia|documentacao)\b)"
+  );
 
   private static readonly IReadOnlyList<KeywordRule> Rules =
   [
@@ -65,22 +73,18 @@ public sealed class IntentionRouter : IIntentionRouter
       );
     }
 
-    var text = Normalize(
-      RoutingText(request)
-    );
-    foreach (var rule in Rules)
+    var chat = request.InteractionMode == "chat";
+    var rule = Match(chat ? request.Message : RoutingText(request), chat);
+    if (chat && rule is null && IsDependentFollowUp(request.Message))
     {
-      if (rule.Pattern.IsMatch(text))
-      {
-        return new IntentionRoutingResult(
-          new RouterDecision(
-            rule.Intention,
-            1,
-            $"Matched deterministic keyword rule '{rule.Id}'."
-          ),
-          rule.Id
-        );
-      }
+      rule = Match(RoutingText(request), chat);
+    }
+    if (rule is not null)
+    {
+      return new IntentionRoutingResult(
+        new RouterDecision(rule.Intention, 1, $"Matched deterministic keyword rule '{rule.Id}'."),
+        rule.Id
+      );
     }
 
     return new IntentionRoutingResult(
@@ -102,6 +106,14 @@ public sealed class IntentionRouter : IIntentionRouter
     }
   }
 
+  private static KeywordRule? Match(string message, bool chat)
+  {
+    var text = Normalize(message);
+    return chat && DocumentationRequest.Pattern.IsMatch(text)
+      ? DocumentationRequest
+      : Rules.FirstOrDefault(rule => rule.Pattern.IsMatch(text));
+  }
+
   private static KeywordRule Rule(
     string id,
     string intention,
@@ -112,9 +124,8 @@ public sealed class IntentionRouter : IIntentionRouter
       id,
       intention,
       new Regex(
-        $"(?<![a-z0-9])(?:{alternatives})",
-        RegexOptions.Compiled | RegexOptions.CultureInvariant,
-        TimeSpan.FromMilliseconds(50)
+        $"(?:^|[^a-z0-9])(?:{alternatives})",
+        RegexOptions.NonBacktracking | RegexOptions.CultureInvariant
       )
     );
   }

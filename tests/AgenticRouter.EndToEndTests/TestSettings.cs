@@ -26,6 +26,9 @@ internal sealed record TestApplicationSettings
 
   public string SupervisorModel { get; init; } = "same-as-worker";
 
+  // Diagnostic E2E tests inspect the optional activity timeline.
+  public bool ShowTechnicalDetails { get; init; } = true;
+
   public Dictionary<string, string> ModelGpuAffinities { get; init; } = [];
 
   public string? TrustedWorkspacePath { get; init; }
@@ -175,7 +178,7 @@ internal sealed record TestRuntimeSettings
 
 internal sealed record TestOllamaRuntimeSettings
 {
-  public int ProfileSchemaVersion { get; init; } = 2;
+  public int ProfileSchemaVersion { get; init; } = 3;
 
   public Dictionary<string, TestOllamaRoleRuntimeSettings> RoleDefaults
   {
@@ -204,9 +207,7 @@ internal sealed record TestOllamaRuntimeSettings
 }
 
 internal sealed record TestOllamaRoleRuntimeSettings(
-  int MinimumContextTokens,
-  int TargetContextTokens,
-  int MaximumContextTokens,
+  int ContextTokens,
   int KeepAlive,
   int OutputTokenLimit
 );
@@ -242,61 +243,15 @@ internal static class TestOllamaRuntimeDefaults
       StringComparer.Ordinal
     )
     {
-      ["router"] = Profile(
-        4_096,
-        8_192,
-        8_192,
-        1_024
-      ),
-      ["residentCoordinator"] = Profile(
-        4_096,
-        8_192,
-        16_384,
-        1_024,
-        -1
-      ),
-      ["specialist"] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      ["primary"] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      ["fallback"] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      ["benchmark"] = Profile(
-        32_768,
-        32_768,
-        40_960,
-        4_096
-      ),
-      ["modelTest"] = Profile(
-        4_096,
-        16_384,
-        16_384,
-        8_192
-      ),
-      ["webSearchSynthesis"] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      ),
-      ["visionRequest"] = Profile(
-        8_192,
-        32_768,
-        40_960,
-        4_096
-      )
+      ["router"] = Profile(8_192, 1_024),
+      ["residentCoordinator"] = Profile(8_192, 1_024, -1),
+      ["specialist"] = Profile(32_768, 4_096),
+      ["primary"] = Profile(32_768, 4_096),
+      ["fallback"] = Profile(32_768, 4_096),
+      ["benchmark"] = Profile(32_768, 4_096),
+      ["modelTest"] = Profile(16_384, 8_192),
+      ["webSearchSynthesis"] = Profile(32_768, 4_096),
+      ["visionRequest"] = Profile(32_768, 4_096)
     };
   }
 
@@ -308,35 +263,21 @@ internal static class TestOllamaRuntimeDefaults
       pair => pair.Key,
       pair => pair.Value with
       {
-        MinimumContextTokens = Math.Min(
-          pair.Value.MinimumContextTokens,
-          maximum
-        ),
-        TargetContextTokens = Math.Min(
-          pair.Value.TargetContextTokens,
-          maximum
-        ),
-        MaximumContextTokens = Math.Min(
-          pair.Value.MaximumContextTokens,
-          maximum
-        )
+        ContextTokens = Math.Min(pair.Value.ContextTokens, maximum),
+        OutputTokenLimit = Math.Min(pair.Value.OutputTokenLimit, maximum - 1)
       },
       StringComparer.Ordinal
     );
   }
 
   private static TestOllamaRoleRuntimeSettings Profile(
-    int minimum,
-    int target,
-    int maximum,
+    int context,
     int output,
     int keepAlive = 300
   )
   {
     return new TestOllamaRoleRuntimeSettings(
-      minimum,
-      target,
-      maximum,
+      context,
       keepAlive,
       output
     );

@@ -6,15 +6,15 @@
   <meta name="color-scheme" content="dark">
   <title>Agentic Router</title>
   <link rel="icon" type="image/png" href="/img/brand/agentic-router-icon.png">
-  <link rel="stylesheet" href="/styles.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/panels.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/benchmark.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/model-runtime.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/bootstrap.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/user-input.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/story-editor.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/composer-files.css?v=0.19.0_alpha&amp;rev=20261111.1">
-  <link rel="stylesheet" href="/tool-workspace.css?v=0.19.0_alpha&amp;rev=20261111.1">
+  <link rel="stylesheet" href="/styles.css?v=0.20.0_alpha&amp;rev=20261206.6">
+  <link rel="stylesheet" href="/panels.css?v=0.20.0_alpha&amp;rev=20261207.1">
+  <link rel="stylesheet" href="/benchmark.css?v=0.20.0_alpha&amp;rev=20261111.1">
+  <link rel="stylesheet" href="/model-runtime.css?v=0.20.0_alpha&amp;rev=20261206.2">
+  <link rel="stylesheet" href="/bootstrap.css?v=0.20.0_alpha&amp;rev=20261111.1">
+  <link rel="stylesheet" href="/user-input.css?v=0.20.0_alpha&amp;rev=20261111.1">
+  <link rel="stylesheet" href="/story-editor.css?v=0.20.0_alpha&amp;rev=20261111.1">
+  <link rel="stylesheet" href="/composer-files.css?v=0.20.0_alpha&amp;rev=20261206.5">
+  <link rel="stylesheet" href="/tool-workspace.css?v=0.20.0_alpha&amp;rev=20261111.1">
 </head>
 <body class="bootstrapping">
   <div
@@ -148,7 +148,7 @@
       <ul id="external-app-warnings-list" class="project-conversation-list" tabindex="0" aria-label="Availability warnings"></ul>
     </details>
 
-    <span class="app-version sidebar-expanded-only">v0.19.0_alpha</span>
+    <span class="app-version sidebar-expanded-only">v0.20.0_alpha</span>
   </aside>
 
   <div
@@ -288,6 +288,7 @@
       <div id="story-preview" class="story-preview benchmark-markdown" role="region" aria-label="Formatted Markdown" tabindex="0" hidden></div>
       <div id="story-highlights" class="story-editor-toolbar" hidden><span id="story-highlight-status" class="runtime-note" role="status"></span><button id="story-clear-highlights" class="secondary-button" type="button">Clear highlights</button></div>
       <div class="story-draft-status">
+        <span id="story-recovery-status" class="runtime-note" role="status"></span>
         <p id="story-selection-status" class="runtime-note" role="status">0 words · Select a passage</p>
         <button id="story-undo" class="secondary-button" type="button" disabled>Undo last application</button>
       </div>
@@ -299,7 +300,9 @@
           <button id="story-rewrite" class="secondary-button" type="button">Rewrite selection</button>
           <button id="story-synonyms" class="secondary-button" type="button">Find synonyms</button>
           <button id="story-agreement" class="secondary-button" type="button">Check agreement</button>
-          <button id="story-repetitions" class="secondary-button" type="button">Find repetitions</button>
+          <button id="story-repetitions" class="secondary-button" type="button">Word frequencies</button>
+          <button id="story-update-review" class="secondary-button" type="button">Update review</button>
+          <button id="story-restart-review" class="secondary-button" type="button" hidden>Restart review</button>
           <button id="story-review-proposal" class="secondary-button" type="button" hidden>Review proposal</button>
           <button id="story-cancel" class="secondary-button" type="button" hidden>Cancel proposal</button>
         </div>
@@ -310,10 +313,15 @@
         <p class="runtime-note">Storytelling specialist · Chat model selection · Selected passage and nearby context · Local Ollama: at least 30 min keep-alive per analysis</p>
       </div>
       <p id="story-status" class="runtime-note" role="status" aria-live="polite"></p>
-      <section id="story-repetition-panel" class="story-repetition-panel" aria-label="Repeated words" hidden>
+      <section id="story-context-review" aria-label="Contextual review" hidden>
+        <p id="story-context-status" class="runtime-note" role="status"></p>
+        <button type="button" class="secondary-button" id="story-stop-review" hidden>Cancel review</button>
+        <div id="story-context-findings"></div>
+      </section>
+      <section id="story-repetition-panel" class="story-repetition-panel" aria-label="Nearby word frequencies" hidden>
         <label><input id="story-ignore-common" type="checkbox" checked> Ignore common words (Portuguese / English)</label>
         <label class="story-proximity-control">Maximum distance (words) <input id="story-repetition-distance" type="number" min="1" max="500" step="1" value="50"></label>
-        <p class="runtime-note">Only nearby repetitions · Case insensitive · Click to choose an occurrence; right-click for highlight and ignore options.</p>
+        <p class="runtime-note">Counts nearby occurrences in visible prose. Click to select an occurrence. Use Update review for editorial findings.</p>
         <div id="story-repetition-results" class="story-repetition-results"></div>
         <details id="story-ignored" hidden><summary>Ignored words</summary><p class="runtime-note">Ignored in this draft. Click a word to include it again.</p><div id="story-ignored-words" class="story-editor-toolbar"></div></details>
       </section>
@@ -495,6 +503,11 @@
             class="capability-tags"
             aria-label="Selected agent capabilities"
           ></span>
+          <span class="composer-option-tags" aria-label="Selected composer options">
+            <span id="composer-harness-tag" class="capability-tag composer-option-tag"></span>
+            <span id="composer-thinking-tag" class="capability-tag composer-option-tag" hidden></span>
+            <span id="context-window-badge" class="capability-tag composer-option-tag" hidden></span>
+          </span>
           <span id="fallback-indicator" class="fallback-indicator" hidden>
             Local fallback available
           </span>
@@ -533,7 +546,9 @@
           </div>
           <div id="message-input" class="composer-input" contenteditable="true" role="textbox"
             aria-label="Message" aria-multiline="true" aria-autocomplete="list" aria-controls="composer-file-list"
-            aria-expanded="false" data-placeholder="Send a message… Type @ to reference a project file."></div>
+            aria-expanded="false" aria-describedby="composer-lock-reason"
+            data-placeholder="Send a message… Type @ to reference a project file."></div>
+          <p id="composer-lock-reason" class="composer-lock-reason" role="status" hidden></p>
         </div>
         <div class="composer-actions">
           <div class="capability-controls">
@@ -589,35 +604,53 @@
               <option value="auto" selected>Approve for me</option>
             </select>
           </label>
-          <label class="model-field">
-            <span>Model</span>
-            <select id="model-selector" aria-label="Request model">
-              <option value="auto">Auto</option>
-            </select>
-          </label>
-          <label class="model-field harness-field">
-            <span class="field-label-with-help">Harness
-              <button
-                class="information-button compact-information-button"
-                type="button"
-                aria-label="Information about Harness and Auto Model by Harness"
-                data-tooltip="Choose a harness at any time. The selection is applied when using Execute. Auto Model × Harness remains available only in Execute mode."
-              >i</button>
-            </span>
-            <select id="harness-selector" aria-label="Execution harness">
-              <option value="native" selected>Native</option>
-            </select>
-          </label>
-          <label class="model-field thinking-field">
-            <span>Thinking</span>
-            <select id="thinking-selector" aria-label="Thinking effort" title="Applies to this Chat or Execute worker. Supervisor phases use their own settings. Boolean models use On for Low/Medium/High; native levels depend on the model and harness.">
-              <option value="" selected>Profile default</option>
-              <option value="none">None</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-            </select>
-          </label>
+          <div class="composer-model-options">
+            <label class="model-field">
+              <span>Model</span>
+              <select id="model-selector" aria-label="Request model">
+                <option value="auto">Auto</option>
+              </select>
+            </label>
+            <details id="composer-options" class="composer-options">
+              <summary id="composer-options-toggle" class="capability-control capability-icon-button composer-options-trigger" aria-label="Composer options" title="Composer options">
+                <svg aria-hidden="true" viewBox="0 0 24 24">
+                  <path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M10 3h4l.6 2.8 1.9 1.1 2.7-.9 2 3.4-2.1 1.9v2.2l2.1 1.9-2 3.4-2.7-.9-1.9 1.1L14 22h-4l-.6-2.9-1.9-1.1-2.7.9-2-3.4 2.1-1.9v-2.2L2.8 9.5l2-3.4 2.7.9 1.9-1.1L10 3Z" />
+                  <circle cx="12" cy="12.5" r="3.3" fill="none" stroke="currentColor" stroke-width="1.7" />
+                </svg>
+              </summary>
+              <div class="context-usage-popover composer-options-popover" role="group" aria-labelledby="composer-options-toggle">
+                <div class="composer-options-selectors">
+                  <label class="model-field">
+                    <span>Harness</span>
+                    <select id="harness-selector" aria-label="Execution harness" title="The selected harness applies to Execute. Chat uses Native.">
+                      <option value="native" selected>Native</option>
+                    </select>
+                  </label>
+                  <label class="model-field">
+                    <span>Thinking</span>
+                    <select id="thinking-selector" aria-label="Thinking effort" title="Applies to Chat or the Execute worker. Supervisor phases use their own settings. Native levels depend on the model and harness.">
+                      <option value="" selected>Profile default</option>
+                      <option value="none">None</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="context-window-control">
+                  <div class="context-window-heading">
+                    <label id="context-window-label" for="context-window-slider">Context window</label>
+                    <output id="context-window-value" for="context-window-slider"></output>
+                  </div>
+                  <input id="context-window-slider" type="range" min="0" max="1" value="0" step="1" aria-describedby="context-window-default" disabled>
+                  <div class="context-window-footer">
+                    <small id="context-window-default"></small>
+                    <button type="button" class="secondary-button" id="context-window-reset" data-i18n="context.window_reset" hidden disabled>Use default</button>
+                  </div>
+                </div>
+              </div>
+            </details>
+          </div>
           <span id="composer-status" class="composer-status">Press Enter to send</span>
           <div class="composer-submit-actions">
             <button
@@ -1300,8 +1333,12 @@
           <section id="settings-general" class="settings-section" data-settings-section="general" tabindex="-1">
             <div class="section-heading">
               <h3>General</h3>
-              <p>Defaults used when a conversation does not lock a model or device.</p>
+              <p>Conversation display preferences and default model and device settings.</p>
             </div>
+            <label class="settings-checkbox">
+              <input id="show-technical-details" name="showTechnicalDetails" type="checkbox">
+              <span>Show technical details in chat</span>
+            </label>
             <div class="settings-grid">
               <label>
                 <span>Default model</span>
@@ -1413,26 +1450,79 @@
           <section id="settings-ollama" class="settings-section" data-settings-section="ollama" tabindex="-1">
             <div class="section-heading">
               <h3>Ollama</h3>
-              <p>Local connection, installed models, and diagnostics run outside the conversation.</p>
             </div>
             <div class="settings-grid">
-            <label>
-              <span>Ollama URL</span>
-              <input id="ollama-url" name="ollamaUrl" type="url" required>
-            </label>
+              <label>
+                <span>Ollama URL</span>
+                <input id="ollama-url" name="ollamaUrl" type="url" required>
+              </label>
+            </div>
+            <div class="provider-health-heading">
+              <h4>Models</h4>
             </div>
             <div id="model-diagnostics-list" class="model-diagnostics-list"></div>
             <p id="model-context-diagnostic">Loading diagnostic…</p>
+          </section>
+
+          <section id="settings-strata" class="settings-section" data-settings-section="strata" tabindex="-1">
+            <div class="section-heading">
+              <h3>Strata</h3>
+            </div>
+            <div class="settings-grid">
+              <label>
+                <span>Strata URL</span>
+                <input id="strata-url" name="strataUrl" type="url">
+              </label>
+            </div>
+            <div class="provider-health-heading">
+              <h4>Models</h4>
+              <button id="refresh-strata-models" class="secondary-button" type="button" aria-label="Refresh Strata models">Refresh</button>
+            </div>
+            <p id="strata-model-status" class="runtime-note" role="status"></p>
+            <ul id="strata-model-list" class="model-diagnostics-list runtime-model-list" aria-label="Strata models" role="list"></ul>
+            <details class="model-organization-panel">
+              <summary>Installation paths</summary>
+              <div class="model-organization-body">
+                <p class="runtime-note">Agentic Router detects the standard Strata Terminal installation on Windows. Set these paths for a custom installation.</p>
+                <div class="settings-grid">
+                  <label>
+                    <span>Strata Terminal entry point</span>
+                    <input id="strata-cli-path" name="strataCliPath" type="text" placeholder="Absolute path to strata.py or executable">
+                  </label>
+                  <label>
+                    <span>Strata profile directory</span>
+                    <input id="strata-install-directory" name="strataInstallDirectory" type="text" placeholder="Directory containing installed profiles">
+                  </label>
+                </div>
+              </div>
+            </details>
+          </section>
+
+          <section id="settings-seppia" class="settings-section" data-settings-section="seppia" tabindex="-1">
+            <div class="section-heading">
+              <h3>Seppia</h3>
+            </div>
+            <p class="runtime-note">Local connection managed by Agentic Router.</p>
+            <div class="provider-health-heading">
+              <h4>Models</h4>
+            </div>
+            <p id="seppia-model-status" class="runtime-note"></p>
+            <ul id="seppia-model-list" class="model-diagnostics-list runtime-model-list" aria-label="Seppia models" role="list"></ul>
+          </section>
+
+          <section id="settings-model-test" class="settings-section" aria-labelledby="settings-model-test-title">
+            <div class="section-heading">
+              <h3 id="settings-model-test-title">Test model</h3>
+            </div>
             <div class="model-test-panel">
               <label>
-                <span>Test model</span>
+                <span>Model</span>
                 <select id="model-test-selector"></select>
               </label>
               <button id="test-model" class="secondary-button" type="button">Test model</button>
-              </div>
-            <p class="runtime-note">Tests the selected settings without saving, using Native and the profile selected in Inference profiles. Coding workload with an 8,192-output-token budget including thinking; actual output may be shorter. May take several minutes.</p>
-            <div id="model-test-result" class="model-test-result" role="status" aria-live="polite">
             </div>
+            <p class="runtime-note">Runs a coding workload on Ollama using Native, the selected inference profile, and your unsaved settings. The 8,192-output-token budget includes thinking. The test may take several minutes.</p>
+            <div id="model-test-result" class="model-test-result" role="status" aria-live="polite"></div>
           </section>
 
           <section
@@ -1731,8 +1821,8 @@
                 <button
                   class="information-button"
                   type="button"
-                  aria-label="Information: history is local, optional, and not encrypted by Agentic Router v0.19.0."
-                  data-tooltip="History is local, optional, and not encrypted by Agentic Router v0.19.0."
+                  aria-label="Information: history is local, optional, and not encrypted by Agentic Router v0.20.0."
+                  data-tooltip="History is local, optional, and not encrypted by Agentic Router v0.20.0."
                 >i</button>
               </div>
             </div>
@@ -1942,7 +2032,7 @@
               <p class="runtime-note">
                 Specialist, primary, fallback, benchmark, model-test, web-search-synthesis, and vision roles use independent context profiles. Legacy router and resident role IDs remain readable but are not active request routes.
               </p>
-              <p class="runtime-note">Choose the context here, with minimum ≤ target ≤ maximum. Local models use this role's target (or its exact-model override), capped only by the model's declared capacity. No global context adjustment is required. Chat shows requested and effective values when the model cannot support the full request.</p>
+              <p class="runtime-note">Each role uses a fixed context window. A model with a smaller declared window uses its own limit.</p>
               <div id="runtime-role-profiles" class="runtime-role-profiles"></div>
 
               <details class="runtime-profile-subsection">
@@ -1957,18 +2047,15 @@
                     <span class="runtime-field-caption">Role <button type="button" class="information-button" aria-label="Help: Role" data-tooltip="Context and output apply to this role. Performance settings apply across roles.">?</button></span>
                     <select id="runtime-override-role"></select>
                   </label>
-                  <label for="runtime-override-minimum">
-                    <span class="runtime-field-caption">Minimum <button type="button" class="information-button" aria-label="Help: Minimum" data-tooltip="Smallest allowed context window in tokens for this role.">?</button></span>
-                    <input id="runtime-override-minimum" type="number" min="1024" max="2147483647">
-                  </label>
-                  <label for="runtime-override-target">
-                    <span class="runtime-field-caption">Target <button type="button" class="information-button" aria-label="Help: Target" data-tooltip="Preferred context window in tokens. The existing escalation ladder may increase it when needed.">?</button></span>
-                    <input id="runtime-override-target" type="number" min="1024" max="2147483647">
-                  </label>
-                  <label for="runtime-override-maximum">
-                    <span class="runtime-field-caption">Maximum <button type="button" class="information-button" aria-label="Help: Maximum" data-tooltip="Maximum allowed escalation for this role. The model's declared capacity caps the effective window; global context values do not override this profile.">?</button></span>
-                    <input id="runtime-override-maximum" type="number" min="1024" max="2147483647">
-                  </label>
+                  <div class="context-window-control runtime-context-control">
+                    <div class="context-window-heading">
+                      <label for="runtime-override-context">Context window <button type="button" class="information-button" aria-label="Help: Context window" data-tooltip="The selected model’s declared context window sets this slider’s maximum.">?</button></label>
+                      <output for="runtime-override-context"></output>
+                    </div>
+                    <input id="runtime-override-context" type="range" min="1024" step="1" aria-describedby="runtime-override-context-warning" disabled>
+                    <div class="context-window-footer"><small></small></div>
+                    <small id="runtime-override-context-warning" class="runtime-context-warning" hidden></small>
+                  </div>
                   <label for="runtime-override-output">
                     <span class="runtime-field-caption">Output limit <button type="button" class="information-button" aria-label="Help: Output limit" data-tooltip="Maximum generated tokens reserved for this role.">?</button></span>
                     <input id="runtime-override-output" type="number" min="128" max="1048575">
@@ -2187,8 +2274,8 @@
             <button
               class="information-button"
               type="button"
-              aria-label="Information: local history may contain conversation content, paths, diffs, and bounded command output and is not encrypted by Agentic Router v0.19.0."
-              data-tooltip="Content stays on this computer and may include prompts, responses, paths, diffs, and bounded command output. History is not encrypted by Agentic Router v0.19.0. Disabling it stops new writes but does not delete existing records."
+              aria-label="Information: local history may contain conversation content, paths, diffs, and bounded command output and is not encrypted by Agentic Router v0.20.0."
+              data-tooltip="Content stays on this computer and may include prompts, responses, paths, diffs, and bounded command output. History is not encrypted by Agentic Router v0.20.0. Disabling it stops new writes but does not delete existing records."
             >i</button>
           </div>
           <details id="local-history-section" class="workspace-accordion" open>
@@ -2764,25 +2851,27 @@
     <div class="dialog-body"><ul id="history-files-list" class="history-files-list"></ul></div>
   </dialog>
 
-  <script defer src="/shared.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/i18n.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/app.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/loading.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/benchmark.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/git.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/projects-sessions.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/settings-runtime.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/conversation.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/conversation-stream.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/conversation-review.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/conversation-render.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/history-files.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/story-editor.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/story-preview.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/story-view-menu.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/story-files.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/composer-files.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/agent-browser.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
-  <script defer src="/tool-workspace.js?v=0.19.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/shared.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/i18n.js?v=0.20.0_alpha&amp;rev=20261206.4"></script>
+  <script defer src="/app.js?v=0.20.0_alpha&amp;rev=20261207.1"></script>
+  <script defer src="/loading.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/benchmark.js?v=0.20.0_alpha&amp;rev=20261206.5"></script>
+  <script defer src="/git.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/projects-sessions.js?v=0.20.0_alpha&amp;rev=20261206.5"></script>
+  <script defer src="/settings-runtime.js?v=0.20.0_alpha&amp;rev=20261207.1"></script>
+  <script defer src="/conversation.js?v=0.20.0_alpha&amp;rev=20261207.2"></script>
+  <script defer src="/conversation-stream.js?v=0.20.0_alpha&amp;rev=20261208.1"></script>
+  <script defer src="/conversation-review.js?v=0.20.0_alpha&amp;rev=20261206.5"></script>
+  <script defer src="/conversation-render.js?v=0.20.0_alpha&amp;rev=20261206.4"></script>
+  <script defer src="/history-files.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/story-editor.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/story-context-review.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/story-recovery.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/story-preview.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/story-view-menu.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/story-files.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/composer-files.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/agent-browser.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
+  <script defer src="/tool-workspace.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
 </body>
 </html>

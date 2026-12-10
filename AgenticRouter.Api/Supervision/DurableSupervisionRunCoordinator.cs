@@ -5,6 +5,7 @@ using System.Text;
 using AgenticRouter.Api.Configuration;
 using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Execution;
+using AgenticRouter.Api.Platform;
 using AgenticRouter.Api.Providers;
 using AgenticRouter.Api.Sessions;
 using AgenticRouter.Api.Usage;
@@ -168,6 +169,12 @@ public sealed class DurableSupervisionRunCoordinator
         continue;
       }
 
+      if (checkpoint.State == DurableSupervisionRunStates.AwaitingUser
+        && checkpoint.WaitCode == SupervisionExecutionEngine.WorkerRecoveryChoiceRequired)
+      {
+        continue;
+      }
+
       using var scope = _scopeFactory.CreateScope();
       var routes = scope.ServiceProvider.GetRequiredService<ISupervisionRouteResolver>();
       var recoveryService = scope.ServiceProvider.GetRequiredService<ISupervisionRecoveryService>();
@@ -298,7 +305,7 @@ public sealed class DurableSupervisionRunCoordinator
     );
     ValidateLiveInput(request);
     var inputContext = await PrepareHistoryAsync(scope.ServiceProvider, request.History,
-      request.Objective, "supervision-prepare", cancellationToken);
+      request.Objective, "supervision-prepare", resolution.Route.WorkerContextWindowOverrideTokens, cancellationToken);
     _ = scope.ServiceProvider.GetRequiredService<IImageAttachmentValidator>()
       .Validate(request.Images);
     var approvalPolicy = SupervisionRequestPolicy.NormalizeApprovalPolicy(
@@ -347,7 +354,13 @@ public sealed class DurableSupervisionRunCoordinator
       SupervisionRequestPolicy.Hash(
         request.Objective.Trim()
       ),
-      resolution.Route with { WorkerThinking = request.Thinking, Specialist = request.Specialist },
+      resolution.Route with
+      {
+        WorkerThinking = request.Thinking,
+        Specialist = request.Specialist,
+        WebSearchEnabled = request.WebSearchEnabled,
+        DiagnosticTraceId = request.DiagnosticTraceId
+      },
       approvalPolicy,
       resumePolicy,
       DurableSupervisionRunStates.Prepared,
@@ -730,7 +743,7 @@ public sealed class DurableSupervisionRunCoordinator
     using var scope = _scopeFactory.CreateScope();
     using var workspace = _workspaceContext.Push(await ResolveCheckpointWorkspaceAsync(state.Checkpoint, cancellationToken));
     var inputContext = await PrepareHistoryAsync(scope.ServiceProvider, request.History,
-      state.Checkpoint.Objective, "supervision-resume", cancellationToken);
+      state.Checkpoint.Objective, "supervision-resume", state.Checkpoint.Route.WorkerContextWindowOverrideTokens, cancellationToken);
     _ = scope.ServiceProvider.GetRequiredService<IImageAttachmentValidator>()
       .Validate(request.Images);
     if (
@@ -947,7 +960,8 @@ public sealed class DurableSupervisionRunCoordinator
           waitCode: update.WaitCode,
           rejectionReason: update.RejectionReason,
           retryReason: update.RetryReason,
-          durationMilliseconds: update.DurationMilliseconds
+          durationMilliseconds: update.DurationMilliseconds,
+          recoveryDecision: update.RecoveryDecision
         );
       }
     }
@@ -1061,6 +1075,7 @@ public sealed class DurableSupervisionRunCoordinator
     IReadOnlyList<ChatMessage>? input,
     string objective,
     string stage,
+    int? contextWindowOverrideTokens,
     CancellationToken cancellationToken
   )
   {
@@ -1069,7 +1084,7 @@ public sealed class DurableSupervisionRunCoordinator
     var tokens = services.GetRequiredService<ITokenEstimator>();
     // Admission bounds retained Host state. Each role still budgets its full model
     // envelope (instructions, tools, evidence, images and output) before inference.
-    var budget = Math.Max(0L, settings.Context.DefaultContextTokens
+    var budget = Math.Max(0L, (contextWindowOverrideTokens ?? settings.Context.DefaultContextTokens)
       - settings.Context.ReservedResponseTokens - tokens.EstimateMessages([new ChatMessage("user", objective)]));
     var prepared = PersistentSessionCompactor.FitHistoryToInput(history, budget, tokens);
     if (prepared is null)
@@ -1107,7 +1122,8 @@ public sealed class DurableSupervisionRunCoordinator
     SlowRequestStatusView? slowRequest = null,
     string? rejectionReason = null,
     string? retryReason = null,
-    long? durationMilliseconds = null
+    long? durationMilliseconds = null,
+    RecoveryDecisionEvent? recoveryDecision = null
   )
   {
     await state.TransitionGate.WaitAsync(
@@ -1151,7 +1167,8 @@ public sealed class DurableSupervisionRunCoordinator
         slowRequest,
         RejectionReason: rejectionReason,
         RetryReason: retryReason,
-        DurationMilliseconds: durationMilliseconds
+        DurationMilliseconds: durationMilliseconds,
+        RecoveryDecision: recoveryDecision
       );
       var next = current with
       {
@@ -1240,17 +1257,17 @@ public sealed class DurableSupervisionRunCoordinator
       return current;
     }
 
-    var priorByPath = prior.TrackedFiles.ToDictionary(
+    var priorByPath = prior.TrackedFiles.ToLookup(
       file => file.RelativePath,
-      StringComparer.OrdinalIgnoreCase
+      FileSystemPathSemantics.Comparer
     );
     return current with
     {
-      TrackedFiles = current.TrackedFiles.Select(file =>
-        priorByPath.TryGetValue(file.RelativePath, out var retained)
-          ? retained
-          : file
-      ).ToArray()
+      TrackedFiles = current.TrackedFiles.SelectMany(file =>
+        priorByPath[file.RelativePath]
+          .Select(retained => retained with { RelativePath = file.RelativePath })
+          .DefaultIfEmpty(file)
+      ).Distinct().ToArray()
     };
   }
 
@@ -1343,6 +1360,9 @@ public sealed class DurableSupervisionRunCoordinator
     CancellationToken cancellationToken
   )
   {
+    // Inspection is already streamed as tool activity. It needs no recovery checkpoint.
+    if (action.ReadOnly && !requiresApproval) return;
+
     var checkpoint = state.Checkpoint;
     var runtime = state.Runtime;
     var existing = checkpoint.Recovery?.Actions.FirstOrDefault(candidate => string.Equals(

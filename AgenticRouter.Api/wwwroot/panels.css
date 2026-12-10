@@ -1586,7 +1586,19 @@ textarea.terminal-command-input {
 
 .dialog-header {
   justify-content: space-between;
+  gap: 12px;
   border-bottom: 1px solid var(--border);
+}
+
+.dialog-header > :first-child {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dialog-header > .icon-button {
+  align-self: start;
+  flex-shrink: 0;
+  margin-inline-start: auto;
 }
 
 .dialog-header h2 {
@@ -1832,6 +1844,19 @@ textarea[readonly] {
   gap: 5px;
 }
 
+.runtime-model-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.runtime-model-list > li:not(.model-diagnostic-row) {
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--panel);
+  overflow-wrap: anywhere;
+}
+
 .model-diagnostic-row {
   display: grid;
   grid-template-columns: minmax(150px, 1fr) minmax(120px, 1fr) auto;
@@ -1841,6 +1866,10 @@ textarea[readonly] {
   border-radius: 7px;
   background: var(--panel);
   font-size: 11px;
+}
+
+.model-diagnostic-row > strong {
+  overflow-wrap: anywhere;
 }
 
 .model-diagnostic-row > span:first-child {
@@ -2069,10 +2098,6 @@ textarea[readonly] {
     max-width: none;
   }
 
-  .harness-field {
-    flex-basis: 155px;
-  }
-
   #send-button {
     flex: 0 0 36px;
   }
@@ -2129,16 +2154,13 @@ textarea[readonly] {
     padding-inline: 8px;
   }
 
-  .capability-tags {
+  .capability-tags,
+  .composer-option-tags {
     order: 4;
   }
 
   .model-field:not(.approval-field) {
     flex-basis: 180px;
-  }
-
-  .harness-field {
-    flex-basis: 145px;
   }
 
   .activity-list {
@@ -2224,14 +2246,17 @@ textarea[readonly] {
 }
 
 .settings-dialog .dialog-header {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   z-index: 4;
   flex: 0 0 auto;
   background: var(--sidebar);
 }
 
-.settings-dialog .dialog-header > .icon-button {
+#settings-dialog .dialog-header {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+
+#settings-dialog .dialog-header > .icon-button {
   justify-self: end;
 }
 
@@ -2253,7 +2278,7 @@ textarea[readonly] {
 }
 
 @media (max-width: 700px) {
-  .settings-dialog .dialog-header {
+  #settings-dialog .dialog-header {
     grid-template-columns: minmax(0, 1fr) auto;
   }
 
@@ -3747,6 +3772,115 @@ textarea[readonly] {
   border-radius: 9px;
   background: var(--panel-raised);
   box-shadow: var(--shadow);
+}
+
+.composer-model-options {
+  display: flex;
+  flex: 1 1 200px;
+  min-width: 0;
+  max-width: 326px;
+  align-items: center;
+  gap: 6px;
+}
+
+.composer-model-options > .model-field {
+  flex: 1 1 0;
+}
+
+.composer .composer-model-options > .model-field select {
+  max-width: none;
+}
+
+.composer-options {
+  position: relative;
+}
+
+.composer-options > .composer-options-trigger {
+  cursor: pointer;
+  list-style: none;
+}
+
+.composer-options-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.composer-options[open] > .composer-options-trigger,
+.composer-options-trigger:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.composer-option-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.composer-option-tag[hidden] {
+  display: none;
+}
+
+.composer-option-tag[data-overridden="true"] {
+  color: var(--text);
+  border-color: var(--focus);
+}
+
+.composer-options-popover {
+  width: min(320px, calc(100vw - 28px));
+  padding: 12px;
+}
+
+.composer-options-selectors {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.composer-options-selectors .model-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.composer-options-selectors .model-field > span {
+  display: block;
+  padding-inline: 4px;
+  font-size: 0.75rem;
+}
+
+.context-window-control {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.context-window-heading,
+.context-window-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.8rem;
+}
+
+.context-window-heading output {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-window-control input[type="range"] {
+  width: 100%;
+  margin: 11px 0;
+  accent-color: var(--focus);
+}
+
+.context-window-footer small {
+  color: var(--muted);
+}
+
+.context-window-footer .secondary-button[hidden],
+.context-window-control input[hidden] {
+  display: none;
 }
 
 .context-usage-header {

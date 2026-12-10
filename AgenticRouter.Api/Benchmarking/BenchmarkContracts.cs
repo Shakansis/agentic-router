@@ -321,7 +321,8 @@ public sealed record BenchmarkRuntimeEvidence(
   double? OutputTokensPerSecond = null,
   string? TimeoutPhase = null,
   string? LastProgress = null,
-  BenchmarkDeviceMemorySample? DeviceMemory = null
+  BenchmarkDeviceMemorySample? DeviceMemory = null,
+  double? SpeculativeAcceptancePercent = null
 );
 
 public sealed record BenchmarkDeviceMemorySample(
@@ -364,7 +365,10 @@ public sealed record BenchmarkOperationalDiagnostics(
   long? EvalDurationNanoseconds = null,
   DateTimeOffset? LastProgressAt = null,
   string? LastProgressType = null,
-  string? LastProgressMessage = null
+  string? LastProgressMessage = null,
+  long? PrefillTokens = null,
+  long? DraftTokens = null,
+  long? AcceptedDraftTokens = null
 );
 
 public sealed record BenchmarkBehaviorMetrics(
@@ -583,7 +587,8 @@ public sealed record BenchmarkModelIdentity(
   string? ParameterSize,
   string? Format,
   string? Family,
-  int? ObservedContextTokens = null
+  int? ObservedContextTokens = null,
+  string? EngineVersion = null
 );
 
 public sealed record BenchmarkHarnessIdentity(
@@ -892,7 +897,8 @@ public sealed record AutoModelHarnessRoutingResult(
   string Reason,
   bool Fallback,
   string? FallbackReason,
-  IReadOnlyList<string> UnavailableCandidates
+  IReadOnlyList<string> UnavailableCandidates,
+  string? SelectionBasis = null
 );
 
 public sealed record BenchmarkLiveRankingEntry(

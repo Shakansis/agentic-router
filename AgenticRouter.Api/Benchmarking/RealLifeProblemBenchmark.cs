@@ -1,4 +1,4 @@
-using System.Text.RegularExpressions;
+using System.Collections.Concurrent;
 using Microsoft.Playwright;
 
 namespace AgenticRouter.Api.Benchmarking;
@@ -21,7 +21,7 @@ public interface IBenchmarkBrowserValidator
   );
 }
 
-public sealed partial class BenchmarkBrowserValidator : IBenchmarkBrowserValidator
+public sealed class BenchmarkBrowserValidator : IBenchmarkBrowserValidator
 {
   private const int ObservationMilliseconds = 1_000;
 
@@ -34,20 +34,8 @@ public sealed partial class BenchmarkBrowserValidator : IBenchmarkBrowserValidat
     var errors = new List<string>();
     var root = Path.GetDirectoryName(Path.GetFullPath(entryPoint))
       ?? throw new InvalidOperationException("The browser benchmark entry point has no parent directory.");
-    var html = await File.ReadAllTextAsync(entryPoint, cancellationToken);
-    var scripts = ExtractLocalReferences(html, ScriptSourceRegex(), root);
-    var styles = ExtractLocalReferences(html, StyleHrefRegex(), root);
-
-    ValidateReferencedFiles(root, scripts, "script", errors);
-    ValidateReferencedFiles(root, styles, "stylesheet", errors);
-    if (scripts.Count == 0)
-    {
-      errors.Add("No local JavaScript artifact is referenced by index.html.");
-    }
-    if (styles.Count == 0)
-    {
-      errors.Add("No local CSS artifact is referenced by index.html.");
-    }
+    IReadOnlyList<string> scripts = [];
+    IReadOnlyList<string> styles = [];
 
     IPlaywright? playwright = null;
     IBrowser? browser = null;
@@ -72,6 +60,14 @@ public sealed partial class BenchmarkBrowserValidator : IBenchmarkBrowserValidat
       browser = await LaunchInstalledBrowserAsync(playwright, cancellationToken);
       var context = await browser.NewContextAsync();
       var page = await context.NewPageAsync();
+      var loaded = new ConcurrentDictionary<(string Type, string Url), byte>();
+      page.RequestFinished += (_, request) =>
+      {
+        if (request.ResourceType is "script" or "stylesheet" && request.Frame == page.MainFrame)
+        {
+          loaded.TryAdd((request.ResourceType, request.Url.Split('#', 2)[0]), 0);
+        }
+      };
       page.PageError += (_, exception) =>
         errors.Add($"Page error: {SanitizeBrowserMessage(root, exception)}");
       page.Console += (_, message) =>
@@ -93,6 +89,14 @@ public sealed partial class BenchmarkBrowserValidator : IBenchmarkBrowserValidat
         }
       );
       await page.WaitForTimeoutAsync(ObservationMilliseconds);
+      scripts = ValidateLoadedReferences(
+        await page.Locator("script[src]").EvaluateAllAsync<string[]>("nodes => nodes.map(node => node.src)"),
+        "script", root, loaded, errors
+      );
+      styles = ValidateLoadedReferences(
+        await page.Locator("link[rel~='stylesheet' i][href]").EvaluateAllAsync<string[]>("nodes => nodes.map(node => node.href)"),
+        "stylesheet", root, loaded, errors
+      );
       var bodyText = await page.Locator("body").InnerTextAsync();
       var elementCount = await page.Locator("body *").CountAsync();
       if (string.IsNullOrWhiteSpace(bodyText) || elementCount == 0)
@@ -167,48 +171,41 @@ public sealed partial class BenchmarkBrowserValidator : IBenchmarkBrowserValidat
     throw failure ?? new PlaywrightException("No supported browser is installed.");
   }
 
-  private static IReadOnlyList<string> ExtractLocalReferences(
-    string html,
-    Regex expression,
-    string root
-  )
-  {
-    return expression.Matches(html)
-      .Select(match => match.Groups["path"].Value.Trim())
-      .Where(path => !string.IsNullOrWhiteSpace(path))
-      .Where(path =>
-        !Uri.TryCreate(path, UriKind.Absolute, out _)
-        && !path.StartsWith("//", StringComparison.Ordinal)
-        && !path.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
-      )
-      .Select(path => path.Split(['?', '#'], 2)[0])
-      .Select(path => BenchmarkWorkspaceFactory.NormalizeRelative(
-        Path.GetRelativePath(root, Path.GetFullPath(Path.Combine(root, path)))
-      ))
-      .Distinct(BenchmarkWorkspaceFactory.PathComparer)
-      .OrderBy(path => path, StringComparer.Ordinal)
-      .ToArray();
-  }
-
-  private static void ValidateReferencedFiles(
-    string root,
-    IReadOnlyList<string> paths,
+  private static IReadOnlyList<string> ValidateLoadedReferences(
+    string[] urls,
     string kind,
+    string root,
+    ConcurrentDictionary<(string Type, string Url), byte> loaded,
     List<string> errors
   )
   {
-    foreach (var path in paths)
+    var paths = new HashSet<string>(BenchmarkWorkspaceFactory.PathComparer);
+    foreach (var url in urls)
     {
-      var fullPath = Path.GetFullPath(Path.Combine(root, path));
-      if (!ContainsPath(root, fullPath))
+      if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || !uri.IsFile)
       {
-        errors.Add($"The referenced {kind} escapes snake-game: {path}.");
+        continue;
       }
-      else if (!File.Exists(fullPath) || new FileInfo(fullPath).Length == 0)
+      if (!ContainsPath(root, uri.LocalPath))
+      {
+        errors.Add($"The referenced {kind} escapes snake-game.");
+        continue;
+      }
+      var path = BenchmarkWorkspaceFactory.NormalizeRelative(Path.GetRelativePath(root, uri.LocalPath));
+      if (!File.Exists(uri.LocalPath) || new FileInfo(uri.LocalPath).Length == 0)
       {
         errors.Add($"The referenced {kind} is missing or empty: {path}.");
       }
+      else if (loaded.ContainsKey((kind, url.Split('#', 2)[0])))
+      {
+        paths.Add(path);
+      }
     }
+    if (paths.Count == 0)
+    {
+      errors.Add($"No local {kind} artifact was loaded by index.html.");
+    }
+    return paths.Order(StringComparer.Ordinal).ToArray();
   }
 
   private static bool ContainsPath(string root, string candidate)
@@ -244,12 +241,6 @@ public sealed partial class BenchmarkBrowserValidator : IBenchmarkBrowserValidat
 
   private static long Elapsed(DateTimeOffset startedAt) =>
     Math.Max(0, (long)(DateTimeOffset.UtcNow - startedAt).TotalMilliseconds);
-
-  [GeneratedRegex("<script\\b[^>]*\\bsrc\\s*=\\s*[\\\"'](?<path>[^\\\"']+)[\\\"'][^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-  private static partial Regex ScriptSourceRegex();
-
-  [GeneratedRegex("<link\\b(?=[^>]*\\brel\\s*=\\s*[\\\"'][^\\\"']*stylesheet[^\\\"']*[\\\"'])[^>]*\\bhref\\s*=\\s*[\\\"'](?<path>[^\\\"']+)[\\\"'][^>]*>", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-  private static partial Regex StyleHrefRegex();
 }
 
 public sealed class MissingGameBenchmark : IBenchmarkTestDefinition

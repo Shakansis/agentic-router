@@ -79,9 +79,7 @@ public sealed class PerformanceControlsEndToEndTests : ChatEndToEndTestBase<Perf
         {
           RoleDefaults = baseline.OllamaRuntime.RoleDefaults.ToDictionary(pair => pair.Key, pair => pair.Value with
           {
-            MinimumContextTokens = Math.Min(8192, pair.Value.MinimumContextTokens),
-            TargetContextTokens = Math.Min(8192, pair.Value.TargetContextTokens),
-            MaximumContextTokens = 8192,
+            ContextTokens = 8192,
             OutputTokenLimit = Math.Min(4096, pair.Value.OutputTokenLimit)
           })
         }
@@ -92,20 +90,18 @@ public sealed class PerformanceControlsEndToEndTests : ChatEndToEndTestBase<Perf
     await OpenSettingsAsync();
     var before = await _environment.HttpClient.GetStringAsync("api/settings");
     await Page.Locator("[data-settings-target=ollama-context]").ClickAsync();
-    await Page.Locator("#runtime-role-modelTest-targetContextTokens").FillAsync(scope == "override" ? "16384" : "4096");
-    await Page.Locator("#runtime-role-modelTest-maximumContextTokens").FillAsync(scope == "override" ? "16384" : "8192");
+    await Page.Locator("#runtime-role-modelTest-contextTokens").FillAsync(scope == "override" ? "16384" : "8192");
     await Page.Locator("#runtime-role-modelTest-outputTokenLimit").FillAsync("512");
-    var field = "runtime-role-modelTest-maximumContextTokens";
+    var field = "runtime-role-modelTest-contextTokens";
     if (scope == "override")
     {
       await Page.Locator("#runtime-override-model").EvaluateAsync("element => element.closest('details').open = true");
       await Page.Locator("#runtime-override-model").SelectOptionAsync("qwen3.8:27b-gpu0");
       await Page.Locator("#runtime-override-role").SelectOptionAsync("modelTest");
-      await Page.Locator("#runtime-override-target").FillAsync("4096");
-      await Page.Locator("#runtime-override-maximum").FillAsync("8192");
+      await Page.Locator("#runtime-override-context").FillAsync("8192");
       await Page.Locator("#runtime-override-output").FillAsync("512");
       await Page.Locator("#save-runtime-override").ClickAsync();
-      field = "runtime-override-maximum";
+      field = "runtime-override-context";
     }
     if (scope == "provider")
     {
@@ -136,8 +132,8 @@ public sealed class PerformanceControlsEndToEndTests : ChatEndToEndTestBase<Perf
       // Both ceilings initially match: after raising the provider, the role is the remaining limit.
       await Expect(Page.Locator("#model-test-result")).ToContainTextAsync("selected maximum is 8192");
       await Page.Locator("[data-model-test-settings]").ClickAsync();
-      await Expect(Page.Locator("#runtime-role-modelTest-maximumContextTokens")).ToBeFocusedAsync();
-      await Page.Locator("#runtime-role-modelTest-maximumContextTokens").FillAsync("16384");
+      await Expect(Page.Locator("#runtime-role-modelTest-contextTokens")).ToBeFocusedAsync();
+      await Page.Locator("#runtime-role-modelTest-contextTokens").FillAsync("16384");
       await Page.Locator("[data-settings-target=general]").ClickAsync();
       await Page.Locator("#test-model").ClickAsync();
     }
@@ -196,7 +192,7 @@ public sealed class PerformanceControlsEndToEndTests : ChatEndToEndTestBase<Perf
     {
       await Page.Locator($"button[data-mode={mode}]").ClickAsync();
       var model = (await Page.Locator("#model-selector").BoundingBoxAsync())!;
-      foreach (var selector in new[] { "#approval-policy", "#harness-selector", "#thinking-selector", "#send-button" })
+      foreach (var selector in new[] { "#approval-policy", "#composer-options-toggle", "#send-button" })
       {
         var box = (await Page.Locator(selector).BoundingBoxAsync())!;
         Assert.IsLessThan(5f, Math.Abs(model.Y + model.Height / 2 - box.Y - box.Height / 2), selector);
@@ -206,8 +202,19 @@ public sealed class PerformanceControlsEndToEndTests : ChatEndToEndTestBase<Perf
     {
       Path = Path.Combine(_environment.RepositoryRoot, "tests/AgenticRouter.EndToEndTests/TestResults/model-test-progress/composer-wide.png")
     });
-    await Page.SetViewportSizeAsync(600, 900);
+    await Page.SetViewportSizeAsync(450, 900);
+    var modelPicker = (await Page.Locator("#model-selector").BoundingBoxAsync())!;
+    var optionsButton = (await Page.Locator("#composer-options-toggle").BoundingBoxAsync())!;
+    Assert.IsLessThan(10f, Math.Abs(optionsButton.X - modelPicker.X - modelPicker.Width));
+    Assert.IsLessThan(5f, Math.Abs(optionsButton.Y + optionsButton.Height / 2 - modelPicker.Y - modelPicker.Height / 2));
+    await Expect(Page.Locator("#thinking-selector")).ToBeHiddenAsync();
+    await Page.Locator("#composer-options-toggle").ClickAsync();
     await Expect(Page.Locator("#thinking-selector")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#harness-selector")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#composer-thinking-tag")).ToHaveCSSAsync("display", "none");
+    var popover = (await Page.Locator(".composer-options-popover").BoundingBoxAsync())!;
+    Assert.IsTrue(popover.X >= 0 && popover.X + popover.Width <= 450);
+    Assert.IsTrue(popover.Y + popover.Height < optionsButton.Y);
     Assert.IsTrue(await Page.Locator(".composer").EvaluateAsync<bool>("el => el.scrollWidth <= el.clientWidth"));
     await Page.Locator(".composer-shell").ScreenshotAsync(new()
     {
@@ -226,7 +233,7 @@ public sealed class PerformanceControlsEndToEndTests : ChatEndToEndTestBase<Perf
     _environment.FakeOllama.BooleanThinkingForQwen = true;
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
-    await Page.Locator("#thinking-selector").SelectOptionAsync(effort);
+    await Page.SelectComposerOptionAsync("#thinking-selector", effort);
     _environment.FakeOllama.Reset();
     await SendMessageAsync("Hello");
     var calls = _environment.FakeOllama.Requests.Where(call => call.Model == "qwen3.8:27b-gpu0" && call.Messages.Any(message => message.Role == "user" && message.Content == "Hello")).ToArray();

@@ -1031,7 +1031,7 @@ public sealed class ModelOrganizationService : IModelOrganizationService
     ).ToArray();
     var localFallbackValid = !ProviderModelReference.Parse(
         profile.PrimaryModel
-      ).IsLocal
+      ).IsLocalInference
       ? chain.Any(
         item => item.Role == "fallback"
           && string.Equals(
@@ -1173,7 +1173,7 @@ public sealed class ModelOrganizationService : IModelOrganizationService
       profile.PrimaryModel
     );
 
-    if (!primary.IsLocal)
+    if (!primary.IsLocalInference)
     {
       var fallback = ProviderModelReference.Parse(
         profile.FallbackModel

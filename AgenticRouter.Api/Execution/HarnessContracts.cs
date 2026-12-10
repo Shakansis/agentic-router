@@ -53,7 +53,10 @@ public sealed record HarnessSteerRequest(
   string SessionId,
   string Message,
   string MessageId
-);
+)
+{
+  internal bool IsWorkerCheckIn { get; init; }
+}
 
 public sealed record HarnessSteerResult(
   string HarnessId,

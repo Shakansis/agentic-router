@@ -52,21 +52,24 @@ async function refreshSupervisionRuns() {
 
 function renderSupervisionRecovery() {
   const recoverable = state.supervisionRuns.filter(run =>
-    run.state === "interrupted-recoverable" || run.state === "awaiting-user");
+    run.state === "interrupted-recoverable" || (run.state === "awaiting-user" && !run.executionActive));
   elements.supervisionRecovery.hidden = recoverable.length === 0;
   elements.supervisionRecoveryList.replaceChildren();
 
   const active = recoverable.find(run =>
     run.conversationSessionId === state.conversationSessionId)
     ?? recoverable[0];
-  elements.supervisionRecoveryNotice.hidden = !active;
+  const resuming = state.supervisionResume;
+  elements.supervisionRecoveryNotice.hidden = !active && !resuming;
   elements.supervisionRecoveryResume.hidden = !active || !canResumeSupervisionRun(active);
+  elements.supervisionRecoveryResume.disabled = Boolean(resuming);
+  elements.supervisionRecoveryResume.textContent = resuming ? "Resuming…" : "Resume";
   elements.supervisionRecoveryResume.onclick = active
     ? () => resumeSupervisionRun(active)
     : null;
-  elements.supervisionRecoveryInstructions.textContent = active
+  elements.supervisionRecoveryInstructions.textContent = resuming?.message ?? (active
     ? `Automatic resume paused for “${active.objective.slice(0, 100)}”. ${active.waitReason ?? "Host reconciliation needs your review."} ${supervisionRecoveryInstructions(active)}`
-    : "";
+    : "");
 
   for (const run of recoverable) {
     const card = document.createElement("article");
@@ -95,13 +98,15 @@ function renderSupervisionRecovery() {
     const resume = document.createElement("button");
     resume.type = "button";
     resume.className = "secondary-button";
-    resume.textContent = "Resume";
+    resume.textContent = resuming?.runId === run.runId ? "Resuming…" : "Resume";
+    resume.disabled = Boolean(resuming);
     resume.hidden = !canResumeSupervisionRun(run);
     resume.addEventListener("click", () => resumeSupervisionRun(run));
     const discard = document.createElement("button");
     discard.type = "button";
     discard.className = "secondary-button";
     discard.textContent = "Discard";
+    discard.disabled = resuming?.runId === run.runId;
     discard.addEventListener("click", () => discardSupervisionRun(run));
     actions.append(resume, discard);
     card.append(objective, route, progress, reason, actions);
@@ -110,9 +115,30 @@ function renderSupervisionRecovery() {
 }
 
 async function resumeSupervisionRun(run) {
-  elements.supervisionRecoveryStatus.textContent = "Reconciling durable state…";
+  if (state.supervisionResume) return;
+  if (state.requestController) {
+    showToast("Finish or cancel the active turn before resuming this execution.");
+    return;
+  }
+  state.supervisionResume = { runId: run.runId, message: "Opening the conversation to resume execution…" };
+  renderSupervisionRecovery();
+  let transitioning = false;
   try {
-    await fetchJson(
+    if (run.conversationSessionId !== state.conversationSessionId || state.readOnlyConversation) {
+      await openConversation(run.conversationSessionId, run.workspaceId, run);
+    }
+    if (run.conversationSessionId !== state.conversationSessionId || state.readOnlyConversation) {
+      throw new Error("Open the conversation for this execution and try Resume again.");
+    }
+    if (state.requestController) return;
+    transitioning = true;
+    setConversationTransitioning(true);
+    state.supervisionResume.message = "Checking the saved progress before resuming…";
+    renderSupervisionRecovery();
+    const history = state.persistedContext && state.history.length >= state.persistedContext.messageCount
+      ? [...state.persistedContext.messages, ...state.history.slice(state.persistedContext.messageCount)]
+      : state.history;
+    const resumed = await fetchJson(
       `/api/supervision/runs/${encodeURIComponent(run.runId)}/resume`,
       {
         method: "POST",
@@ -121,16 +147,35 @@ async function resumeSupervisionRun(run) {
         },
         body: JSON.stringify({
           browserSessionId: state.browserSessionId,
-          history: state.history,
-          images: state.attachments
+          history: toModelHistory(history),
+          images: run.recovery?.imagesPending ? state.attachments.map(attachment => ({
+            id: attachment.id,
+            fileName: attachment.fileName,
+            mimeType: attachment.mimeType,
+            base64Data: attachment.base64Data,
+            declaredBytes: attachment.declaredBytes
+          })) : undefined
         })
       }
     );
-    showToast("Supervised execution resumed from reconciled Host state.", "success");
+    state.supervisionRuns = state.supervisionRuns.map(item => item.runId === resumed.runId ? resumed : item);
+    void attachSupervisionConversation(resumed, { resumed: true, afterSequence: Math.max(0, resumed.lastSequence - 1) });
   } catch (error) {
-    showToast(error.message);
+    const pausedRun = error.payload?.runId === run.runId ? error.payload : null;
+    if (pausedRun) state.supervisionRuns = state.supervisionRuns.map(item => item.runId === run.runId ? pausedRun : item);
+    const reason = pausedRun?.waitReason ?? error.message;
+    if (run.conversationSessionId === state.conversationSessionId) {
+      const assistant = appendAssistantMessage({ selectedModel: run.route.model });
+      showSupervisionResumePaused(assistant, reason);
+      requestAnimationFrame(scrollToBottom);
+    } else {
+      showToast(`Could not resume execution. ${reason}`);
+    }
+  } finally {
+    state.supervisionResume = null;
+    if (transitioning) setConversationTransitioning(false);
+    renderSupervisionRecovery();
   }
-  await refreshSupervisionRuns();
 }
 
 async function discardSupervisionRun(run) {
@@ -1618,13 +1663,25 @@ function findAttachableSupervisionRun(conversationSessionId) {
   return state.supervisionRuns
     .filter(run =>
       run.conversationSessionId === conversationSessionId
-      && run.state === "running"
+      && (run.state === "running" || (run.state === "awaiting-user" && run.executionActive))
       && run.terminal !== true
     )
     .sort((left, right) =>
       new Date(left.createdAt).getTime() - new Date(right.createdAt).getTime()
     )
     .at(-1) ?? null;
+}
+
+function findUnshownSupervisionResult(session) {
+  const lastPrompt = session.messages.findLastIndex(message => message.role === "user" && !message.hidden);
+  const prompt = session.messages[lastPrompt];
+  if (!prompt?.createdAt) return null;
+  const run = state.supervisionRuns.find(item => item.terminal && item.conversationSessionId === session.id
+    && item.runtime?.finalAnswer && item.objective === prompt.content.trim()
+    && Date.parse(item.createdAt) >= Date.parse(prompt.createdAt));
+  if (!run || session.messages.slice(lastPrompt + 1).some(message =>
+    message.role === "assistant" && message.content === run.runtime.finalAnswer)) return null;
+  return run;
 }
 
 function refreshSelectedSessionDetails(id) {
@@ -1714,7 +1771,7 @@ function hideConversationHistoryLoader() {
   elements.messages.removeAttribute("aria-busy");
 }
 
-async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id) {
+async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id, resumeCheckpoint = null) {
   if (state.requestController) {
     if (id === state.conversationSessionId && !state.readOnlyConversation) return;
     await openSessionReadOnly(
@@ -1729,7 +1786,7 @@ async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id) 
     {
       await showConversationHistoryLoader();
       const activeSupervisionRun = findAttachableSupervisionRun(id);
-      const nextBrowserSessionId = activeSupervisionRun?.state === "running"
+      const nextBrowserSessionId = activeSupervisionRun
         ? state.browserSessionId
         : createSessionId();
 
@@ -1755,12 +1812,25 @@ async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id) 
               browserSessionId: nextBrowserSessionId
             })
           }
-        );
+        ).catch(error => {
+          if (!resumeCheckpoint || (error.status !== 404 && error.payload?.code !== "session-not-found")) throw error;
+          return {
+            id, workspaceId, interrupted: true,
+            messages: [{ role: "user", content: resumeCheckpoint.objective, createdAt: resumeCheckpoint.createdAt }],
+            selectedModel: resumeCheckpoint.route.model,
+            selectedHarness: resumeCheckpoint.route.harness,
+            lastInteractionMode: "execute",
+            lastExecutionStrategy: resumeCheckpoint.executionStrategy,
+            lastApprovalPolicy: resumeCheckpoint.approvalPolicy
+          };
+        });
         await refreshSupervisionRuns();
         const supervisionRun = findAttachableSupervisionRun(session.id);
         const recoveryRun = state.supervisionRuns.find(run =>
           run.conversationSessionId === session.id
-          && (run.state === "awaiting-user" || run.state === "interrupted-recoverable"));
+          && (run.state === "interrupted-recoverable" || (run.state === "awaiting-user" && !run.executionActive)));
+        const retainedResult = !supervisionRun && !recoveryRun && !session.activeChatRun
+          ? findUnshownSupervisionResult(session) : null;
         if (!session.activeChatRun) await resetCloudImagePrivacy(state.browserSessionId);
         clearConversationUi();
         state.browserSessionId = session.activeChatRun?.browserSessionId ?? nextBrowserSessionId;
@@ -1816,12 +1886,16 @@ async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id) 
           state.harness,
           "Saved harness"
         );
+        const previousWindowRun = supervisionRun ?? state.supervisionRuns
+          .filter(run => run.conversationSessionId === session.id && run.route?.model === resumedModel)
+          .sort((first, second) => Date.parse(second.createdAt) - Date.parse(first.createdAt))[0];
+        restoreComposerContextWindow(session, previousWindowRun);
         const renderVersion = state.conversationVersion;
         state.autoFollow = false;
         try {
           await renderRestoredConversation(
             session,
-            { suppressInterrupted: Boolean(supervisionRun || recoveryRun || session.activeChatRun) }
+            { suppressInterrupted: Boolean(supervisionRun || recoveryRun || retainedResult || session.activeChatRun) }
           );
         } finally {
           state.autoFollow = true;
@@ -1856,6 +1930,8 @@ async function openConversation(id, workspaceId = activeWorkspaceProfile()?.id) 
           void attachSupervisionConversation(session.activeChatRun);
         } else if (supervisionRun) {
           void attachSupervisionConversation(supervisionRun);
+        } else if (retainedResult) {
+          void attachSupervisionConversation(retainedResult, { resumed: true, afterSequence: Math.max(0, retainedResult.lastSequence - 1) });
         }
       } catch (error) {
         setPersistenceStatus(
@@ -1960,7 +2036,8 @@ function historyContentBlocks(blocks) {
     block => ({
       kind: block.kind,
       content: block.content,
-      id: block.id
+      id: block.id,
+      authorRole: block.authorRole
     })
   );
 }
@@ -2103,7 +2180,8 @@ async function renderRestoredConversation(session, options = {}) {
               appendAssistantReasoning(
                 assistant,
                 block.content,
-                block.id ?? null
+                block.id ?? null,
+                block.authorRole ?? null
               );
               closeAssistantReasoning(assistant);
             } else if (block.kind === "response") {
@@ -2112,7 +2190,9 @@ async function renderRestoredConversation(session, options = {}) {
                 block.content,
                 block.renderedHtml ?? "",
                 block.id ?? null,
-                message.content
+                message.content,
+                true,
+                block.authorRole ?? null
               );
               closeAssistantResponse(assistant);
             }
@@ -2254,7 +2334,7 @@ async function restoreLiveChatRun() {
         localStorage.removeItem("agentic-router.live-chat-run");
         const conversationId = saved.conversationSessionId ?? durable?.conversationSessionId;
         if (conversationId) await openConversation(conversationId, saved.workspaceId);
-        else if (durable?.state === "running") void attachSupervisionConversation(durable);
+        else if (durable?.state === "running" || durable?.executionActive) void attachSupervisionConversation(durable);
         if (durable && durable.state !== "running") renderSupervisionRecovery();
         if (durable?.terminal && durable.state !== "completed") {
           showToast("The restored run is blocked. Review its saved work and failure details, then start a new objective for the remaining steps.", "error");
@@ -2337,7 +2417,7 @@ async function* reconnectChatEvents(stream, id, signal) {
           throw missing;
         }
         await refreshSupervisionRuns();
-        if (durable.state === "awaiting-user" || durable.state === "interrupted-recoverable") {
+        if (!durable.executionActive && (durable.state === "awaiting-user" || durable.state === "interrupted-recoverable")) {
           const paused = new Error(`Automatic resume needs review. ${durable.waitReason ?? "The checkpoint needs reconciliation."} ${supervisionRecoveryInstructions(durable)}`);
           paused.retryConnection = false;
           throw paused;
@@ -2361,7 +2441,29 @@ async function* reconnectChatEvents(stream, id, signal) {
   }
 }
 
-async function attachSupervisionConversation(run) {
+function showSupervisionResumePaused(assistant, reason, title = "Resume paused") {
+  assistant.progress.hidden = true;
+  assistant.answer.classList.remove("pending");
+  assistant.workActivity.hidden = false;
+  ensureWorkNarrative(assistant, reason, true);
+  finishActivity(assistant, title, true);
+  const status = assistant.sessionHeader.querySelector("strong");
+  if (status) status.textContent = title;
+}
+
+function isSupervisionPause(event) {
+  return ["supervision.awaiting-user", "supervision.reconciliation-required", "supervision.interrupted-recoverable"].includes(event?.type);
+}
+
+async function* followResumedSupervision(stream) {
+  for await (const event of readStreamEvents(stream)) {
+    yield event;
+    if (isSupervisionPause(event)) return;
+  }
+}
+
+async function attachSupervisionConversation(run, { resumed = false, afterSequence = 0 } = {}) {
+  if (state.requestController) return;
   const chatRunId = run.id ?? null;
   if (chatRunId) rememberLiveChatRun(chatRunId, run.conversationSessionId);
   const conversationVersion = state.conversationVersion;
@@ -2372,6 +2474,17 @@ async function attachSupervisionConversation(run) {
     selectedModel: run.route?.model ?? run.model
   });
   assistant.chatRunId = chatRunId;
+  assistant.supervisionRunId = run.runId ?? null;
+  if (resumed) {
+    assistant.requestedExecutionStrategy = run.executionStrategy;
+    assistant.progress.hidden = false;
+    assistant.progress.setAttribute("role", "status");
+    assistant.progress.textContent = run.terminal ? "Loading the saved execution result…"
+      : "Execution resumed. Connecting to the Worker and Supervisor…";
+    state.conversationState = "running";
+    state.autoFollow = true;
+    requestAnimationFrame(scrollToBottom);
+  }
   state.requestController = controller;
   state.activeAssistant = assistant;
   state.activeHarness = run.route?.harness ?? run.harness ?? state.harness;
@@ -2381,7 +2494,7 @@ async function attachSupervisionConversation(run) {
   try {
     const response = await fetch(
       chatRunId ? `/api/chat/runs/${encodeURIComponent(chatRunId)}/stream?afterSequence=0`
-        : `/api/chat/supervision/${encodeURIComponent(run.runId)}/stream?afterSequence=0`,
+        : `/api/chat/supervision/${encodeURIComponent(run.runId)}/stream?afterSequence=${afterSequence}`,
       { signal: controller.signal }
     );
     if (!response.ok || !response.body) {
@@ -2390,7 +2503,8 @@ async function attachSupervisionConversation(run) {
 
     assistant.chatAccepted = Boolean(chatRunId);
     const outcome = await consumeEventStream(response.body, assistant, chatRunId
-      ? { cooperative: true, events: reconnectChatEvents(response.body, chatRunId, controller.signal) } : {});
+      ? { cooperative: true, events: reconnectChatEvents(response.body, chatRunId, controller.signal) }
+      : resumed ? { cooperative: true, events: followResumedSupervision(response.body) } : {});
     if (outcome.terminalState && state.conversationVersion === conversationVersion) {
       state.history.push({
         role: "assistant",
@@ -2400,17 +2514,32 @@ async function attachSupervisionConversation(run) {
         timeline: outcome.timeline
       });
       state.conversationState = outcome.terminalState;
-      setPersistenceStatus(chatRunId && !run.historyAvailable ? "History disabled" : "Saved locally");
-      if (chatRunId && run.conversationSessionId && run.historyAvailable) {
-        const saved = await fetchJson(`/api/sessions/${encodeURIComponent(run.conversationSessionId)}?workspaceId=${encodeURIComponent(activeWorkspaceProfile().id)}`);
+      const resumedResultSaved = resumed && outcome.timeline.some(event => event.type === "session-persisted");
+      setPersistenceStatus(chatRunId && !run.historyAvailable ? "History disabled"
+        : resumed && !resumedResultSaved ? "Unsaved" : "Saved locally");
+      if (run.conversationSessionId && ((chatRunId && run.historyAvailable) || resumedResultSaved)) {
+        const workspaceId = run.workspaceId ?? activeWorkspaceProfile().id;
+        const saved = await fetchJson(`/api/sessions/${encodeURIComponent(run.conversationSessionId)}?workspaceId=${encodeURIComponent(workspaceId)}`);
         state.history = saved.messages;
         state.persistedMessageCount = saved.messages.length;
       }
       await refreshSessions();
       await refreshGit();
+    } else if (resumed && state.conversationVersion === conversationVersion) {
+      const last = outcome.timeline.at(-1);
+      if (isSupervisionPause(last)) {
+        state.conversationState = "interrupted";
+        setPersistenceStatus("Recovery needs review");
+        showSupervisionResumePaused(assistant, last.message ?? "The Host needs your input before resuming.");
+      } else {
+        showSupervisionResumePaused(assistant, "The connection ended before a result arrived. Reopen this conversation to follow the execution.",
+          "Disconnected from execution");
+      }
     }
   } catch (error) {
-    if (error.name !== "AbortError") {
+    if (resumed && error.name !== "AbortError") {
+      showSupervisionResumePaused(assistant, `Could not follow the resumed execution. ${error.message}`, "Disconnected from execution");
+    } else if (error.name !== "AbortError") {
       if (state.conversationVersion === conversationVersion) {
         state.conversationState = "failed";
       }
@@ -2439,6 +2568,7 @@ async function attachSupervisionConversation(run) {
       );
     }
   } finally {
+    if (resumed) controller.abort();
     if (state.requestController === controller) {
       state.requestController = null;
       state.activeAssistant = null;
@@ -2446,6 +2576,7 @@ async function attachSupervisionConversation(run) {
       await refreshRuntimeStatus();
       scheduleRuntimeRefresh();
     }
+    if (resumed) await refreshSupervisionRuns();
     renderMessageQueue();
     updateComposerStatus();
   }
@@ -3128,6 +3259,13 @@ function renderProviderHealth() {
   } else {
     delete elements.cloudUsageCard.dataset.healthWarning;
   }
-  renderCloudProviders();
+  const list = elements.cloudProvidersList;
+  const local = list.querySelector(".provider-health-card");
+  const localHealth = state.providerHealth?.providers.find(item => item.providerId === local?.dataset.provider);
+  if (local && localHealth) updateLocalProviderHealth(local, localHealth);
+  for (const provider of state.cloudProviders?.providers ?? []) {
+    const metadata = list.querySelector(`[data-provider="${CSS.escape(provider.provider)}"] .cloud-provider-metadata`);
+    if (metadata) renderCloudProviderMetadata(metadata, provider);
+  }
 }
 

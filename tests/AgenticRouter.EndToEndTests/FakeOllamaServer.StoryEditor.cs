@@ -59,6 +59,47 @@ internal sealed partial class FakeOllamaServer
       return;
     }
     using var source = JsonDocument.Parse(prompt[(prompt.LastIndexOf('\n') + 1)..]);
+    if (source.RootElement.TryGetProperty("targets", out var targets))
+    {
+      var spelling = prompt.Contains("CONTEXTUAL_REVIEW_spelling", StringComparison.Ordinal);
+      var selected = targets.EnumerateArray().Select(i => i.GetInt32()).ToHashSet();
+      var findings = new List<object>();
+      var passages = source.RootElement.GetProperty("passages").EnumerateArray().ToArray();
+      foreach (var block in passages)
+      {
+        var index = block.GetProperty("block").GetInt32();
+        var text = block.GetProperty("text").GetString()!;
+        if (!selected.Contains(index)) continue;
+        if (spelling && text.Contains("cagé", StringComparison.Ordinal))
+          findings.Add(new { block = index, quote = "cagé", kind = "spelling", reason = "Provável troca de letra.", replacement = "café" });
+        if (!spelling && text == "O farol rangeu.")
+        {
+          foreach (var related in passages.Where(p => p.GetProperty("text").GetString() == "A luz do farol."))
+            findings.Add(new
+            {
+              block = index,
+              quote = "farol",
+              kind = "word",
+              reason = "Eco da descrição.",
+              relatedBlock = related.GetProperty("block").GetInt32(),
+              relatedQuote = "A luz do farol."
+            });
+        }
+        if (!spelling && text.Contains("Ela abriu. Ela saiu.", StringComparison.Ordinal))
+        {
+          var finding = new { block = index, quote = "Ela abriu. Ela saiu.", kind = "structure", reason = "Aberturas paralelas.", replacement = "Ela abriu e saiu." };
+          findings.Add(finding);
+          findings.Add(finding);
+          findings.Add(new { block = index, quote = "trecho inexistente", kind = "word", reason = "unsupported" });
+        }
+      }
+      response.StatusCode = 200;
+      response.ContentType = "application/x-ndjson";
+      await WriteChunkAsync(response, model, JsonSerializer.Serialize(new { findings }), false, token);
+      await WriteChunkAsync(response, model, "", true, token);
+      response.Close();
+      return;
+    }
     var original = source.RootElement.GetProperty("selection").GetString()!;
     var output = prompt.Contains("Suggest 2–6 synonyms", StringComparison.Ordinal)
       ? prompt.Contains("editor malformed synonyms fixture", StringComparison.Ordinal)

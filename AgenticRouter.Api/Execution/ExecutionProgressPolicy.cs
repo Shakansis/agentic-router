@@ -40,6 +40,16 @@ internal static class ExecutionProgressPolicy
     return remaining > 0 ? (int)Math.Min(ceiling, remaining) : ceiling;
   }
 
+  internal const int MinimumContextRecoveryOutput = 512;
+
+  public static int? ContextRecoveryOutputLimit(int window, int reservedOutput, long input)
+  {
+    var available = Math.Min(reservedOutput, window - input);
+    return available >= Math.Min(MinimumContextRecoveryOutput, reservedOutput) && available > 0
+      ? (int)available
+      : null;
+  }
+
   public static bool IsOutputLimit(string? reason) => reason is "length" or "max_tokens" or "max_output_tokens";
 
   public static string EffortGuidance(string effort) => effort switch

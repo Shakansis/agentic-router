@@ -50,9 +50,14 @@ public sealed class ChatController : ControllerBase
   private string? _conversationSessionId;
   private string? _turnId;
   private string? _durableSupervisionRunId;
-  private string? _lastExecutionCheckpoint;
+  private string? _journalWorkspaceId;
+  private (string SessionId, long Revision)? _lastMutationCheckpoint;
+  private bool _journalAppendFailed;
+  private int _journaledEventCount;
+  private readonly SemaphoreSlim _publicationGate = new(1, 1);
   private readonly List<Task<IncidentAppendResult>> _incidentWrites = [];
   private readonly List<ChatStreamEvent> _presentationTimeline = [];
+  private int _completedTimelineEventCount;
 
   public ChatController(
     IWorkspaceProfileService profiles,
@@ -336,10 +341,12 @@ public sealed class ChatController : ControllerBase
           request.HideUserMessage,
           request.ReplaceFromMessageIndex,
           cancellationToken,
-          request.Specialist
+          request.Specialist,
+          request.ContextWindowOverrideTokens
         );
         _conversationSessionId = persisted?.Id
           ?? _conversationSessionId;
+        _journalWorkspaceId = persisted?.WorkspaceId;
         precedingHostTimings.Add(new(persisted is null ? "Preparing conversation context"
           : persisted.ContextMessages is not null ? "Compacting historical chat" : "Saving historical chat",
           historyClock.ElapsedMilliseconds, persisted?.LastHistoryWriteBytes ?? 0));
@@ -457,57 +464,11 @@ public sealed class ChatController : ControllerBase
 
             if (streamEvent.Type == "response.completed")
             {
-              try
-              {
-                var review = string.IsNullOrWhiteSpace(
-                  _executionSessionId
-                )
-                  ? null
-                  : _executionSessions.GetReview(
-                    _executionSessionId
-                  );
-                var persisted = await _persistentSessions.CompleteTurnAsync(
-                  _conversationSessionId,
-                  requestId,
-                  answer.ToString(),
-                  request.InteractionMode,
-                  streamEvent.SelectedModel,
-                  review,
-                  cancellationToken,
-                  new TraceDiagnosticReference(
-                    _trace.TraceId,
-                    ExecutionTerminalState.From(streamEvent)
-                  ),
-                  BuildContentBlocks(contentBlocks),
-                  [.. _presentationTimeline, streamEvent with
-                  {
-                    ConversationSessionId = _conversationSessionId,
-                    Diagnostic = new TraceDiagnosticReference(_trace.TraceId,
-                      ExecutionTerminalState.From(streamEvent))
-                  }]
-                );
-                if (persisted is not null)
-                {
-                  await WriteEventAsync(
-                    SessionEvent(
-                      requestId,
-                      "session-persisted",
-                      "Completed conversation turn persisted locally."
-                    ),
-                    cancellationToken
-                  );
-                }
-              }
-              catch (WorkspaceProfileException exception)
-              {
-                await WriteEventAsync(
-                  PersistenceEvent(
-                    requestId,
-                    exception
-                  ),
-                  cancellationToken
-                );
-              }
+              var review = string.IsNullOrWhiteSpace(_executionSessionId)
+                ? null : _executionSessions.GetReview(_executionSessionId);
+              await CompleteAndPublishAsync(streamEvent, requestId, request.InteractionMode, answer.ToString(),
+                review, BuildContentBlocks(contentBlocks), cancellationToken);
+              continue;
             }
 
             var writtenEvent = await WriteEventAsync(
@@ -528,10 +489,6 @@ public sealed class ChatController : ControllerBase
               await MarkPersistentTerminalAsync(
                 "cancelled"
               );
-            }
-            else if (writtenEvent.Type == "action.awaiting-approval")
-            {
-              await PersistPresentationTimelineAsync(requestId);
             }
           }
           break;
@@ -928,47 +885,9 @@ public sealed class ChatController : ControllerBase
         }
         if (streamEvent.Type == "response.completed")
         {
-          try
-          {
-            var persisted = await _persistentSessions.CompleteTurnAsync(
-              _conversationSessionId,
-              null,
-              answer.ToString(),
-              "execute",
-              streamEvent.SelectedModel,
-              null,
-              cancellationToken,
-              new TraceDiagnosticReference(
-                _trace.TraceId,
-                ExecutionTerminalState.From(streamEvent)
-              ),
-              BuildContentBlocks(contentBlocks),
-              [.. _presentationTimeline, streamEvent with
-              {
-                ConversationSessionId = _conversationSessionId,
-                Diagnostic = new TraceDiagnosticReference(_trace.TraceId,
-                  ExecutionTerminalState.From(streamEvent))
-              }]
-            );
-            if (persisted is not null)
-            {
-              await WriteEventAsync(
-                SessionEvent(
-                  requestId,
-                  "session-persisted",
-                  "Reattached supervised turn persisted locally."
-                ),
-                cancellationToken
-              );
-            }
-          }
-          catch (WorkspaceProfileException exception)
-          {
-            await WriteEventAsync(
-              PersistenceEvent(requestId, exception),
-              cancellationToken
-            );
-          }
+          await CompleteAndPublishAsync(streamEvent, null, "execute", answer.ToString(), null,
+            BuildContentBlocks(contentBlocks), cancellationToken);
+          continue;
         }
 
         await WriteEventAsync(
@@ -1031,7 +950,10 @@ public sealed class ChatController : ControllerBase
           Thinking: request.Thinking,
           Specialist: request.Specialist,
           ToolWindow: request.ToolWindow,
-          BackgroundBrowser: request.BackgroundBrowser
+          BackgroundBrowser: request.BackgroundBrowser,
+          ContextWindowOverrideTokens: request.ContextWindowOverrideTokens,
+          WebSearchEnabled: request.WebSearchEnabled,
+          DiagnosticTraceId: request.DiagnosticTraceId
         ),
         cancellationToken
       );
@@ -1222,7 +1144,7 @@ public sealed class ChatController : ControllerBase
       requestId,
       "supervision.run-started",
       DateTimeOffset.UtcNow,
-      $"Durable supervised run {prepared.RunId} started on fixed local route {startedView.Route.Model} × {startedView.Route.Harness}.",
+      $"Durable supervised run {prepared.RunId} started with Worker {startedView.Route.Model} × {startedView.Route.Harness} and Supervisor {startedView.Route.EffectiveSupervisorModel} × {startedView.Route.EffectiveSupervisorHarness}.",
       null,
       startedView.Route.Model,
       null,
@@ -1427,7 +1349,9 @@ public sealed class ChatController : ControllerBase
             progressEvent
           ),
         ContextUsage: progressEvent.ContextUsage,
-        ToolWindow: progressEvent.ToolWindow
+        RecoveryDecision: progressEvent.RecoveryDecision,
+        ToolWindow: progressEvent.ToolWindow,
+        AuthorRole: isReasoning ? progressEvent.Role : null
       );
 
       if (!progressEvent.Terminal)
@@ -1447,9 +1371,11 @@ public sealed class ChatController : ControllerBase
         );
       }
 
-      if (view.State == DurableSupervisionRunStates.Completed)
+      if (view.State is DurableSupervisionRunStates.Completed or DurableSupervisionRunStates.Partial
+        || (view.State == DurableSupervisionRunStates.Blocked && !string.IsNullOrWhiteSpace(view.Runtime?.FinalAnswer)))
       {
         var finalAnswer = view.Runtime?.FinalAnswer;
+        var authorRole = view.Runtime?.FinalAnswerRole;
         if (string.IsNullOrWhiteSpace(finalAnswer))
         {
           throw new ChatStageException(
@@ -1469,6 +1395,7 @@ public sealed class ChatController : ControllerBase
             stopwatch.ElapsedMilliseconds, null, null, ToolWindow: new ToolWindowOutput(responseTarget,
               "Active auxiliary tool destination.", toolWindow.Revision, RenderedHtml: _markdown.Render(finalAnswer)));
           finalAnswer = "Response delivered to Storytelling Editor. Proposed changes require review and Apply.";
+          authorRole = "host";
         }
         yield return new ChatStreamEvent(
           requestId,
@@ -1481,13 +1408,19 @@ public sealed class ChatController : ControllerBase
           stopwatch.ElapsedMilliseconds,
           _markdown.Render(finalAnswer),
           null,
-          ContextUsage: latestContextUsage
+          ContextUsage: latestContextUsage,
+          AuthorRole: authorRole
         );
         yield return new ChatStreamEvent(
           requestId,
           "response.completed",
           DateTimeOffset.UtcNow,
-          "Durable supervised execution completed.",
+          view.State switch
+          {
+            DurableSupervisionRunStates.Partial => "Durable supervised execution delivered partial results.",
+            DurableSupervisionRunStates.Blocked => "Durable supervised execution reported what remains incomplete.",
+            _ => "Durable supervised execution completed."
+          },
           null,
           view.Route.Model,
           null,
@@ -1495,8 +1428,10 @@ public sealed class ChatController : ControllerBase
           _markdown.Render(finalAnswer),
           null,
           ContextUsage: latestContextUsage,
+          SupervisionProgress: CreateSupervisionProgress(view, progressEvent),
           CompletionReport: view.Runtime?.CompletionReport,
-          CompletionCheckId: view.Runtime?.CompletionCheckId
+          CompletionCheckId: view.Runtime?.CompletionCheckId,
+          AuthorRole: authorRole
         );
         yield break;
       }
@@ -1558,6 +1493,7 @@ public sealed class ChatController : ControllerBase
     SupervisionRunEvent? progressEvent = null
   )
   {
+    var metrics = view.Runtime?.GetInferenceMetricsByRole();
     return new SupervisionProgressView(
       view.RunId,
       view.Objective,
@@ -1575,7 +1511,9 @@ public sealed class ChatController : ControllerBase
           item.Id,
           item.Objective,
           item.Status,
-          item.AttemptCount
+          item.AttemptCount,
+          item.LastDiscrepancy is { Length: > 1024 } discrepancy ? discrepancy[..1024] + "…" : item.LastDiscrepancy,
+          item.PlanOutline
         )
       ).ToArray(),
       string.Equals(
@@ -1598,7 +1536,10 @@ public sealed class ChatController : ControllerBase
         ?? view.Route.WorkerGpuSelection,
       view.Route.SupervisorRuntime ?? view.Route.WorkerRuntime,
       view.Terminal ? view.Runtime?.CompletionSummary : null,
-      view.Runtime?.InferenceMetrics
+      SupervisorHarness: view.Route.SupervisorHarness,
+      WorkerInferenceMetrics: metrics?.Worker,
+      SupervisorInferenceMetrics: metrics?.Supervisor,
+      WaitCode: view.WaitCode
     );
   }
 
@@ -1704,66 +1645,25 @@ public sealed class ChatController : ControllerBase
     );
   }
 
-  private async Task PersistExecutionCheckpointAsync(
-    ChatStreamEvent streamEvent
-  )
+  private async Task PersistExecutionCheckpointAsync(ChatStreamEvent streamEvent)
   {
-    var summary = streamEvent.ExecutionSession;
-
-    if (
-      summary is null
-      || string.IsNullOrWhiteSpace(
-        _conversationSessionId
-      )
-      || streamEvent.Type == "response.delta"
-    )
-    {
+    if (_journalWorkspaceId is not { } workspaceId || _conversationSessionId is not { } sessionId
+      || _turnId is not { } turnId || streamEvent.ExecutionSession is not { } summary
+      || streamEvent.LocalAction is not { State: "completed" or "failed" } action)
       return;
-    }
 
-    var checkpoint = string.Join(
-      ":",
-      summary.State,
-      summary.ActionCount,
-      summary.ChangedFileCount,
-      summary.Plan?.CompletedStepCount ?? 0,
-      summary.CompletionStatus
-    );
+    var effect = ToolEffectRegistry.ForTool(action.Tool);
+    if (effect == ToolEffects.Inspected || _executionSessions.Get(summary.Id) is not { } execution) return;
+    var checkpoint = (SessionId: summary.Id, Revision: execution.WorkspaceRevision);
+    var changed = checkpoint.Revision > 0 && checkpoint != _lastMutationCheckpoint;
+    if (!changed && !(effect == ToolEffects.GitChanged && action.State == "completed")) return;
 
-    if (string.Equals(
-      checkpoint,
-      _lastExecutionCheckpoint,
-      StringComparison.Ordinal
-    ) && !streamEvent.Type.StartsWith("tools.", StringComparison.Ordinal))
-    {
-      return;
-    }
-
-    _lastExecutionCheckpoint = checkpoint;
-    var review = _executionSessions.GetReview(
-      summary.Id
-    );
-
-    try
-    {
-      var checkpointStarted = Stopwatch.GetTimestamp();
-      _latency.Mark("history-checkpoint-start");
-      await _persistentSessions.MarkTerminalAsync(
-        _conversationSessionId,
-        _turnId,
-        summary.State,
-        review,
-        _ownedRun?.Token ?? HttpContext.RequestAborted
-      );
-      _latency.Mark("history-checkpoint-end", (long)Stopwatch.GetElapsedTime(checkpointStarted).TotalMilliseconds);
-    }
-    catch (WorkspaceProfileException exception)
-    {
-      _logger.LogWarning(
-        exception,
-        "An execution checkpoint could not be persisted."
-      );
-    }
+    var review = _executionSessions.GetReview(summary.Id);
+    if (review is null) return;
+    var started = Stopwatch.GetTimestamp();
+    await _persistentSessions.WriteTurnCheckpointAsync(workspaceId, sessionId, turnId, review, CancellationToken.None);
+    _lastMutationCheckpoint = checkpoint;
+    _latency.Mark("history-mutation-checkpoint", (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds);
   }
 
   private async Task MarkPersistentTerminalAsync(
@@ -1982,6 +1882,7 @@ public sealed class ChatController : ControllerBase
 
     if (
       last is not null
+      && last.AuthorRole == streamEvent.AuthorRole
       && string.Equals(
         last.Kind,
         kind,
@@ -2002,7 +1903,8 @@ public sealed class ChatController : ControllerBase
       new ContentBlockAccumulator(
         kind,
         id,
-        content
+        content,
+        streamEvent.AuthorRole
       )
     );
   }
@@ -2014,6 +1916,45 @@ public sealed class ChatController : ControllerBase
     return blocks.Select(block => block.Build()).ToArray();
   }
 
+  private async Task CompleteAndPublishAsync(ChatStreamEvent streamEvent, string? turnId, string interactionMode,
+    string answer, ExecutionSessionReview? review, IReadOnlyList<ChatMessageContentBlock> contentBlocks,
+    CancellationToken cancellationToken)
+  {
+    var requestId = streamEvent.RequestId;
+    var persisted = false;
+    var clock = Stopwatch.StartNew();
+    var operation = Guid.NewGuid().ToString("N");
+    const string action = "Saving conversation";
+    if (_conversationSessionId is not null)
+      await PublishHostProgressAsync(requestId, new HostFileProgress(operation, action, "running",
+        null, 0, null, 0, []), cancellationToken);
+    var terminal = await PrepareEventAsync(streamEvent);
+    try
+    {
+      var session = await _persistentSessions.CompleteTurnAsync(_conversationSessionId, turnId, answer,
+        interactionMode, terminal.SelectedModel, review, cancellationToken, terminal.Diagnostic,
+        contentBlocks, [.. _presentationTimeline, terminal with { ToolWindow = null }]);
+      if (session is not null)
+      {
+        persisted = true;
+        _journalWorkspaceId = null;
+        var elapsed = clock.ElapsedMilliseconds;
+        var bytes = session.LastHistoryWriteBytes;
+        await PublishHostProgressAsync(requestId, new HostFileProgress(operation, action, "completed",
+          100, bytes, bytes, elapsed, [new HostFileTiming(action, elapsed, bytes)]), cancellationToken);
+        await WriteEventAsync(SessionEvent(requestId, "session-persisted", "Completed conversation turn persisted locally."),
+          cancellationToken);
+      }
+    }
+    catch (WorkspaceProfileException exception)
+    {
+      await WriteEventAsync(PersistenceEvent(requestId, exception), cancellationToken);
+    }
+    await PublishEventAsync(terminal, cancellationToken);
+    // The save confirmation is live transport feedback. The durable timeline already includes the terminal response.
+    if (persisted) _completedTimelineEventCount = _presentationTimeline.Count;
+  }
+
   private async Task PersistPresentationTimelineAsync(
     string requestId
   )
@@ -2023,6 +1964,7 @@ public sealed class ChatController : ControllerBase
         _conversationSessionId
       )
       || _presentationTimeline.Count == 0
+      || _presentationTimeline.Count == _completedTimelineEventCount
     )
     {
       return;
@@ -2067,6 +2009,9 @@ public sealed class ChatController : ControllerBase
     ChatStreamEvent streamEvent,
     CancellationToken cancellationToken
   )
+    => await PublishEventAsync(await PrepareEventAsync(streamEvent), cancellationToken);
+
+  private async Task<ChatStreamEvent> PrepareEventAsync(ChatStreamEvent streamEvent)
   {
     if (streamEvent.Type == "reasoning.delta")
     {
@@ -2142,6 +2087,47 @@ public sealed class ChatController : ControllerBase
       }
     }
 
+    return streamEvent;
+  }
+
+  private async Task<ChatStreamEvent> PublishEventAsync(ChatStreamEvent streamEvent, CancellationToken cancellationToken)
+  {
+    await _publicationGate.WaitAsync(CancellationToken.None);
+    try { return await PublishOrderedEventAsync(streamEvent, cancellationToken); }
+    finally { _publicationGate.Release(); }
+  }
+
+  private async Task<ChatStreamEvent> PublishOrderedEventAsync(ChatStreamEvent streamEvent, CancellationToken cancellationToken)
+  {
+    if (!_journalAppendFailed && _journalWorkspaceId is { } workspaceId
+      && _conversationSessionId is { } sessionId && _turnId is { } turnId)
+    {
+      var pending = streamEvent with { ToolWindow = null };
+      if (_ownedRun is not null)
+        pending = pending with { ChatRunId = _ownedRun.Id, ChatRunSequence = _presentationTimeline.Count + 1L };
+      IReadOnlyList<ChatStreamEvent> events = _journaledEventCount == _presentationTimeline.Count
+        ? [pending] : [.. _presentationTimeline.Skip(_journaledEventCount), pending];
+      try
+      {
+        var started = Stopwatch.GetTimestamp();
+        if (await _persistentSessions.AppendTurnEventsAsync(workspaceId, sessionId, turnId, events, CancellationToken.None))
+        {
+          _journaledEventCount = _presentationTimeline.Count + 1;
+          _latency.AddHistoryJournalTime(Stopwatch.GetElapsedTime(started).Ticks);
+        }
+        else
+        {
+          _journalWorkspaceId = null;
+        }
+      }
+      catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or WorkspaceProfileException)
+      {
+        _journalAppendFailed = true;
+        // The final conversation save can still recover this event if the journal write failed.
+        _presentationTimeline.Add(streamEvent with { ToolWindow = null });
+        throw;
+      }
+    }
     if (_ownedRun is not null) streamEvent = _ownedRun.Publish(streamEvent);
     _presentationTimeline.Add(
       streamEvent with { ToolWindow = null }
@@ -2181,16 +2167,18 @@ public sealed class ChatController : ControllerBase
   {
     private readonly System.Text.StringBuilder _content;
 
-    public ContentBlockAccumulator(string kind, string? id, string content)
+    public ContentBlockAccumulator(string kind, string? id, string content, string? authorRole)
     {
       Kind = kind;
       Id = id;
+      AuthorRole = authorRole;
       _content = new System.Text.StringBuilder(content);
     }
 
     public string Kind { get; }
 
     public string? Id { get; }
+    public string? AuthorRole { get; }
 
     public void Append(string content)
     {
@@ -2199,7 +2187,7 @@ public sealed class ChatController : ControllerBase
 
     public ChatMessageContentBlock Build()
     {
-      return new ChatMessageContentBlock(Kind, _content.ToString(), Id);
+      return new ChatMessageContentBlock(Kind, _content.ToString(), Id, AuthorRole: AuthorRole);
     }
   }
 }

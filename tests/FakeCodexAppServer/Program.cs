@@ -145,11 +145,14 @@ while (await Console.In.ReadLineAsync() is { } line)
           }.Order(StringComparer.Ordinal),
           StringComparer.Ordinal
         );
-        var supervisorTools = new[] { "list_files", "read_file", "get_file_info", "search_text" };
-        var supervisorProjection = uniqueDynamicTools.Order(StringComparer.Ordinal).SequenceEqual(
-          supervisorTools.Order(StringComparer.Ordinal), StringComparer.Ordinal)
-          || uniqueDynamicTools.Order(StringComparer.Ordinal).SequenceEqual(
-            supervisorTools.Append("run_validation_profile").Order(StringComparer.Ordinal), StringComparer.Ordinal);
+        var supervisorTools = new[]
+        {
+          "list_files", "read_file", "read_files", "get_file_info", "search_text", "git_status", "git_diff", "git_log", "git_show_commit"
+        };
+        var optionalSupervisorTools = new[] { "run_validation_profile", "web_search", "get_trace_diagnostic" };
+        var supervisorProjection = supervisorTools.All(tool => uniqueDynamicTools.Contains(tool, StringComparer.Ordinal))
+          && uniqueDynamicTools.All(tool => supervisorTools.Contains(tool, StringComparer.Ordinal)
+            || optionalSupervisorTools.Contains(tool, StringComparer.Ordinal));
         if (dynamicToolNames.Length > 0
           && (
             uniqueDynamicTools.Length != dynamicToolNames.Length
@@ -160,7 +163,7 @@ while (await Console.In.ReadLineAsync() is { } line)
           break;
         }
         if (
-          parameters.GetProperty("modelProvider").GetString() is not ("ollama" or "agentic-router-openai")
+          parameters.GetProperty("modelProvider").GetString() is not ("ollama" or "agentic-router-openai" or "agentic-router-seppia")
         )
         {
           await SendAsync(new { id = id.GetInt64(), error = new { code = -32602, message = "Expected the exact supported provider." } });
@@ -696,6 +699,24 @@ async Task RunTurnAsync(
     {
       await SendAsync(new { method = "item/agentMessage/delta", @params = new { threadId, turnId, itemId = $"isolation-{turnId}", delta = isolatedReply } });
       await SendAsync(new { method = "turn/completed", @params = new { threadId, turn = new { id = turnId, status = "completed" } } });
+      turns.TryRemove(turnId, out _);
+      return;
+    }
+
+    if (input.Contains(InferenceFixture.SeppiaContextPrompt, StringComparison.Ordinal))
+    {
+      var endpoint = Environment.GetEnvironmentVariable("CODEX_OSS_BASE_URL")!;
+      await InferenceFixture.VerifySeppiaContextAsync(endpoint, model, input, "responses", cancellationToken);
+      await SendAsync(new
+      {
+        method = "item/agentMessage/delta",
+        @params = new { threadId, turnId, itemId = "seppia-answer", delta = "Seppia inference reached Codex." }
+      });
+      await SendAsync(new
+      {
+        method = "turn/completed",
+        @params = new { threadId, turn = new { id = turnId, status = "completed" } }
+      });
       turns.TryRemove(turnId, out _);
       return;
     }

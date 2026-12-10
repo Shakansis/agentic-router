@@ -32,7 +32,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     await SetExecuteModeAsync("auto");
     foreach (var harness in new[] { "native", "claude-code", "native" })
     {
-      await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+      await Page.SelectComposerOptionAsync("#harness-selector", harness);
       await SendMessageAsync(harness == "native" ? "Report runtime configuration without modifying files." : "claude code deterministic turn");
       var next = JsonNode.Parse(await File.ReadAllTextAsync(leasePath))!;
       Assert.AreEqual(first["processId"]!.GetValue<int>(), next["processId"]!.GetValue<int>());
@@ -117,7 +117,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
     await Page.ReloadAsync();
     if (harness != "native") await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SendMessageAsync("Report runtime configuration without modifying files.");
     await Expect(Page.Locator("[data-event-type='runtime.kv-cache-configured']").Last).ToContainTextAsync("q8_0");
@@ -155,7 +155,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
   [DataRow("qwen-code")]
   [DataRow("opencode")]
   [Timeout(120_000, CooperativeCancellation = true)]
-  public async Task DirectSwitchUnloadsPreviousBackendAcrossHarnesses(string harness)
+  public async Task DirectSwitchKeepsPreviousBackendResidentWithoutPressure(string harness)
   {
     await ConfigureAsync([0]);
     await using var previous = FakeOllamaServer.Start();
@@ -176,40 +176,58 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     Assert.Contains("alpha:latest", previous.LoadedModels);
     var ownedPids = StartedPids();
 
-    var ordering = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    var unloads = new System.Collections.Concurrent.ConcurrentQueue<string>();
     previous.RequestObserved = request =>
     {
-      if (request.KeepAlive == 0) ordering.Enqueue("unload");
-    };
-    next.RequestObserved = request =>
-    {
-      if (request.KeepAlive != 0)
-        ordering.Enqueue(previous.LoadedModels.Count == 0 ? "load-after-unload" : "overlap");
+      if (request.KeepAlive == 0) unloads.Enqueue(request.Model);
     };
     settings["defaultGpu"] = "rocm:0";
     using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
     await Page.ReloadAsync();
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Page.Locator("#model-selector").SelectOptionAsync("beta:code");
     await SendMessageAsync("Report runtime configuration without modifying files.");
     await Expect(Page.Locator(".assistant-answer.error")).ToHaveCountAsync(0);
-    await Expect(Page.Locator("[data-event-type='runtime.model-unloaded']").Last)
-      .ToContainTextAsync("alpha:latest");
-    Assert.IsEmpty(previous.LoadedModels);
-    Assert.AreEqual("unload", ordering.First());
-    Assert.DoesNotContain("overlap", ordering);
-    if (harness == "native") Assert.Contains("load-after-unload", ordering);
+    Assert.Contains("alpha:latest", previous.LoadedModels);
+    Assert.IsEmpty(unloads);
+    if (harness == "native") Assert.Contains("beta:code", next.LoadedModels);
     Assert.Contains("unused:latest", _environment.FakeOllama.LoadedModels,
       "Direct must preserve unrelated models in the user's external Ollama service.");
-    Assert.IsTrue(ownedPids.All(ProcessIsAlive), "Only models are unloaded; the managed servers remain reusable.");
+    Assert.IsTrue(ownedPids.All(ProcessIsAlive), "The first managed backend remains available.");
+  }
+
+  [TestMethod]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task ManagedOllamaReleasesIdleModelOnlyAfterConfirmedGpuPressure()
+  {
+    await ConfigureAsync([0]);
+    await SendMessageAsync("Report runtime configuration without modifying files.");
+    Assert.Contains("alpha:latest", _environment.FakeOllama.LoadedModels);
+
+    var telemetry = Path.Combine(Path.GetDirectoryName(_environment.DataDirectory)!, "fake-tools", "nvidia-smi.gpu-used-mib");
+    await File.WriteAllTextAsync(telemetry, "24000");
+    _environment.FakeOllama.GpuAllocationBlocked = request => request.Model == "beta:code"
+      && _environment.FakeOllama.LoadedModels.Contains("alpha:latest");
+    _environment.FakeOllama.RequestObserved = request =>
+    {
+      if (request.KeepAlive == 0 && request.Model == "alpha:latest") File.WriteAllText(telemetry, "4096");
+    };
+
+    await Page.Locator("#model-selector").SelectOptionAsync("beta:code");
+    await SendMessageAsync("Report runtime configuration without modifying files.");
+    var operations = _environment.FakeOllama.Requests.Where(request => request.Model == "beta:code" || request.KeepAlive == 0)
+      .Select(request => request.KeepAlive == 0 ? "unload:" + request.Model : "load:" + request.Model).ToArray();
+    CollectionAssert.AreEqual(new[] { "load:beta:code", "unload:alpha:latest", "load:beta:code" }, operations);
+    Assert.DoesNotContain("alpha:latest", _environment.FakeOllama.LoadedModels);
+    Assert.Contains("beta:code", _environment.FakeOllama.LoadedModels);
   }
 
   [TestMethod]
   [DataRow(false)]
   [DataRow(true)]
   [Timeout(90_000, CooperativeCancellation = true)]
-  public async Task DirectSwitchRequiresVerifiedUnloadAndRecovers(bool acknowledgeWithoutUnloading)
+  public async Task DirectSwitchDoesNotAskExternalOllamaToUnload(bool acknowledgeWithoutUnloading)
   {
     await ConfigureAsync([0]);
     await SetExecuteModeAsync("auto");
@@ -219,14 +237,10 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     _environment.FakeOllama.IgnoreModelUnload = acknowledgeWithoutUnloading;
     await Page.Locator("#model-selector").SelectOptionAsync("beta:code");
     await SendMessageAsync("Report runtime configuration without modifying files.");
-    await Expect(Page.Locator(".assistant-answer.error").Last).ToBeVisibleAsync(new() { Timeout = 20_000 });
-    Assert.IsFalse(_environment.FakeOllama.Requests.Any(request => request.Model == "beta:code"),
-      "An unload error or an unverified unload must prevent target inference.");
-    _environment.FakeOllama.RejectModelUnload = false;
-    _environment.FakeOllama.IgnoreModelUnload = false;
-    await SendMessageAsync("Report runtime configuration without modifying files.");
+    await Expect(Page.Locator(".assistant-answer.error")).ToHaveCountAsync(0);
+    Assert.IsFalse(_environment.FakeOllama.Requests.Any(request => request.KeepAlive == 0));
     Assert.Contains("beta:code", _environment.FakeOllama.LoadedModels);
-    Assert.DoesNotContain("alpha:latest", _environment.FakeOllama.LoadedModels);
+    Assert.Contains("alpha:latest", _environment.FakeOllama.LoadedModels);
   }
 
   [TestMethod]
@@ -300,7 +314,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
       else
         StringAssert.Contains(await reader.ReadToEndAsync().WaitAsync(TimeSpan.FromSeconds(10)), "response.completed");
       Assert.Contains("beta:code", _environment.FakeOllama.LoadedModels);
-      Assert.DoesNotContain("alpha:latest", _environment.FakeOllama.LoadedModels);
+      Assert.Contains("alpha:latest", _environment.FakeOllama.LoadedModels);
       await Expect(Page.Locator(".assistant-answer.error")).ToHaveCountAsync(0);
     }
     finally
@@ -403,8 +417,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
       StringAssert.Contains(await backReader.ReadToEndAsync(deadline.Token), "response.completed");
       await AssertCompletedAsync();
       await Expect(Page.Locator("[data-event-type='runtime.model-resident']").Last).ToContainTextAsync("alpha:latest");
-      CollectionAssert.AreEqual(new[] { "alpha:latest", "beta:code" },
-        _environment.FakeOllama.Requests.Where(request => request.KeepAlive == 0).Select(request => request.Model).ToArray());
+      Assert.IsFalse(_environment.FakeOllama.Requests.Any(request => request.KeepAlive == 0));
     }
     finally
     {
@@ -426,7 +439,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     Assert.AreEqual(beforeWarm, _environment.FakeOllama.Requests.Count(item => item.KeepAlive == 0));
     await Page.Locator("#model-selector").SelectOptionAsync("beta:code");
     await SendMessageAsync("Report runtime configuration without modifying files.");
-    Assert.DoesNotContain("alpha:latest", _environment.FakeOllama.LoadedModels);
+    Assert.Contains("alpha:latest", _environment.FakeOllama.LoadedModels);
     Assert.Contains("beta:code", _environment.FakeOllama.LoadedModels);
     Assert.Contains("unused:latest", _environment.FakeOllama.LoadedModels);
     await Expect(Page.Locator(".assistant-answer.error")).ToHaveCountAsync(0);
@@ -533,7 +546,7 @@ public sealed class OllamaStartupRecoveryEndToEndTests
     if (mode == "execute")
     {
       await SetExecuteModeAsync("auto");
-      await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+      await Page.SelectComposerOptionAsync("#harness-selector", harness);
     }
     await StartMessageAsync("Ollama startup recovery test");
     await AwaitWarningAsync();

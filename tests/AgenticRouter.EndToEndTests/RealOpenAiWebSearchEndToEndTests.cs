@@ -42,7 +42,7 @@ public sealed class RealOpenAiWebSearchEndToEndTests : PageTest
     await Page.Locator("[data-mode=execute]").ClickAsync();
     await Page.Locator("#approval-policy").SelectOptionAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-astra");
-    await Page.Locator("#thinking-selector").SelectOptionAsync("high");
+    await Page.SelectComposerOptionAsync("#thinking-selector", "high");
     var window = await Page.EvaluateAsync<string>("historyWindowId");
     using (var consent = await environment.HttpClient.PostAsJsonAsync("api/history-files/git-decision",
       new { workspaceId = await Page.EvaluateAsync<string>("activeWorkspaceProfile().id"), windowId = window, choice = "context-only" })) consent.EnsureSuccessStatusCode();
@@ -128,7 +128,7 @@ public sealed class RealOpenAiWebSearchEndToEndTests : PageTest
     await Page.GotoAsync(environment.BaseUri.ToString());
     await Page.Locator("#model-selector").SelectOptionAsync("openai::" + model);
     // The composer's per-turn selection overrides the stored inference profile.
-    await Page.Locator("#thinking-selector").SelectOptionAsync(effort);
+    await Page.SelectComposerOptionAsync("#thinking-selector", effort);
     var prompt = (readFile ? "First read reference-marker.txt using the available file tool and include its marker in the answer. " : "")
       + "Search the live web on developers.openai.com for GPT-6.1 Terra. Verify whether it is an official OpenAI model, "
       + "its supported reasoning effort levels and which API supports tools. Cite the official source. "

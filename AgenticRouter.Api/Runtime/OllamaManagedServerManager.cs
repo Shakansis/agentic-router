@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using AgenticRouter.Api.Configuration;
@@ -507,7 +506,8 @@ public sealed class OllamaManagedServerManager :
     string kvCacheType
   )
   {
-    await TakeOverPortAsync(port, executable, cancellationToken);
+    try { await ManagedRuntimePort.ReclaimAsync(port, "Ollama", _logger, cancellationToken); }
+    catch (ManagedRuntimePortException failure) { throw ManagedFailure(failure.Message, failure.Message, failure); }
 
     var endpoint = new Uri($"http://127.0.0.1:{port}", UriKind.Absolute);
     var startInfo = new ProcessStartInfo
@@ -1211,92 +1211,6 @@ public sealed class OllamaManagedServerManager :
     return target.AllDevices ? null : 0;
   }
 
-  private async Task TakeOverPortAsync(
-    int port,
-    string expectedExecutable,
-    CancellationToken cancellationToken
-  )
-  {
-    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
-      cancellationToken
-    );
-    timeout.CancelAfter(ShutdownTimeout);
-    var stoppedProcess = false;
-    try
-    {
-      while (true)
-      {
-        var listeners = IPGlobalProperties.GetIPGlobalProperties()
-          .GetActiveTcpListeners();
-        if (!listeners.Any(listener => listener.Port == port))
-        {
-          if (!stoppedProcess)
-          {
-            return;
-          }
-          await Task.Delay(PortHandoffInterval, timeout.Token);
-          listeners = IPGlobalProperties.GetIPGlobalProperties()
-            .GetActiveTcpListeners();
-          if (!listeners.Any(listener => listener.Port == port))
-          {
-            return;
-          }
-        }
-        if (!WindowsTcpOwner.TryGetOwnerProcessId(port, out var processId))
-        {
-          throw ManagedFailure(
-            "The managed Ollama port is already in use.",
-            $"Managed loopback port {port} is occupied, but its process identity could not be verified."
-          );
-        }
-        Process process;
-        try
-        {
-          process = Process.GetProcessById(processId);
-        }
-        catch (ArgumentException)
-        {
-          stoppedProcess = true;
-          continue;
-        }
-        using (process)
-        {
-          var actualExecutable = process.MainModule?.FileName;
-          if (
-            string.IsNullOrWhiteSpace(actualExecutable)
-            || !string.Equals(
-              Path.GetFullPath(actualExecutable),
-              Path.GetFullPath(expectedExecutable),
-              StringComparison.OrdinalIgnoreCase
-            )
-          )
-          {
-            throw ManagedFailure(
-              "The managed Ollama port belongs to another process.",
-              $"Managed loopback port {port} belongs to PID {processId}; Agentic Router refused to stop an executable other than '{expectedExecutable}'."
-            );
-          }
-
-          _logger.LogInformation(
-            "Stopping verified Ollama PID {ProcessId} on managed port {Port} before applying managed GPU configuration.",
-            processId,
-            port
-          );
-          process.Kill(entireProcessTree: true);
-          await process.WaitForExitAsync(timeout.Token);
-          stoppedProcess = true;
-        }
-      }
-    }
-    catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-    {
-      throw ManagedFailure(
-        "The managed Ollama port did not become available.",
-        $"Managed loopback port {port} remained occupied after verified Ollama processes were stopped for {ShutdownTimeout.TotalSeconds:0} seconds."
-      );
-    }
-  }
-
   private string ResolveOllamaExecutable()
   {
     if (!string.IsNullOrWhiteSpace(_executableOverride))
@@ -1656,6 +1570,7 @@ internal static class WindowsTcpOwner
       var count = Marshal.ReadInt32(buffer);
       var rowSize = Marshal.SizeOf<TcpRowOwnerPid>();
       var rowPointer = IntPtr.Add(buffer, sizeof(int));
+      var loopbackAddress = BitConverter.ToUInt32(IPAddress.Loopback.GetAddressBytes());
       for (var index = 0; index < count; index++)
       {
         var row = Marshal.PtrToStructure<TcpRowOwnerPid>(
@@ -1664,13 +1579,14 @@ internal static class WindowsTcpOwner
         var localPort = (ushort)IPAddress.NetworkToHostOrder(
           (short)row.LocalPort
         );
-        if (localPort == port && row.State == 2)
+        if (localPort == port && row.State == 2 && (row.LocalAddress == 0 || row.LocalAddress == loopbackAddress))
         {
-          processId = checked((int)row.OwningPid);
-          return true;
+          var owner = checked((int)row.OwningPid);
+          if (processId != 0 && processId != owner) return false;
+          processId = owner;
         }
       }
-      return false;
+      return processId != 0;
     }
     finally
     {

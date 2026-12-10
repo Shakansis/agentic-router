@@ -258,6 +258,8 @@ public sealed class ImageAttachmentValidator : IImageAttachmentValidator
     return result;
   }
 
+  internal static string? ReadMimeType(byte[] bytes) => Sniff(bytes).MimeType;
+
   private static SniffedImage Sniff(
     byte[] bytes
   )

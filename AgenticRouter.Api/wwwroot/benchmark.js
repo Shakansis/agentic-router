@@ -194,7 +194,7 @@ function hideBenchmarkTooltip() {
 
 function renderBenchmarkControls() {
   const localModels = modelOptions().filter(option =>
-    option.provider === "ollama-local" && !option.disabled
+    isLocalProvider(option.provider) && !option.disabled
   );
   const selectedModel = localModels.some(option => option.value === state.settings?.defaultModel)
     ? state.settings.defaultModel
@@ -216,7 +216,7 @@ function renderBenchmarkControls() {
     name.textContent = model.label;
     const detail = document.createElement("small");
     detail.textContent = model.label === model.value
-      ? "Ollama Local"
+      ? providerLabel(model.provider)
       : model.value;
     identity.append(name, detail);
     const input = document.createElement("input");
@@ -2757,6 +2757,8 @@ function renderBenchmarkHarnessDetail(harness, calculated, model = null) {
       ["Runtime · Model / VRAM / RAM", `${formatGiB(runtime.modelSizeBytes)} / ${formatGiB(runtime.vramSizeBytes)} / ${formatGiB(runtime.estimatedRamSizeBytes)}`],
       ["Runtime · Prompt tokens/s", runtime.promptTokensPerSecond ?? "Unavailable"],
       ["Runtime · Output tokens/s", runtime.outputTokensPerSecond ?? "Unavailable"],
+      ["Runtime · Speculative acceptance", runtime.speculativeAcceptancePercent == null
+        ? "Unavailable" : `${runtime.speculativeAcceptancePercent}%`],
       ["Runtime · Timeout phase", runtime.timeoutPhase ?? "n/a"],
       ["Runtime · Last progress", runtime.lastProgress ?? "Unavailable"],
       ["Runtime · System RAM sample", runtime.deviceMemory?.systemMemory
@@ -3192,6 +3194,7 @@ function renderRecoveryState() {
     recovery?.historyAutoLoadDisabled ? "disabled" : "enabled";
   elements.safeModeReason.textContent = recovery?.reason
     ?? "Execute, cloud, and configuration changes are disabled.";
+  updateComposerLock();
 
   if (!recovery?.safeMode) {
     return;
@@ -3200,7 +3203,6 @@ function renderRecoveryState() {
   document.querySelector("[data-mode=\"execute\"]").disabled = true;
   elements.saveSettings.disabled = true;
   elements.importSettingsYaml.disabled = true;
-  elements.messageInput.disabled = true;
   elements.sendButton.disabled = true;
 }
 

@@ -14,6 +14,69 @@ namespace AgenticRouter.Api.Markdown;
 // Render-only source coordinates. The source Markdown is never rewritten.
 internal static class StoryMarkdownDocument
 {
+  public static IReadOnlyList<StoryPassage> Prose(string markdown)
+  {
+    var result = new List<StoryPassage>();
+    var document = Markdig.Markdown.Parse(markdown, Pipeline);
+    foreach (var block in document.Descendants().OfType<LeafBlock>())
+    {
+      if (block.Inline is null) continue;
+      var text = new System.Text.StringBuilder();
+      var spans = new List<StoryTextSpan>();
+      var formatting = new Dictionary<ContainerInline, StoryTextSpan>();
+      foreach (var inline in block.Inline.Descendants().OfType<Inline>())
+      {
+        var value = inline switch
+        {
+          LiteralInline literal => literal.Content.ToString(),
+          HtmlEntityInline entity => entity.Transcoded.ToString(),
+          CodeInline code => code.Content,
+          LineBreakInline => "\n",
+          AutolinkInline link => link.Url,
+          _ => null
+        };
+        if (string.IsNullOrEmpty(value) || inline.Span.Start < 0) continue;
+        var image = false;
+        for (var parent = inline.Parent; parent is not null; parent = parent.Parent)
+          if (parent is LinkInline { IsImage: true }) image = true;
+        if (image) continue;
+        var start = inline.Span.Start;
+        var end = inline.Span.End + 1;
+        var raw = markdown.AsSpan(start, end - start);
+        var at = raw.IndexOf(value, StringComparison.Ordinal);
+        if (at >= 0) { start += at; end = start + value.Length; }
+        spans.Add(new(text.Length, value.Length, start, end));
+        for (var parent = inline.Parent; parent?.Parent is not null; parent = parent.Parent)
+        {
+          if (parent is not (EmphasisInline or LinkInline)) continue;
+          var left = formatting.TryGetValue(parent, out var span) ? span.Offset : text.Length;
+          formatting[parent] = new(left, text.Length + value.Length - left, parent.Span.Start, parent.Span.End + 1);
+        }
+        text.Append(value);
+      }
+      if (text.Length == 0) continue;
+      var prose = text.ToString();
+      // Bound each review target even for a single long paragraph.
+      for (var offset = 0; offset < prose.Length;)
+      {
+        var end = Math.Min(offset + 2400, prose.Length);
+        if (end < prose.Length)
+        {
+          var space = prose.LastIndexOf(' ', end - 1, end - offset);
+          if (space > offset + 1200) end = space + 1;
+          else if (char.IsHighSurrogate(prose[end - 1])) end--;
+        }
+        var parts = spans.Where(s => s.Offset < end && s.Offset + s.Length > offset)
+          .Select(s => s.Clip(offset, end)).ToArray();
+        var wrappers = formatting.Values.Where(s => s.Offset >= offset && s.Offset + s.Length <= end)
+          .Select(s => s with { Offset = s.Offset - offset }).ToArray();
+        result.Add(new(prose[offset..end], parts, wrappers));
+        offset = end;
+      }
+    }
+    return result;
+  }
+
   private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder()
     .UseAdvancedExtensions().UsePreciseSourceLocation().UseColorCode(HtmlFormatterType.Css).Build();
   private static readonly Regex Anchor = new("""\A<a\s+(?:id|name)\s*=\s*(?:"(?<id>[^"<>\s]+)"|'(?<id>[^'<>\s]+)'|(?<id>[^\s'"<>]+))\s*>\s*</a>\z""",

@@ -27,7 +27,10 @@ public sealed record ExecutionSpecialistTurnInvocation(
   string? Gpu = null,
   ExecutionContextRecoveryBudget? ContextRecoveryBudget = null,
   string? SupervisionRunId = null,
-  string? InferenceObjective = null
+  string? InferenceObjective = null,
+  bool AllowUserSteering = true,
+  string? ToolPolicyObjective = null,
+  IReadOnlyList<string>? RetainedSearchEvidence = null
 )
 {
   public static ExecutionSpecialistTurnInvocation Direct { get; } = new(

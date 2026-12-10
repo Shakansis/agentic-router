@@ -618,7 +618,10 @@ public sealed class BenchmarkProductionExecuteRunner : IBenchmarkProductionExecu
         EvalDurationNanoseconds: SumUsage(value => value.EvalDurationNanoseconds),
         LastProgressAt: _lastProgressAt,
         LastProgressType: _lastProgressType,
-        LastProgressMessage: _lastProgressMessage
+        LastProgressMessage: _lastProgressMessage,
+        PrefillTokens: SumUsage(value => value.PrefillTokens),
+        DraftTokens: SumUsage(value => value.DraftTokens),
+        AcceptedDraftTokens: SumUsage(value => value.AcceptedDraftTokens)
       );
       var error = executionStatus == BenchmarkExecutionStatusIds.Completed
         ? null

@@ -29,9 +29,10 @@ public sealed record HistoryTurn(string SessionId, string TurnId, int MessageInd
 public sealed record HistoryFileItem(string Id, string Name, string SessionId, string Conversation,
   string TurnId, DateTimeOffset CreatedAt, long Bytes, string Kind, bool Compressed);
 public sealed record HistoryRewindRequest(string SessionId, string TurnId, int MessageIndex,
-  string WindowId, string BrowserSessionId);
+  string WindowId, string BrowserSessionId, bool IncludeSession = true);
 public sealed record HistoryRewindResult(ConversationSessionRecord? Session, string Message,
-  string Mode, IReadOnlyList<ChatImageAttachment> Images, int MessageIndex, string BrowserSessionId);
+  string Mode, IReadOnlyList<ChatImageAttachment> Images, int MessageIndex, string BrowserSessionId,
+  HostFileProgress Progress, int PersistedMessageCount, IReadOnlyList<string> RetainedExecutionReviewIds);
 public sealed record HostFileOperationRequest(string OperationId, string WindowId);
 public sealed record HistoryOpenFileRequest(string FileId);
 public sealed record HistoryGitDecision(string WindowId, string Choice, string WorkspaceId);
@@ -613,22 +614,41 @@ public sealed class ConversationHistoryFiles(
   public async Task<HistoryRewindResult> RewindAsync(HistoryRewindRequest request, string operationId, CancellationToken token)
   {
     var workspace = await ActiveAsync(token);
-    if (runs.FindConversation(request.SessionId) is { HasTerminal: true } settling)
-      await settling.WaitForCompletionAsync(token);
-    using var admission = runs.ReserveRewind(request.SessionId)
-      ?? throw Error("history-operation-active", "Wait for conversation execution or rollback to settle.");
-    await _gate.WaitAsync(token);
     var clock = Stopwatch.StartNew();
     var timings = new List<HostFileTiming>();
-    var completed = false;
+    TrackOperation(operationId, workspace.Id);
+    Report("Waiting for previous execution to settle");
+    IDisposable? admission = null;
+    var lockAcquired = false;
+    void Report(string action) => _progress[operationId] = new(operationId, action, "running", null, 0, null,
+      clock.ElapsedMilliseconds, timings.ToArray());
     try
     {
+      using (var admissionTimeout = CancellationTokenSource.CreateLinkedTokenSource(token))
+      {
+        admissionTimeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+          if (runs.FindConversation(request.SessionId) is { HasTerminal: true } settling)
+            await settling.WaitForCompletionAsync(admissionTimeout.Token);
+          admission = runs.ReserveRewind(request.SessionId)
+            ?? throw Error("history-operation-active", "Wait for conversation execution or rollback to settle.");
+          Report("Waiting for the workspace history to become available");
+          await _gate.WaitAsync(admissionTimeout.Token);
+          lockAcquired = true;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+          throw Error("history-operation-active", "The Host is still settling workspace history. Try rollback again once this finishes.");
+        }
+      }
+      Report("Checking rollback conflicts");
+      var current = await sessions.ReadAsync(workspace.Id, request.SessionId, token, includeContextProjection: false);
       var turn = await ReadAsync(workspace, request.WindowId, request.SessionId, request.TurnId, token);
       if (turn is null)
       {
-        var legacy = await sessions.ReadAsync(workspace.Id, request.SessionId, token);
-        var message = legacy?.Messages.ElementAtOrDefault(request.MessageIndex);
-        var execute = message?.InteractionMode == "execute" || legacy?.Messages.Skip(request.MessageIndex + 1)
+        var message = current?.Messages.ElementAtOrDefault(request.MessageIndex);
+        var execute = message?.InteractionMode == "execute" || current?.Messages.Skip(request.MessageIndex + 1)
           .TakeWhile(item => item.Role != "user").SelectMany(item => item.Timeline ?? [])
           .Any(item => item.ExecutionSession is not null) == true;
         if (message?.Role == "user" && message.TurnId == request.TurnId && !execute)
@@ -637,7 +657,6 @@ public sealed class ConversationHistoryFiles(
       }
       if (turn is null) throw Error("snapshot-unavailable", "The original prompt data is unavailable for this window or historical turn.");
       if (turn.MessageIndex != request.MessageIndex) throw Error("session-edit-conflict", "The conversation changed before rollback.");
-      var current = await sessions.ReadAsync(workspace.Id, request.SessionId, token);
       var durableTarget = current is not null && request.MessageIndex < current.Messages.Count
         && current.Messages[request.MessageIndex].TurnId == request.TurnId;
       if (workspace.HistoryEnabled && !durableTarget)
@@ -647,8 +666,6 @@ public sealed class ConversationHistoryFiles(
         throw Error("history-operation-active", "Wait for active workspace execution to settle before rollback.");
       var affected = (await ReadTurnsAsync(workspace, request.WindowId, request.SessionId, token))
         .Where(item => item.MessageIndex >= turn.MessageIndex).OrderBy(item => item.MessageIndex).ToArray();
-      TrackOperation(operationId, workspace.Id);
-      _progress[operationId] = new(operationId, "Checking rollback conflicts", "running", null, 0, null, 0, []);
       var images = new List<ChatImageAttachment>();
       if (turn.Attachments.Sum(item => item.Bytes) > 20 * 1024 * 1024)
         throw Error("history-attachment-invalid", "The stored prompt attachment sizes are invalid.");
@@ -688,28 +705,44 @@ public sealed class ConversationHistoryFiles(
         throw;
       }
       timings.Add(new("Restoring conversation context", clock.ElapsedMilliseconds - started, 0));
+      var removedDigests = new HashSet<string>(StringComparer.Ordinal);
       foreach (var removed in affected)
       {
         var path = TurnPath(content.Namespace(workspace.Id), removed.SessionId, removed.TurnId);
-        try { File.Delete(path); File.Delete(path + ".gz"); }
+        try
+        {
+          File.Delete(path);
+          File.Delete(path + ".gz");
+          removedDigests.UnionWith(ReferencedDigests(removed));
+        }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         { logger.LogWarning(exception, "Discarded snapshot cleanup will be retried during history collection."); }
         _temporary.TryRemove(Key(workspace.Id, request.WindowId, removed.SessionId, removed.TurnId), out _);
       }
-      _progress[operationId] = new(operationId, "Rollback complete", "completed", 100, 1, 1,
+      if (removedDigests.Count > 0)
+      {
+        Report("Cleaning up discarded snapshots");
+        try { await DeleteUnreferencedBlobsAsync(content.Namespace(workspace.Id), removedDigests, token); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or OperationCanceledException)
+        { logger.LogWarning(exception, "Rollback completed; unreferenced history cleanup will be retried."); }
+        finally { content.InvalidateSize(content.Namespace(workspace.Id)); }
+      }
+      var progress = new HostFileProgress(operationId, "Rollback complete", "completed", 100, 1, 1,
         clock.ElapsedMilliseconds, timings.ToArray());
+      _progress[operationId] = progress;
       if (workspace.HistoryEnabled)
       {
         try
         {
           await HistoryContentStore.WriteJsonAsync(Path.Combine(content.Namespace(workspace.Id), "operations", operationId + ".json"),
-            _progress[operationId], CancellationToken.None);
+            progress, CancellationToken.None);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         { logger.LogWarning(exception, "Rollback completed; its timing record could not be saved."); }
       }
-      completed = true;
-      return new(session, turn.Message, turn.Mode, images, turn.MessageIndex, Guid.NewGuid().ToString("N"));
+      return new(request.IncludeSession ? session : null, turn.Message, turn.Mode, images, turn.MessageIndex,
+        Guid.NewGuid().ToString("N"), progress, session?.Messages.Count ?? 0,
+        session?.ExecutionReviews.Select(review => review.Summary.Id).ToArray() ?? []);
     }
     catch (Exception exception)
     {
@@ -719,13 +752,34 @@ public sealed class ConversationHistoryFiles(
     }
     finally
     {
-      _gate.Release();
-      if (completed)
+      if (lockAcquired) _gate.Release();
+      admission?.Dispose();
+    }
+  }
+
+  private static IEnumerable<string> ReferencedDigests(HistoryTurn turn) => turn.Attachments.Select(item => item.Digest)
+    .Concat((turn.Before ?? []).Select(item => item.Digest))
+    .Concat((turn.After ?? []).Select(item => item.Digest));
+
+  private static async Task DeleteUnreferencedBlobsAsync(string space, HashSet<string> candidates, CancellationToken token)
+  {
+    var turns = Path.Combine(space, "turns");
+    if (Directory.Exists(turns))
+    {
+      foreach (var path in ManifestPaths(turns))
       {
-        try { await CollectAsync(workspace.Id, CancellationToken.None); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or WorkspaceProfileException)
-        { logger.LogWarning(exception, "Rollback completed; unreferenced history cleanup will be retried."); }
+        await using var input = OpenManifest(path);
+        var turn = await JsonSerializer.DeserializeAsync<HistoryTurn>(input, HistoryContentStore.JsonOptions, token);
+        if (turn is not null) candidates.ExceptWith(ReferencedDigests(turn));
+        if (candidates.Count == 0) return;
       }
+    }
+    foreach (var digest in candidates)
+    {
+      token.ThrowIfCancellationRequested();
+      var path = HistoryContentStore.BlobPath(space, digest);
+      File.Delete(path);
+      File.Delete(path + ".gz");
     }
   }
 
@@ -1061,9 +1115,7 @@ public sealed class ConversationHistoryFiles(
             turn = await JsonSerializer.DeserializeAsync<HistoryTurn>(input, HistoryContentStore.JsonOptions, token);
           if (turn is null) continue;
           if (currentTurns is not null && !currentTurns.Contains(turn.TurnId)) { File.Delete(path); continue; }
-          retained.UnionWith(turn.Attachments.Select(item => item.Digest));
-          retained.UnionWith((turn.Before ?? []).Select(item => item.Digest));
-          retained.UnionWith((turn.After ?? []).Select(item => item.Digest));
+          retained.UnionWith(ReferencedDigests(turn));
         }
       }
       var blobs = Path.Combine(space, "blobs");

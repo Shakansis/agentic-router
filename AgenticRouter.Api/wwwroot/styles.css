@@ -1119,6 +1119,7 @@ p {
   background: var(--panel-raised);
 }
 
+.settings-checkbox,
 .onboarding-preferences label,
 .setup-onboarding-actions label {
   display: flex;
@@ -1478,6 +1479,13 @@ p {
   word-break: break-word;
 }
 
+.assistant-response-author {
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
 .assistant-response.pending {
   white-space: normal;
 }
@@ -1661,11 +1669,41 @@ p {
   cursor: pointer;
 }
 
-.assistant-work-narrative {
+.assistant-work-narrative,
+.supervision-update {
   margin: 0 0 5px;
   color: var(--text);
   font-size: 13px;
   line-height: 1.6;
+}
+
+.supervision-update {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.supervision-event-time {
+  color: var(--subtle);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  margin-inline: 0 8px;
+  white-space: nowrap;
+}
+
+.assistant-reasoning .supervision-event-time {
+  margin-inline: 8px 0;
+}
+
+.supervision-action-meta,
+.supervision-response-heading {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 7px;
+}
+
+.supervision-action-meta .supervision-event-time,
+.supervision-response-heading .supervision-event-time {
+  margin-inline: 0;
 }
 
 .assistant-toolset-request {
@@ -1802,6 +1840,10 @@ p {
 
 .activity[open] {
   color: color-mix(in srgb, var(--muted) 92%, var(--text));
+}
+
+#messages:not(.show-technical-details) > .assistant > .activity {
+  display: none;
 }
 
 .activity > summary {
@@ -1992,6 +2034,19 @@ p {
   background: var(--muted);
 }
 .execution-footer-metrics { gap: 6px; }
+.execution-role-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.execution-role-metrics + .execution-role-metrics { margin-inline-start: 8px; }
+.execution-metric-role-label {
+  min-width: 56px;
+  color: var(--muted);
+  font-size: 11px;
+}
 .execution-session-header > .execution-footer-metrics { grid-column: 1 / -1; }
 .execution-footer-metric {
   display: inline-flex;
@@ -2172,7 +2227,7 @@ p {
   overscroll-behavior: contain;
 }
 
-.execution-plan-body ol {
+.execution-plan-body > ol {
   display: grid;
   gap: 11px;
   margin: 0;
@@ -2192,6 +2247,16 @@ p {
 .plan-step small {
   color: var(--subtle);
   font-size: 10px;
+}
+
+.plan-item-steps {
+  grid-column: 2 / -1;
+  margin: 0;
+  padding-inline-start: 1.25em;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .plan-step.completed {
@@ -2216,6 +2281,15 @@ p {
 
 .plan-step.in-progress {
   color: var(--accent);
+}
+
+.plan-step.deferred {
+  color: var(--warning);
+}
+
+.plan-step .plan-step-detail {
+  grid-column: 2 / -1;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 760px) {
@@ -3331,14 +3405,6 @@ p {
   opacity: 0.5;
 }
 
-.model-field.harness-field {
-  flex: 0 1 145px;
-}
-
-.model-field.thinking-field {
-  flex: 0 1 134px;
-}
-
 .composer-status {
   order: 2;
   flex: 1 0 100%;
@@ -3471,10 +3537,6 @@ p {
 
   .composer.editing .model-field select {
     max-width: 135px;
-  }
-
-  .composer.editing .harness-field {
-    flex-basis: 145px;
   }
 
   .composer.editing .composer-submit-actions {

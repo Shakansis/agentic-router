@@ -1,6 +1,6 @@
 namespace AgenticRouter.Api.Execution;
 
-public sealed class NativeHarnessAdapter : IAgentHarness
+public sealed class NativeHarnessAdapter(ActiveTurnSteering steering) : IAgentHarness, IAgentHarnessSteeringTransport
 {
   private static readonly HarnessDefinition AdapterDefinition = new(
     HarnessIds.Native,
@@ -20,7 +20,7 @@ public sealed class NativeHarnessAdapter : IAgentHarness
       SupportsSandbox: false,
       SupportsSessionDiff: true,
       SupportsNativePermissions: false,
-      SupportsSteering: false,
+      SupportsSteering: true,
       SupportsNativeWebSearch: false,
       SupportsHostWebSearch: true,
       SupportsUserInput: true,
@@ -29,6 +29,11 @@ public sealed class NativeHarnessAdapter : IAgentHarness
   );
 
   public HarnessDefinition Definition => AdapterDefinition;
+
+  public bool IsSteeringReady(string sessionId) => steering.FindBrowserTurn(sessionId, HarnessIds.Native)?.IsReady() == true;
+
+  public Task<HarnessSteerResult> SteerTurnAsync(HarnessSteerRequest request, CancellationToken cancellationToken) =>
+    (steering.FindBrowserTurn(request.SessionId, HarnessIds.Native) ?? throw NativeSteeringTurn.Stale()).Send(request, cancellationToken);
 
   public ValueTask<HarnessAvailability> GetAvailabilityAsync(
     CancellationToken cancellationToken

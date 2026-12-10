@@ -100,9 +100,8 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
     var recommendations = new List<OllamaRuntimeRecommendation>();
     var warnings = new List<OllamaSharedModelWarning>();
 
-    foreach (var configured in ConfiguredModelRoles(
-      settings
-    ))
+    var configuredModels = ConfiguredModelRoles(settings);
+    foreach (var configured in configuredModels)
     {
       var exact = installed.FirstOrDefault(
         model => string.Equals(
@@ -176,9 +175,7 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
       );
     }
 
-    foreach (var group in ConfiguredModelRoles(
-      settings
-    ).GroupBy(
+    foreach (var group in configuredModels.GroupBy(
       entry => entry.Model,
       StringComparer.Ordinal
     ).Where(
@@ -214,7 +211,7 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
               group.Key,
               exact?.Digest,
               role
-            ).TargetContextTokens
+            ).ContextTokens
           ).Max(),
           $"One exact model is configured for {string.Join(", ", roles)}. "
             + "The loaded runner may need the largest active role context; separate models reduce reload pressure."
@@ -262,6 +259,12 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
       DateTimeOffset.UtcNow
     )
     {
+      ConfiguredModelsByRole = configuredModels.GroupBy(item => item.Role, StringComparer.Ordinal)
+        .ToDictionary(
+          group => group.Key,
+          group => group.Select(item => item.Model).Order(StringComparer.Ordinal).ToArray(),
+          StringComparer.Ordinal
+        ),
       Diagnostics = diagnostics.Distinct().ToArray()
     };
   }
@@ -468,13 +471,11 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
         );
       }
 
-      if (!settings.OllamaRuntime.ContextEscalationLadder.Contains(
-        candidate
-      ))
+      if (candidate < 1_024)
       {
         throw new OllamaRuntimeProfileException(
           "invalid-runtime-profile-request",
-          "The measurement context must be one of the configured discrete ladder values.",
+          "The measurement context must be at least 1024 tokens.",
           "memory-profile-measurement",
           installed.Name,
           installed.Digest,
@@ -482,11 +483,11 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
           candidate,
           null,
           false,
-          $"Configured ladder: {string.Join(", ", settings.OllamaRuntime.ContextEscalationLadder)}."
+          "The requested measurement window is below the supported minimum."
         );
       }
       var maximum = Math.Min(
-        roleProfile.MaximumContextTokens,
+        roleProfile.ContextTokens,
         metadata.DeclaredContextTokens.Value
       );
 
@@ -1313,8 +1314,6 @@ public sealed class OllamaRuntimeProfileService : IOllamaRuntimeProfileService
       expected,
       record.RuntimeSettingSignature,
       StringComparison.Ordinal
-    ) || !settings.OllamaRuntime.ContextEscalationLadder.Contains(
-      record.RequestedContext
     );
   }
 

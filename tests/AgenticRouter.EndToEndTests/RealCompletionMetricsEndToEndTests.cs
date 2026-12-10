@@ -64,7 +64,7 @@ public sealed class RealCompletionMetricsEndToEndTests : PageTest
     await Page.Locator("#send-strategy-toggle").ClickAsync();
     await Page.Locator("#send-strategy-menu [data-send-strategy=direct]").ClickAsync();
     await Page.Locator("#approval-policy").SelectOptionAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Page.Locator("#message-input").FillAsync("Sem usar ferramentas e sem alterar arquivos, responda somente METRICS_OK.");
     await Page.Locator("#send-button").ClickAsync();
     await Expect(Page.Locator(".message.assistant .activity").Last)

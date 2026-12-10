@@ -26,7 +26,12 @@ public sealed class ChatPresentationEndToEndTests : ChatEndToEndTestBase<ChatPre
       Assert.IsTrue(unchanged.Headers.CacheControl.NoCache, path);
     }
     await Page.GotoAsync("/");
-    Assert.IsTrue(await Page.EvaluateAsync<bool>("Array.from(document.scripts).filter(script => script.src).every(script => new URL(script.src).searchParams.get('rev') === '20261111.1')"));
+    Assert.IsTrue(await Page.EvaluateAsync<bool>("""
+      () => [...document.querySelectorAll('script[src], link[rel="stylesheet"]')]
+        .map(asset => new URL(asset.src || asset.href))
+        .filter(url => url.origin === location.origin)
+        .every(url => /^\d{8}\.\d+$/.test(url.searchParams.get('rev') ?? ''))
+      """));
     Assert.IsTrue(await Page.EvaluateAsync<bool>("isToolInvocationWrapper({tool: 'tool_call'}) && !isVisibleWorkAction({tool: 'tool_call'})"));
   }
 

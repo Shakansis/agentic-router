@@ -11,8 +11,12 @@ public sealed record RuntimeStatusResponse(
   string? LoadedModelsDiagnostic,
   ResidentModelStatus ResidentModel,
   bool Warning,
-  IReadOnlyList<string> Warnings
+  IReadOnlyList<string> Warnings,
+  IReadOnlyList<LocalRuntimeModelStatus>? LocalRuntimeModels = null
 );
+
+public sealed record LocalRuntimeModelStatus(string Model, string Provider, string? EngineVersion, string State,
+  int? ContextTokens, bool Managed);
 
 public sealed record SystemMemoryStatus(
   long? TotalBytes,

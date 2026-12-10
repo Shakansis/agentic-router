@@ -960,6 +960,87 @@ public sealed class ExecutionSessionStore : IExecutionSessionStore
 
 public sealed class ExecutionSession
 {
+  private readonly Dictionary<string, FileReadCoverage> _readCoverage = new(FileSystemPathSemantics.Comparer);
+  private readonly HashSet<string> _searchEvidence = new(StringComparer.Ordinal);
+  private long _searchRevision;
+  private int _repeatedSearches;
+  private long _equivalentReadCount;
+  private string? _lastEquivalentRead;
+
+  private sealed record FileReadCoverage(string Hash, List<(long Start, long End)> Ranges);
+
+  internal (long Count, string? Evidence) EquivalentReads
+  {
+    get { lock (_gate) return (_equivalentReadCount, _lastEquivalentRead); }
+  }
+
+  internal (long RepeatedBytes, long CoveredThrough) RecordReadCoverage(string relativePath, string hash, long start, long length)
+  {
+    if (length <= 0) return default;
+    var end = start + length;
+    lock (_gate)
+    {
+      if (!_readCoverage.TryGetValue(relativePath, out var coverage) || coverage.Hash != hash)
+      {
+        if (coverage is null && _readCoverage.Count >= 128) return default;
+        coverage = new FileReadCoverage(hash, []);
+        _readCoverage[relativePath] = coverage;
+      }
+      var coveredStart = start;
+      var coveredEnd = end;
+      var repeatedBytes = 0L;
+      for (var index = coverage.Ranges.Count - 1; index >= 0; index--)
+      {
+        var range = coverage.Ranges[index];
+        if (range.End < start || range.Start > end) continue;
+        repeatedBytes += Math.Max(0, Math.Min(end, range.End) - Math.Max(start, range.Start));
+        coveredStart = Math.Min(coveredStart, range.Start);
+        coveredEnd = Math.Max(coveredEnd, range.End);
+        coverage.Ranges.RemoveAt(index);
+      }
+      if (coverage.Ranges.Count < 128) coverage.Ranges.Add((coveredStart, coveredEnd));
+      return (repeatedBytes, coveredEnd);
+    }
+  }
+
+  internal bool RecordSearchEvidence(IReadOnlyList<string> evidence)
+  {
+    lock (_gate)
+    {
+      if (_searchRevision != _workspaceRevision)
+      {
+        _searchEvidence.Clear();
+        _searchRevision = _workspaceRevision;
+      }
+      var added = false;
+      foreach (var fact in evidence)
+      {
+        if (_searchEvidence.Count >= 16_384) break;
+        added |= _searchEvidence.Add(fact);
+      }
+      return added;
+    }
+  }
+
+  internal void ReportEquivalentRead(string evidence)
+  {
+    lock (_gate)
+    {
+      _equivalentReadCount++;
+      _lastEquivalentRead = evidence;
+    }
+  }
+
+  internal bool RecordSearchResult(bool? addsEvidence, bool atBatchBoundary)
+  {
+    lock (_gate)
+    {
+      _repeatedSearches = addsEvidence == false ? _repeatedSearches + 1 : 0;
+      if (!atBatchBoundary || _repeatedSearches < 3) return false;
+      _repeatedSearches = 0;
+      return true;
+    }
+  }
   private readonly object _gate = new();
   private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
   private readonly List<ExecutionActionRecord> _actions = [];
@@ -986,6 +1067,7 @@ public sealed class ExecutionSession
   private readonly Dictionary<string, ObservedFileView> _observedFiles = new(
     StringComparer.OrdinalIgnoreCase
   );
+  private readonly HashSet<string> _fileContentReadsRequired = new(FileSystemPathSemantics.Comparer);
   private readonly List<FileConflictView> _conflicts = [];
   private readonly HashSet<string> _createdDirectories = new(
     StringComparer.OrdinalIgnoreCase
@@ -2099,12 +2181,30 @@ public sealed class ExecutionSession
   }
 
   public void RecordObservedFile(
-    ObservedFileView file
+    ObservedFileView file,
+    bool contentRead = false
   )
   {
     lock (_gate)
     {
       _observedFiles[file.RelativePath] = file;
+      if (contentRead && _fileContentReadsRequired.Remove(file.RelativePath)) _observationRevision++;
+    }
+  }
+
+  public void RequireFileContentRead(string relativePath)
+  {
+    lock (_gate)
+    {
+      if (_fileContentReadsRequired.Add(relativePath)) _observationRevision++;
+    }
+  }
+
+  public bool RequiresFileContentRead(string relativePath)
+  {
+    lock (_gate)
+    {
+      return _fileContentReadsRequired.Contains(relativePath);
     }
   }
 
@@ -2278,7 +2378,8 @@ public sealed class ExecutionSession
   public void RecordAction(
     ValidatedLocalAction action,
     string state,
-    string? result = null
+    string? result = null,
+    IReadOnlyList<string>? searchEvidenceKeys = null
   )
   {
     lock (_gate)
@@ -2288,6 +2389,9 @@ public sealed class ExecutionSession
       );
       var previous = existing >= 0 ? _actions[existing] : null;
       var now = DateTimeOffset.UtcNow;
+      var readPath = state == "completed" && action.Tool == "read_file" && action.TargetPath is { } target
+        ? Path.GetRelativePath(WorkspacePath, target).Replace('\\', '/') : null;
+      var readRevisions = state == "completed" ? GetReadEvidenceRevisions(action.Tool, readPath, result) : null;
       var record = new ExecutionActionRecord(
         action.ActionId,
         action.Tool,
@@ -2304,7 +2408,12 @@ public sealed class ExecutionSession
         previous?.ProcessFinishedAt,
         previous?.LastHarnessActivityAt,
         WorkspaceAction: action.TargetPath is not null || action.WorkingDirectory is not null
-          || ToolEffectRegistry.ForTool(action.Tool) is not null && action.Tool != DiagnosticTraceCapability.ToolName
+          || ToolEffectRegistry.ForTool(action.Tool) is not null && action.Tool != DiagnosticTraceCapability.ToolName,
+        ReadEvidencePath: readPath,
+        ReadEvidenceRevisions: readRevisions,
+        SearchTerms: state == "completed" && action.Tool == "search_text"
+          ? DescribeSearchTerms(action.Arguments) : null,
+        SearchEvidenceKeys: searchEvidenceKeys
       );
 
       var wasCompleted = existing >= 0 && _actions[existing].State == "completed";
@@ -2330,6 +2439,29 @@ public sealed class ExecutionSession
         }
       }
     }
+  }
+
+  private IReadOnlyDictionary<string, string>? GetReadEvidenceRevisions(string tool, string? readPath, string? result)
+  {
+    if (readPath is not null && _readCoverage.TryGetValue(readPath, out var read))
+      return new Dictionary<string, string> { [readPath] = read.Hash };
+    if (tool != "read_files" || result is null) return null;
+
+    using var batch = JsonDocument.Parse(result);
+    var revisions = new Dictionary<string, string>(FileSystemPathSemantics.Comparer);
+    foreach (var file in batch.RootElement.GetProperty("files").EnumerateArray())
+    {
+      var path = file.GetProperty("path").GetString()!;
+      if (_readCoverage.TryGetValue(path, out var coverage)) revisions[path] = coverage.Hash;
+    }
+    return revisions;
+  }
+
+  private static string? DescribeSearchTerms(JsonElement arguments)
+  {
+    var terms = arguments.TryGetProperty("queries", out var queries) ? queries.GetRawText()
+      : arguments.TryGetProperty("query", out var query) ? query.GetString() : null;
+    return terms is { Length: > 320 } ? terms[..320] : terms;
   }
 
   public void RecordHarnessActivity(string? actionId = null)
@@ -2909,7 +3041,9 @@ public sealed class ExecutionSession
     }
   }
 
-  public ExecutionSessionReview CreateReview()
+  public ExecutionSessionReview CreateReview() => CreateReview(includeInspectionResults: false);
+
+  internal ExecutionSessionReview CreateReview(bool includeInspectionResults)
   {
     lock (_gate)
     {
@@ -2931,10 +3065,8 @@ public sealed class ExecutionSession
         _delivery,
         _toolNameResolutions.ToArray(),
         _actions.Select(
-          action => action with
-          {
-            Result = null
-          }
+          action => includeInspectionResults && action.Tool is "read_file" or "read_files" or "search_text"
+            ? action : action with { Result = null }
         ).ToArray(),
         NativeToolBatches: _nativeToolBatches.ToArray(),
         BrowserVerification: _browserVerification
@@ -3259,22 +3391,7 @@ public sealed class ExecutionSession
     }
   }
 
-  private bool RequiresMutationUnsafe()
-  {
-    var affirmativeObjective = System.Text.RegularExpressions.Regex.Replace(
-      Objective,
-      @"\b(?:do\s+not|don't|never|without|n[aã]o)\b[^.!?;\r\n]*",
-      string.Empty,
-      System.Text.RegularExpressions.RegexOptions.IgnoreCase
-        | System.Text.RegularExpressions.RegexOptions.CultureInvariant
-    );
-    return System.Text.RegularExpressions.Regex.IsMatch(
-      affirmativeObjective,
-      @"\b(?:implement(?:s|ed|ing|ation)?|chang(?:e|es|ed|ing)|edit(?:s|ed|ing)?|updat(?:e|es|ed|ing)|fix(?:es|ed|ing)?|creat(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|modif(?:y|ies|ied|ying|ication)|alter(?:s|ed|ing)?|corrig\w*|criar|cri(?:e|a|em|ando)|exclu\w*|apag\w*|adicion\w*)\b",
-      System.Text.RegularExpressions.RegexOptions.IgnoreCase
-        | System.Text.RegularExpressions.RegexOptions.CultureInvariant
-    );
-  }
+  private bool RequiresMutationUnsafe() => ExecutionTurnToolPolicy.RequestsWorkspaceMutation(Objective);
 
   private bool IsBrowserOnlyUnsafe() => _actions.Any(action => action.Tool == "browser_action")
     && !_actions.Any(action => action.WorkspaceAction)
@@ -3593,7 +3710,15 @@ public sealed record ExecutionActionRecord(
   DateTimeOffset? ProcessStartedAt = null,
   DateTimeOffset? ProcessFinishedAt = null,
   DateTimeOffset? LastHarnessActivityAt = null,
-  bool WorkspaceAction = false
+  bool WorkspaceAction = false,
+  [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+  string? ReadEvidencePath = null,
+  [property: System.Text.Json.Serialization.JsonIgnore]
+  IReadOnlyDictionary<string, string>? ReadEvidenceRevisions = null,
+  [property: System.Text.Json.Serialization.JsonIgnore]
+  string? SearchTerms = null,
+  [property: System.Text.Json.Serialization.JsonIgnore]
+  IReadOnlyList<string>? SearchEvidenceKeys = null
 );
 
 public sealed record ExecutionSessionPersistenceSnapshot(

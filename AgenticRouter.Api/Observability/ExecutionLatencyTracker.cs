@@ -17,6 +17,8 @@ public interface IExecutionLatencyTracker
 
   void AddSseFlushTime(long elapsedMilliseconds);
 
+  void AddHistoryJournalTime(long elapsedTicks);
+
   void Complete();
 }
 
@@ -32,6 +34,8 @@ public sealed class ExecutionLatencyTracker : IExecutionLatencyTracker
   private long _startedTimestamp;
   private long _ssePresentationTicks;
   private long _sseFlushTicks;
+  private long _historyJournalTicks;
+  private long _historyJournalAppends;
   private bool _completed;
 
   public ExecutionLatencyTracker(
@@ -51,6 +55,8 @@ public sealed class ExecutionLatencyTracker : IExecutionLatencyTracker
       _completed = false;
       _ssePresentationTicks = 0;
       _sseFlushTicks = 0;
+      _historyJournalTicks = 0;
+      _historyJournalAppends = 0;
       _points.Clear();
     }
     MarkOnce("request-received");
@@ -101,6 +107,12 @@ public sealed class ExecutionLatencyTracker : IExecutionLatencyTracker
     );
   }
 
+  public void AddHistoryJournalTime(long elapsedTicks)
+  {
+    Interlocked.Add(ref _historyJournalTicks, elapsedTicks);
+    Interlocked.Increment(ref _historyJournalAppends);
+  }
+
   public void Complete()
   {
     string? requestId;
@@ -119,13 +131,15 @@ public sealed class ExecutionLatencyTracker : IExecutionLatencyTracker
     _points.TryGetValue("harness-turn-start", out var harnessStart);
     _points.TryGetValue("first-real-action-execution-start", out var firstAction);
     _logger.LogInformation(
-      "Execution latency summary request {RequestId} harness {HarnessId}: request_to_harness_start_ms={RequestToHarnessStartMilliseconds}; request_to_first_action_ms={RequestToFirstActionMilliseconds}; sse_presentation_ms={SsePresentationMilliseconds}; sse_flush_ms={SseFlushMilliseconds}.",
+      "Execution latency summary request {RequestId} harness {HarnessId}: request_to_harness_start_ms={RequestToHarnessStartMilliseconds}; request_to_first_action_ms={RequestToFirstActionMilliseconds}; sse_presentation_ms={SsePresentationMilliseconds}; sse_flush_ms={SseFlushMilliseconds}; history_journal_ms={HistoryJournalMilliseconds}; history_journal_appends={HistoryJournalAppends}.",
       requestId,
       harnessId ?? "unresolved",
       _points.ContainsKey("harness-turn-start") ? harnessStart : null,
       _points.ContainsKey("first-real-action-execution-start") ? firstAction : null,
       TimeSpan.FromTicks(Interlocked.Read(ref _ssePresentationTicks)).TotalMilliseconds,
-      TimeSpan.FromTicks(Interlocked.Read(ref _sseFlushTicks)).TotalMilliseconds
+      TimeSpan.FromTicks(Interlocked.Read(ref _sseFlushTicks)).TotalMilliseconds,
+      TimeSpan.FromTicks(Interlocked.Read(ref _historyJournalTicks)).TotalMilliseconds,
+      Interlocked.Read(ref _historyJournalAppends)
     );
   }
 
@@ -180,6 +194,8 @@ public sealed class NullExecutionLatencyTracker : IExecutionLatencyTracker
   public void AddSsePresentationTime(long elapsedMilliseconds) { }
 
   public void AddSseFlushTime(long elapsedMilliseconds) { }
+
+  public void AddHistoryJournalTime(long elapsedTicks) { }
 
   public void Complete() { }
 }

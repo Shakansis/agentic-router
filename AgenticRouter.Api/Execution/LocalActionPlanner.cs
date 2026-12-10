@@ -76,9 +76,8 @@ public sealed class LocalActionPlanner : ILocalActionPlanner
     + "ambiguous or unfamiliar, use the surrounding requested assets and constraints to choose "
     + "the most conventional coherent interpretation, keep that assumption visible in the final result, "
     + "and continue without inventing unrelated behavior. "
-    + "Re-evaluate the remaining work after every authoritative tool result and never repeat a "
-    + "completed action. "
-    + "Group independent actions in one native response. Preserve dependent action order; never guess arguments that require an earlier result. Prefer existing batch tools such as read_files and create_files where appropriate. "
+    + "Re-evaluate the remaining work after every authoritative tool result. Reuse completed evidence. Repeat an inspection when testing a distinct hypothesis or checking a changed revision. "
+    + "Group independent actions in one native response. Preserve dependent action order; never guess arguments that require an earlier result. Prefer read_files for multiple files, search_text with queries for multiple terms in the same scope, and create_files for independent new files. "
     + ExecutionProgressPolicy.ActionIntroductionGuidance
     + ExecutionProgressPolicy.ImmediateToolGuidance
     + ExecutionProgressPolicy.EarlyWriteGuidance
@@ -178,7 +177,7 @@ public sealed class LocalActionPlanner : ILocalActionPlanner
     var compact = new List<OllamaToolMessage>();
     AddLast(compact, messages, item => item.Role == "system" && item.Content?.StartsWith("APPLICATION_OWNED_PROJECT_CONTEXT", StringComparison.Ordinal) == true);
     AddLast(compact, messages, item => item.Role == "system" && AgenticRouter.Api.Chat.ToolWindowTurn.IsContextMessage(item.Content));
-    AddLast(compact, messages, item => item.Role == "user" && item.Content?.StartsWith(ExpertExecutionGuidanceService.GuidanceMarker, StringComparison.Ordinal) != true && !IsControlMessage(item.Content));
+    AddLast(compact, messages, item => item.Role == "user" && item.Content?.StartsWith(ExpertExecutionGuidanceService.GuidanceMarker, StringComparison.Ordinal) != true && !IsControlMessage(item.Content) && !NativeSteeringTurn.IsMessage(item.Content));
     AddLast(compact, messages, item => item.Content?.StartsWith(ExpertExecutionGuidanceService.GuidanceMarker, StringComparison.Ordinal) == true);
     compact.Add(new OllamaToolMessage("system", $"APPLICATION_OWNED_EXECUTION_STATE_V1\n{hostStateSummary}"));
 
@@ -199,6 +198,7 @@ public sealed class LocalActionPlanner : ILocalActionPlanner
     {
       compact.Add(latestControl);
     }
+    AddLast(compact, messages, item => item.Role == "user" && NativeSteeringTurn.IsMessage(item.Content));
 
     compact = compact.DistinctBy(MessageFingerprint, StringComparer.Ordinal).ToList();
     var after = EstimateRequest(
@@ -787,13 +787,16 @@ public sealed class LocalActionPlanner : ILocalActionPlanner
       ),
       Tool(
         "search_text",
-        "Search text internally without starting a shell.",
+        "Search text internally. Supply query for one term or queries for several independent terms in one pass. If the result returns a continuation, repeat the scope and terms with its startAtPath and startAtLine.",
         new
         {
           path = StringProperty(),
-          query = StringProperty()
+          query = StringProperty(),
+          queries = new { type = "array", items = StringProperty() },
+          startAtPath = StringProperty(),
+          startAtLine = new { type = "integer", minimum = 1 }
         },
-        ["path", "query"]
+        ["path"]
       ),
       DiagnosticTraceCapability.ToolDefinition,
       WebSearchCapability.ToolDefinition,

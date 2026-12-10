@@ -149,7 +149,7 @@ public sealed class ExecutionProgressEndToEndTests : ChatEndToEndTestBase<Execut
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("opencode");
+    await Page.SelectComposerOptionAsync("#harness-selector", "opencode");
     await StartMessageAsync("Create a game: global output fixture no cutoff");
     await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
     await Expect(Page.Locator(".message.assistant .activity > summary").Last).ToContainTextAsync("Blocked");

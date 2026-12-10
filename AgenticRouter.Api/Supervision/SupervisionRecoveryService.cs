@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using AgenticRouter.Api.Configuration;
 using AgenticRouter.Api.Execution;
+using AgenticRouter.Api.Platform;
 using AgenticRouter.Api.ProjectAwareness;
 
 namespace AgenticRouter.Api.Supervision;
@@ -33,7 +34,6 @@ internal interface ISupervisionRecoveryService
 
 internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
 {
-  private const int MaximumTrackedFiles = 64;
   private const int MaximumActions = 64;
   private readonly ITrustedWorkspaceService _workspace;
   private readonly IRepositoryInstructionService _instructions;
@@ -75,24 +75,16 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
     var paths = runtime.WorkItems.SelectMany(item => item.EvidencePaths)
       .Concat(retainedActions.SelectMany(action => action.FileEffects.Select(effect => effect.RelativePath)))
       .Where(path => !string.IsNullOrWhiteSpace(path))
-      .Distinct(StringComparer.OrdinalIgnoreCase)
-      .Take(MaximumTrackedFiles + 1)
+      .Distinct(StringComparer.Ordinal)
       .ToArray();
-    if (paths.Length > MaximumTrackedFiles)
-    {
-      throw new SupervisionException(
-        "supervision-recovery-file-limit",
-        "supervision-checkpoint",
-        "The durable supervision file ledger exceeds its bounded recovery limit.",
-        false,
-        413
-      );
-    }
 
     var tracked = new List<SupervisionTrackedFileSnapshot>(paths.Length);
+    var seenPaths = new HashSet<string>(FileSystemPathSemantics.Comparer);
     foreach (var path in paths)
     {
-      tracked.Add(await InspectAsync(path, cancellationToken));
+      var resolution = await _workspace.ResolveCreationPathAsync(path, cancellationToken);
+      if (seenPaths.Add(resolution.FullPath))
+        tracked.Add(await InspectAsync(resolution, cancellationToken));
     }
 
     var settings = await _settings.GetAsync(cancellationToken);
@@ -158,8 +150,8 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
     if (
       runtime.SupervisorTransitionCount >= prior.Budgets.MaximumSupervisorTransitions
       || runtime.WorkItems.Any(item =>
-        item.Status != SupervisionWorkItemStates.Completed
-        && item.AttemptCount >= prior.Budgets.MaximumWorkerAttempts
+        item.Status is not (SupervisionWorkItemStates.Completed or SupervisionWorkItemStates.Deferred)
+        && item.AttemptsSinceDeferral >= prior.Budgets.MaximumWorkerAttempts
       )
     )
     {
@@ -172,7 +164,7 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
     }
 
     var actions = prior.Actions.ToList();
-    var excludedDriftPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+    var excludedDriftPaths = new HashSet<string>(FileSystemPathSemantics.Comparer);
     var unresolved = actions.Where(action => action.Phase is
       SupervisionActionPhases.Prepared
       or SupervisionActionPhases.AwaitingApproval
@@ -233,7 +225,7 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
 
       foreach (var effect in action.FileEffects)
       {
-        excludedDriftPaths.Add(effect.RelativePath);
+        excludedDriftPaths.Add(effect.RelativePath.Replace(Path.DirectorySeparatorChar, '/'));
       }
       var classification = await ClassifyInFlightAsync(action, cancellationToken);
       if (classification is InFlightClassification.Ambiguous && !manualContinuation)
@@ -263,17 +255,14 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
       };
     }
 
+    var currentByPath = current.TrackedFiles.ToDictionary(file => file.RelativePath, FileSystemPathSemantics.Comparer);
     foreach (var before in prior.TrackedFiles)
     {
       if (excludedDriftPaths.Contains(before.RelativePath))
       {
         continue;
       }
-      var after = current.TrackedFiles.FirstOrDefault(item => string.Equals(
-        item.RelativePath,
-        before.RelativePath,
-        StringComparison.OrdinalIgnoreCase
-      ));
+      currentByPath.TryGetValue(before.RelativePath, out var after);
       if (!SameFile(before, after))
       {
         if (!manualContinuation)
@@ -361,7 +350,8 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
     var absent = true;
     foreach (var effect in action.FileEffects)
     {
-      var observed = await InspectAsync(effect.RelativePath, cancellationToken);
+      var resolution = await _workspace.ResolveCreationPathAsync(effect.RelativePath, cancellationToken);
+      var observed = await InspectAsync(resolution, cancellationToken);
       intended &= MatchesExpected(effect, observed);
       absent &= MatchesOriginal(effect, observed);
     }
@@ -372,38 +362,42 @@ internal sealed class SupervisionRecoveryService : ISupervisionRecoveryService
         : InFlightClassification.Ambiguous;
   }
 
-  private async Task<SupervisionTrackedFileSnapshot> InspectAsync(
-    string relativePath,
+  private static async Task<SupervisionTrackedFileSnapshot> InspectAsync(
+    TrustedWorkspacePathResolution resolution,
     CancellationToken cancellationToken
   )
   {
-    var resolution = await _workspace.ResolveCreationPathAsync(relativePath, cancellationToken);
     if (File.Exists(resolution.FullPath))
     {
-      var bytes = await File.ReadAllBytesAsync(resolution.FullPath, cancellationToken);
+      await using var stream = new FileStream(resolution.FullPath, FileMode.Open, FileAccess.Read,
+        FileShare.Read, 65_536, FileOptions.Asynchronous | FileOptions.SequentialScan);
+      var hash = await SHA256.HashDataAsync(stream, cancellationToken);
       return new SupervisionTrackedFileSnapshot(
-        resolution.RelativePath.Replace('\\', '/'),
+        CheckpointPath(resolution),
         "file",
-        Hash(bytes),
-        bytes.LongLength
+        Convert.ToHexStringLower(hash),
+        stream.Position
       );
     }
     if (Directory.Exists(resolution.FullPath))
     {
       return new SupervisionTrackedFileSnapshot(
-        resolution.RelativePath.Replace('\\', '/'),
+        CheckpointPath(resolution),
         "directory",
         null,
         null
       );
     }
     return new SupervisionTrackedFileSnapshot(
-      resolution.RelativePath.Replace('\\', '/'),
+      CheckpointPath(resolution),
       "missing",
       null,
       null
     );
   }
+
+  private static string CheckpointPath(TrustedWorkspacePathResolution resolution) =>
+    resolution.RelativePath.Replace(Path.DirectorySeparatorChar, '/');
 
   private static bool MatchesExpected(
     SupervisionActionFileEffect effect,

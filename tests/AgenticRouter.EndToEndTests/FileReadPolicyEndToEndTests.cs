@@ -69,7 +69,7 @@ public sealed class FileReadPolicyEndToEndTests : ChatEndToEndTestBase<FileReadP
     await Page.GotoAsync(_environment.BaseUri.AbsoluteUri);
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
     try
     {
       await SendMessageAsync($"host read pressure fixture {(batch ? "batch" : "single")} {(exhausted ? "exhausted" : "headroom")}");
@@ -211,6 +211,58 @@ public sealed class FileReadPolicyEndToEndTests : ChatEndToEndTestBase<FileReadP
 
   [TestMethod]
   [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task ReadBatchDefersFileEntriesWhenTheirMetadataWouldExceedContext()
+  {
+    await ConfigureContextAsync(16_384);
+    var files = Enumerable.Range(0, 128).Select(index => new { path = $"entry-{index:D3}-{new string('p', 42)}.txt" }).ToArray();
+    foreach (var file in files)
+      await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, file.path), new string('a', 4_000));
+    var firstOutput = await ReadAsync("read_files", new { files });
+    var first = JsonNode.Parse(firstOutput)!;
+    var returned = first["files"]!.AsArray();
+    Assert.IsGreaterThan(0, returned.Count);
+    Assert.IsLessThan(files.Length, returned.Count);
+    Assert.AreEqual(returned.Count, first["nextFileIndex"]!.GetValue<int>());
+    Assert.AreEqual(files[returned.Count - 1].path, (string?)returned.Last()!["path"]);
+    Assert.IsNotEmpty(returned[0]!["content"]!.GetValue<string>());
+    var budget = first["availableContextTokens"]!.GetValue<long>();
+    var measured = new ConservativeTokenEstimator().EstimateText(JsonSerializer.Serialize(JsonSerializer.Serialize(firstOutput))) + 512;
+    Assert.IsLessThanOrEqualTo(budget, measured);
+  }
+
+  [TestMethod]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task BatchSearchSharesTheContextBudgetAndResumesWithoutRepeatingHits()
+  {
+    await ConfigureContextAsync(16_384);
+    var lines = Enumerable.Range(1, 350).Select(line => $"found alias {line:D3} " + new string('x', 205));
+    await File.WriteAllLinesAsync(Path.Combine(_environment.WorkspaceDirectory, "search-batch.txt"), lines);
+    var queries = new[] { "found", "alias", "missing term" };
+    var firstOutput = await ReadAsync("search_text", new { path = "search-batch.txt", queries });
+    var first = JsonNode.Parse(firstOutput)!;
+    var firstResults = first["results"]!.AsArray();
+    Assert.IsGreaterThan(0, firstResults.Count);
+    Assert.IsLessThan(200, firstResults.Count);
+    Assert.AreEqual(1, first["searchedFiles"]!.GetValue<int>());
+    Assert.IsTrue(first["truncated"]!.GetValue<bool>());
+    CollectionAssert.AreEqual(new[] { 0, 1 }, firstResults[0]!["queryIndexes"]!.AsArray().Select(index => index!.GetValue<int>()).ToArray());
+    var budget = first["availableContextTokens"]!.GetValue<long>();
+    var measured = new ConservativeTokenEstimator().EstimateText(JsonSerializer.Serialize(JsonSerializer.Serialize(firstOutput))) + 512;
+    Assert.IsLessThanOrEqualTo(budget, measured);
+
+    var cursor = first["continuation"]!;
+    var second = JsonNode.Parse(await ReadAsync("search_text", new
+    {
+      path = "search-batch.txt",
+      queries,
+      startAtPath = cursor["startAtPath"]!.GetValue<string>(),
+      startAtLine = cursor["startAtLine"]!.GetValue<int>()
+    }))!;
+    Assert.AreEqual(firstResults.Last()!["line"]!.GetValue<int>() + 1, second["results"]![0]!["line"]!.GetValue<int>());
+  }
+
+  [TestMethod]
+  [Timeout(90_000, CooperativeCancellation = true)]
   public async Task BatchRejectsWorkspaceEscapesAndExcessiveFileCounts()
   {
     await ConfigureContextAsync(32_768);
@@ -298,9 +350,7 @@ public sealed class FileReadPolicyEndToEndTests : ChatEndToEndTestBase<FileReadP
         RoleDefaults = settings.OllamaRuntime.RoleDefaults.ToDictionary(pair => pair.Key,
           pair => pair.Value with
           {
-            MinimumContextTokens = Math.Min(context, pair.Value.MinimumContextTokens),
-            MaximumContextTokens = context,
-            TargetContextTokens = context
+            ContextTokens = context
           })
       }
     });
@@ -318,7 +368,8 @@ public sealed class FileReadPolicyEndToEndTests : ChatEndToEndTestBase<FileReadP
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync(model);
     var before = _environment.FakeOllama.AllRequests.Count;
-    await SendMessageAsync($"chat workspace read request adaptive file read {(tool == "read_files" ? "batch" : tool == "list_files" ? "list" : "single")}\nREAD_ARGUMENTS:{JsonSerializer.Serialize(arguments)}");
+    var fixture = tool switch { "read_files" => "batch", "list_files" => "list", "search_text" => "search", _ => "single" };
+    await SendMessageAsync($"chat workspace read request adaptive file read {fixture}\nREAD_ARGUMENTS:{JsonSerializer.Serialize(arguments)}");
     var requests = _environment.FakeOllama.AllRequests.Skip(before).Where(request => request.Messages.Count > 0).ToArray();
     Assert.HasCount(2, requests, "One tool call and one final synthesis must suffice.");
     var message = requests.Last().Messages.Last(item => item.Role == "tool").Content;

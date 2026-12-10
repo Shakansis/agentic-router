@@ -92,6 +92,7 @@ var dataDirectory = string.IsNullOrWhiteSpace(
 builder.Services.AddHostPlatformServices(
   dataDirectory
 );
+builder.Services.AddSingleton(new StoryRecoveryStore(dataDirectory));
 var safeModeRequested = args.Any(
   argument => string.Equals(
     argument,
@@ -262,6 +263,7 @@ builder.Services.AddHttpClient(HarnessInferenceObserver.HttpClientName, client =
   .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
 builder.Services.AddSingleton<HarnessInferenceObserver>();
 builder.Services.AddSingleton<NativeHarnessAdapter>();
+builder.Services.AddSingleton<ActiveTurnSteering>();
 builder.Services.AddSingleton<IAgentHarness>(
   services => services.GetRequiredService<NativeHarnessAdapter>()
 );
@@ -473,6 +475,26 @@ builder.Services.AddSingleton<IOllamaRuntimeProfileService>(
 );
 builder.Services.AddSingleton<IModelRequestTracker, ModelRequestTracker>();
 builder.Services.AddSingleton<DirectModelResidency>();
+builder.Services.AddHttpClient(StrataRuntime.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(15))
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+builder.Services.AddHttpClient(StrataRuntime.InferenceHttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+builder.Services.AddSingleton(services => new StrataRuntime(services.GetRequiredService<ISettingsStore>(),
+  services.GetRequiredService<IHttpClientFactory>(), services.GetRequiredService<DirectModelResidency>(),
+  services.GetRequiredService<ILogger<StrataRuntime>>(), Path.Combine(dataDirectory, "strata-runtime")));
+builder.Services.AddHostedService(services => services.GetRequiredService<StrataRuntime>());
+builder.Services.AddHttpClient(SeppiaRuntime.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(3))
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+builder.Services.AddHttpClient(SeppiaRuntime.StartupHttpClientName, client => client.Timeout = TimeSpan.FromSeconds(3))
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+  .RemoveAllLoggers();
+builder.Services.AddHttpClient(SeppiaRuntime.InferenceHttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
+builder.Services.AddSingleton(services => new SeppiaRuntime(services.GetRequiredService<IHttpClientFactory>(),
+  services.GetRequiredService<DirectModelResidency>(), services.GetRequiredService<ILogger<SeppiaRuntime>>(),
+  Path.Combine(dataDirectory, "seppia-runtime", "profile.json"),
+  builder.Configuration.GetValue("AgenticRouter:Seppia:LoopbackPort", 38_003)));
+builder.Services.AddHostedService(services => services.GetRequiredService<SeppiaRuntime>());
 builder.Services.AddScoped<IRuntimeStatusService, RuntimeStatusService>();
 builder.Services.AddSingleton<LiveChatRuns>();
 builder.Services.AddScoped<ExecutionCompletionReportService>();
@@ -501,6 +523,24 @@ app.UseStaticFiles(new StaticFileOptions
   }
 });
 app.UseMiddleware<TraceContextMiddleware>();
+app.Use(async (context, next) =>
+{
+  try
+  {
+    await next(context);
+  }
+  catch (BadHttpRequestException exception) when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge
+    && !context.Response.HasStarted)
+  {
+    context.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+    await context.Response.WriteAsJsonAsync(new
+    {
+      code = "request-body-too-large",
+      message = "This request is too large. Reduce the attachments or text included in the request and try again.",
+      traceId = context.TraceIdentifier
+    }, context.RequestAborted);
+  }
+});
 app.UseMiddleware<SafeModeMiddleware>();
 app.UseMiddleware<BenchmarkExecutionScopeMiddleware>();
 app.UseAuthorization();
@@ -524,6 +564,8 @@ await app.Services
   .InitializeAsync(
     CancellationToken.None
   );
+// Recovery reads the installed model catalog before hosted services start.
+await app.Services.GetRequiredService<SeppiaRuntime>().InitializeAsync(CancellationToken.None);
 if (!safeModeState.Enabled)
 {
   await app.Services

@@ -259,6 +259,16 @@ app.MapPost("/session/{sessionId}/prompt_async", async (string sessionId, HttpCo
     await CompleteAsync(sessionId, isolatedReply, includeReadTool: false);
     return;
   }
+  if (text.Contains(InferenceFixture.SeppiaContextPrompt, StringComparison.Ordinal))
+  {
+    using var config = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(runtime!, "config", "opencode", "opencode.json")));
+    var endpoint = config.RootElement.GetProperty("provider").GetProperty("agentic-router-ollama")
+      .GetProperty("options").GetProperty("baseURL").GetString()!;
+    await InferenceFixture.VerifySeppiaContextAsync(endpoint, model, text, "chat/completions");
+    await CompleteAsync(sessionId, "Seppia inference reached OpenCode.", includeReadTool: false);
+    return;
+  }
+
   if (text.Contains("global output fixture", StringComparison.Ordinal))
   {
     var recovering = text.Contains("HOST_OUTPUT_LIMIT_RECOVERY_V1", StringComparison.Ordinal);
@@ -907,6 +917,16 @@ app.MapPost("/session/{sessionId}/prompt_async", async (string sessionId, HttpCo
           timeoutSeconds = 30
         }
       );
+      var recoveryProcess = await InvokeHostToolAsync(
+        "run_process",
+        new
+        {
+          executable = "dotnet",
+          arguments = new[] { "--version" },
+          workingDirectory = ".",
+          timeoutSeconds = 30
+        }
+      );
       var refresh = await InvokeHostToolAsync("list_files", new { path = ".", recursive = true });
       var processAfterRefresh = await InvokeHostToolAsync(
         "run_process",
@@ -927,6 +947,7 @@ app.MapPost("/session/{sessionId}/prompt_async", async (string sessionId, HttpCo
             processFiles,
             process,
             processWithoutRefresh,
+            recoveryProcess,
             refresh,
             processAfterRefresh
           })

@@ -491,6 +491,38 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
   }
 
   [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task SavingCorrectedOllamaUrlUnlocksComposerWithoutReload()
+  {
+    var baselineUrl = _environment.FakeOllama.BaseUrl;
+    var settings = await GetSettingsJsonAsync();
+    settings["ollamaUrl"] = _environment.FakeCloud.BaseUrl;
+    using var saved = await _environment.HttpClient.PutAsJsonAsync("api/settings", settings);
+    saved.EnsureSuccessStatusCode();
+
+    await Page.GotoAsync("/");
+    var composer = Page.Locator("#message-input");
+    await Expect(Page.Locator("#setup-onboarding")).ToContainTextAsync("HTTP 404");
+    await Expect(composer).ToBeDisabledAsync();
+    await Expect(Page.Locator("#composer-lock-reason")).ToHaveTextAsync(
+      "Ollama returned HTTP 404 for /api/version. Check the Ollama URL in Settings > General."
+    );
+
+    await Page.Locator("#open-settings").ClickAsync();
+    await Page.Locator("#ollama-url").FillAsync(baselineUrl);
+    await Page.Locator("#save-settings").ClickAsync();
+    await Expect(Page.Locator("#save-status")).ToHaveTextAsync("Saved");
+    await Page.Locator("#close-settings").ClickAsync();
+
+    await Expect(Page.Locator("#setup-onboarding")).ToBeHiddenAsync();
+    await Expect(composer).ToBeEditableAsync();
+    await Expect(Page.Locator("#composer-lock-reason")).ToBeHiddenAsync();
+    await Expect(Page.Locator("#model-selector option[value=\"alpha:latest\"]")).ToHaveCountAsync(1);
+    await composer.FillAsync("Ollama settings recovered.");
+    await Expect(composer).ToHaveTextAsync("Ollama settings recovered.");
+  }
+
+  [TestMethod]
   [DoNotParallelize]
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task LocalSetupReportsActiveResourcesAndPullsOnlyRecommendedModels()
@@ -1321,6 +1353,46 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ComposerShowsProviderContextLimitsWithoutAnOnlineOverride()
+  {
+    await ConnectFakeCloudAsync("groq", "gsk_context_096");
+    await ConnectFakeCloudAsync("cerebras", "csk_context_096");
+    await ConnectFakeCloudAsync("google-ai-studio", "AIza_context_096");
+    await ConnectFakeCloudAsync("openai", "sk_context_096");
+    await Page.GotoAsync("/");
+    var picker = Page.Locator("#model-selector");
+    var options = Page.Locator("#composer-options-toggle");
+    var slider = Page.Locator("#context-window-slider");
+    foreach (var (model, kind, label, tokens, formatted) in new[]
+    {
+      ("groq::openai/gpt-oss-120b", "model-window", "Context window", 131072, "131,072"),
+      ("cerebras::gpt-oss-120b", "model-window", "Context window", 65536, "65,536"),
+      ("google-ai-studio::gemini-test-flash", "input-limit", "Input token limit", 1048576, "1,048,576"),
+      ("alpha:latest", "model-window", "Context window", 65536, "65,536")
+    })
+    {
+      var response = await _environment.HttpClient.GetFromJsonAsync<JsonObject>(
+        $"api/capabilities/model?model={Uri.EscapeDataString(model)}");
+      var limit = response!["capabilities"]!["contextLimit"]!;
+      Assert.AreEqual(tokens, limit["tokens"]!.GetValue<int>(), model);
+      Assert.AreEqual(kind, limit["kind"]!.GetValue<string>(), model);
+      await picker.SelectOptionAsync(model);
+      await options.ClickAsync();
+      await Expect(Page.Locator("#context-window-label")).ToHaveTextAsync(label);
+      await Expect(Page.Locator("#context-window-value")).ToHaveTextAsync($"{formatted} tokens");
+      if (model == "alpha:latest") await Expect(slider).ToBeDisabledAsync();
+      else await Expect(slider).ToBeHiddenAsync();
+      await options.ClickAsync();
+    }
+    await picker.SelectOptionAsync("openai::gpt-6-sol");
+    await options.ClickAsync();
+    await Expect(slider).ToBeHiddenAsync();
+    await Expect(Page.Locator("#context-window-default")).ToContainTextAsync("Provider did not report a limit");
+    await Expect(Page.Locator("#context-window-value")).ToBeEmptyAsync();
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task ExternalChatAppearsDuringSearchAndPaymentFailureStopsProviderRetries()
   {
     var workspace = await ActiveWorkspaceIdAsync();
@@ -1747,9 +1819,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
     ).SelectOptionAsync(
       "qwen3-coder:30b"
     );
-    await Page.Locator(
-      "#harness-selector"
-    ).SelectOptionAsync(
+    await Page.SelectComposerOptionAsync("#harness-selector",
       harness
     );
     await Expect(
@@ -2848,7 +2918,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
       "#harness-selector option[value=\"auto-model-harness\"]"
     )).ToHaveAttributeAsync("disabled", "");
 
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
     await Expect(Page.Locator("#harness-selector")).ToHaveValueAsync("qwen-code");
     await Page.Locator("[data-mode=\"execute\"]").ClickAsync();
     await Expect(Page.Locator("#harness-selector")).ToHaveValueAsync("qwen-code");
@@ -2892,7 +2962,7 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
 
     await Page.SetViewportSizeAsync(420, 720);
     await Page.Locator("#context-usage-summary").ClickAsync();
-    var popover = Page.Locator(".context-usage-popover");
+    var popover = Page.GetByRole(AriaRole.Region, new() { Name = "Context usage details", Exact = true });
     await Expect(popover).ToBeVisibleAsync();
     await Expect(popover.Locator("h3")).ToHaveTextAsync(
       ["Summary", "Current message details", "Limits & reserves"]
@@ -3544,6 +3614,95 @@ public sealed class ProviderAndUiEndToEndTests : ChatEndToEndTestBase<ProviderAn
     ).ToHaveCountAsync(
       0
     );
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task UsageCostsDistinguishUnpricedCloudCallsFromKnownSubtotals()
+  {
+    await ConnectFakeCloudAsync("groq", "gsk_usage_cost_test");
+    await PostChatStreamAsync("Reply briefly.", "groq::vision-test");
+    var ledger = Directory.GetFiles(Path.Combine(_environment.DataDirectory, "usage"), "*.jsonl").Single();
+    var unpriced = (await File.ReadAllLinesAsync(ledger))
+      .Select(line => JsonNode.Parse(line)!.AsObject())
+      .Single(item => item["modelId"]?.GetValue<string>() == "vision-test");
+    Assert.IsTrue(unpriced.ContainsKey("estimatedActualCost"));
+    Assert.IsNull(unpriced["estimatedActualCost"]);
+
+    // Replay an older release's persisted zero alongside a newly recorded unknown cost.
+    unpriced["eventId"] = Guid.NewGuid().ToString("N");
+    unpriced["estimatedActualCost"] = 0m;
+    await File.AppendAllTextAsync(ledger, unpriced.ToJsonString() + "\n");
+    await PostChatStreamAsync("Reply briefly.", "groq::openai/gpt-oss-120b");
+    const string summary = "api/usage/summary?window=rolling-hour&providerId=groq";
+    var priced = await _environment.HttpClient.GetFromJsonAsync<JsonObject>(summary + "&modelId=openai%2Fgpt-oss-120b");
+    var subtotal = priced!["estimatedActualCost"]!.GetValue<decimal>();
+    Assert.IsGreaterThan(0m, subtotal);
+    foreach (var query in new[] { summary, summary + "&recalculate=true" })
+    {
+      var mixed = await _environment.HttpClient.GetFromJsonAsync<JsonObject>(query);
+      Assert.IsNull(mixed!["estimatedActualCost"]);
+      Assert.AreEqual(subtotal, mixed["knownCostSubtotal"]!.GetValue<decimal>());
+      Assert.AreEqual(2, mixed["unpricedRequests"]!.GetValue<int>());
+      var model = mixed["topModels"]!.AsArray().Single(item => item!["key"]!.GetValue<string>().EndsWith("vision-test", StringComparison.Ordinal));
+      Assert.IsNull(model!["estimatedActualCost"]);
+      Assert.AreEqual(2, model["unpricedRequests"]!.GetValue<int>());
+    }
+
+    await Page.GotoAsync("/");
+    await OpenSettingsAsync();
+    await Page.Locator("[data-settings-target='harnesses']").ClickAsync();
+    await Expect(Page.Locator("#settings-usage-details")).ToContainTextAsync("known subtotal (2 unpriced requests)");
+    await Page.Locator("[data-settings-target='providers']").ClickAsync();
+    await Page.Locator("#cloud-usage-card").ClickAsync();
+    await Expect(Page.Locator(".cloud-usage-metrics")).ToContainTextAsync("known subtotal (2 unpriced requests)");
+    await Expect(Page.Locator(".cloud-usage-model").Filter(new() { HasText = "vision-test" }))
+      .ToContainTextAsync("Unavailable (2 unpriced requests)");
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task CloudDashboardUsesWholeWindowAndExpiresRateLimitEvidence()
+  {
+    await ConnectFakeCloudAsync("groq", "gsk_window_test");
+    await PostChatStreamAsync("Reply briefly.", "groq::vision-test");
+    var ledger = Directory.GetFiles(Path.Combine(_environment.DataDirectory, "usage"), "*.jsonl").Single();
+    var row = File.ReadLines(ledger).Select(line => JsonNode.Parse(line)!.AsObject())
+      .Single(entry => (string?)entry["modelId"] == "vision-test");
+    var now = DateTimeOffset.UtcNow;
+    row["timestampUtc"] = now.AddMinutes(-10);
+    row["rateLimit"] = new JsonObject
+    {
+      ["tokenLimit"] = 6000,
+      ["tokenRemaining"] = 0,
+      ["tokenResetAt"] = now.AddMinutes(-5),
+      ["source"] = "provider-headers",
+      ["observedAt"] = now.AddMinutes(-10)
+    };
+    await using (var writer = new StreamWriter(ledger, append: false))
+    {
+      for (var i = 0; i < 5001; i++)
+      {
+        row["eventId"] = Guid.NewGuid().ToString("N");
+        await writer.WriteLineAsync(row.ToJsonString());
+      }
+    }
+    var dashboard = await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/usage/cloud-dashboard");
+    var provider = dashboard!["providers"]!.AsArray().Single(item => (string?)item!["providerId"] == "groq")!;
+    var model = provider["models"]!.AsArray().Single(item => (string?)item!["modelId"] == "vision-test")!;
+    Assert.AreEqual(5001L, provider["requests"]!.GetValue<long>());
+    Assert.AreEqual(5001L, model["requests"]!.GetValue<long>());
+    Assert.AreEqual(5001L, model["unpricedRequests"]!.GetValue<long>());
+    Assert.AreEqual(provider["totalTokens"]!.GetValue<long>(), model["totalTokens"]!.GetValue<long>());
+    Assert.IsNull(provider["percentage"]);
+    Assert.IsNull(provider["alertThreshold"]);
+    Assert.AreEqual("unavailable", (string?)provider["accuracy"]);
+    await Page.GotoAsync("/");
+    await OpenSettingsAsync();
+    await Page.Locator("[data-settings-target='providers']").ClickAsync();
+    await Page.Locator("#cloud-usage-card").ClickAsync();
+    await Expect(Page.Locator(".cloud-usage-model").Filter(new() { HasText = "vision-test" }))
+      .ToContainTextAsync("5,001 unpriced requests");
   }
 
   [TestMethod]
@@ -4579,7 +4738,7 @@ baselineTotal!.Value
         ".app-version"
       )
     ).ToHaveTextAsync(
-      "v0.19.0_alpha"
+      "v0.20.0_alpha"
     );
     await Expect(
       Page.Locator(
@@ -4716,6 +4875,7 @@ baselineTotal!.Value
       RedirectStandardError = true
     };
     processStartInfo.Environment["AgenticRouter__DataDirectory"] = dataDirectory;
+    processStartInfo.Environment["LOCALAPPDATA"] = Path.Combine(dataDirectory, "local-app-data");
 
     using var process = new Process
     {
@@ -5736,7 +5896,14 @@ baselineTotal!.Value
   {
     await Page.GotoAsync("/");
     Assert.IsTrue(await Page.EvaluateAsync<bool>(
-      "() => { const versions = ['i18n.js', 'app.js'].map(name => [...document.scripts].find(script => new URL(script.src).pathname.endsWith('/' + name))?.src.split('?v=')[1]); return versions.every(Boolean) && versions[0] === versions[1]; }"
+      """
+      () => {
+        const scripts = [...document.scripts].filter(script => script.src).map(script => new URL(script.src));
+        const versions = ['i18n.js', 'app.js'].map(name =>
+          scripts.find(url => url.pathname.endsWith('/' + name))?.searchParams.get('v'));
+        return versions.every(Boolean) && versions[0] === versions[1];
+      }
+      """
     ));
     await Page.EvaluateAsync(
       """

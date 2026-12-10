@@ -14,7 +14,7 @@ public sealed class ModelLibraryEndToEndTests : ChatEndToEndTestBase<ModelLibrar
     await Page.GotoAsync("/");
     await OpenSettingsAsync();
     await Page.Locator("[data-settings-target='models-routing']").ClickAsync();
-    await Page.Locator(".model-organization-panel").First.Locator("summary").ClickAsync();
+    await Page.Locator("#settings-models details:has(#model-organization-list) > summary").ClickAsync();
   }
 
   private async Task ConfigureCliAsync()
@@ -205,7 +205,7 @@ public sealed class ModelLibraryEndToEndTests : ChatEndToEndTestBase<ModelLibrar
     {
       await Page.SetViewportSizeAsync(width, 1000);
       await Page.Locator(".model-library-install").ScrollIntoViewIfNeededAsync();
-      Assert.IsTrue(await Page.Locator(".model-organization-panel").First.EvaluateAsync<bool>("el => el.scrollWidth <= el.clientWidth + 1"), $"Panel overflow at {width}");
+      Assert.IsTrue(await Page.Locator("#settings-models details:has(#model-organization-list)").EvaluateAsync<bool>("el => el.scrollWidth <= el.clientWidth + 1"), $"Panel overflow at {width}");
       foreach (var input in new[] { "#model-install-name", "#model-filter-search", "#model-filter-location", "[data-model-alias]", "[data-model-note]" })
       {
         var box = await Page.Locator(input).BoundingBoxAsync();

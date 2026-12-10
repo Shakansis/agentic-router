@@ -36,7 +36,7 @@ function initializeToolWorkspace() {
   const reading = document.createElement("div");
   reading.className = "story-reading-area";
   for (const selector of [".story-document-toolbar", "#story-document", "#story-preview", "#story-highlights", ".story-draft-status"]) reading.append(editor.querySelector(selector));
-  for (const selector of [".story-file-toolbar", ".story-workspace-source", "#story-file-save-status", "#story-import-confirmation", ".story-editor-actions", "#story-repetition-panel"]) sidebar.append(editor.querySelector(selector));
+  for (const selector of [".story-file-toolbar", ".story-workspace-source", "#story-file-save-status", "#story-import-confirmation", ".story-editor-actions", "#story-context-review", "#story-repetition-panel"]) sidebar.append(editor.querySelector(selector));
   const output = document.createElement("section");
   output.id = "story-tool-output";
   output.className = "story-tool-output";
@@ -219,6 +219,7 @@ async function receiveToolWindowEvent(event, historical) {
     setStoryProposalEditing(false);
     renderStoryChanges();
     updateStoryProposalControls();
+    scheduleStoryRecovery();
     storyStatus("Proposal ready. Review it before applying; the draft has not changed.");
     // Do not interrupt the shared composer with a modal during generation.
   }

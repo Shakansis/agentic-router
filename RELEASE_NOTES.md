@@ -1,3 +1,26 @@
+# Agentic Router v0.20.0 alpha
+
+The Storytelling Editor recovers drafts and review decisions in the same tab
+after a reload or Host restart. It can review spelling and contextual repetition
+before you decide which changes to apply.
+
+Strata Terminal profiles support local Chat and Native Execute. A configured
+Seppia profile supports Native and the external harnesses through the Host
+inference bridge. The composer shows reported model context limits and lets
+you select the context window for Seppia. Runtime integrations use separately
+installed engines and models. [Local runtime configuration](docs/model-gpu-residency.md)
+
+Auto Model × Harness reports whether it used rankings for the selected model,
+rankings from other models, or the Native default. Benchmark Lab retains each
+repetition and shows structured recommendations. Hybrid supervision can show
+separate worker and supervisor harnesses. [Hybrid supervision](docs/cloud-harnesses-and-hybrid-supervision.md)
+
+Usage reports identify requests whose price is unavailable, and show the
+subtotal covered by known prices. [Provider and usage configuration](README.md#token-usage-and-equivalent-cost)
+
+See the [release validation record](docs/validation/release-0.20.0-alpha.md)
+for test results and portable package checksums.
+
 # Agentic Router v0.19.0 alpha
 
 Agentic Router can search and read sources while the Agent Browser panel is closed. Open the panel to follow the same page, or let the specialist present it with `show`. The Host can independently verify expected page text or a URL when the specialist calls `verify`. The live view supports WebSockets over HTTP/1.1 and HTTP/2.

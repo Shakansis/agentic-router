@@ -78,17 +78,17 @@ public sealed class SettingsValidationEndToEndTests : ChatEndToEndTestBase<Setti
     await OpenSettingsAsync();
     var before = await _environment.HttpClient.GetStringAsync("api/settings");
     await Page.Locator("[data-settings-target=ollama-context]").ClickAsync();
-    await Page.Locator("#runtime-role-primary-targetContextTokens").FillAsync("65536");
-    await Page.Locator("#runtime-role-primary-maximumContextTokens").FillAsync("32768");
+    await Page.Locator("#runtime-role-primary-contextTokens").FillAsync("32768");
+    await Page.Locator("#runtime-role-primary-outputTokenLimit").FillAsync("32768");
     await Page.Locator("#save-settings").ClickAsync();
     var link = Page.Locator("[data-settings-error-field^='ollamaRuntime.roleDefaults.primary']").First;
     await Expect(link).ToBeVisibleAsync();
     await Page.Locator("[data-settings-target=general]").ClickAsync();
     await link.ClickAsync();
     await Expect(Page.Locator("#settings-dialog")).ToHaveAttributeAsync("data-section", "ollama-context");
-    await Expect(Page.Locator("#runtime-role-primary-targetContextTokens")).ToHaveAttributeAsync("aria-invalid", "true");
-    await Expect(Page.Locator("#runtime-role-primary-targetContextTokens")).ToBeFocusedAsync();
-    await Expect(Page.Locator("#runtime-role-primary-targetContextTokens")).ToBeInViewportAsync();
+    await Expect(Page.Locator("#runtime-role-primary-outputTokenLimit")).ToHaveAttributeAsync("aria-invalid", "true");
+    await Expect(Page.Locator("#runtime-role-primary-outputTokenLimit")).ToBeFocusedAsync();
+    await Expect(Page.Locator("#runtime-role-primary-outputTokenLimit")).ToBeInViewportAsync();
     Assert.AreEqual(before, await _environment.HttpClient.GetStringAsync("api/settings"));
     var output = Path.Combine(_environment.RepositoryRoot, ".artifacts", "settings-validation");
     Directory.CreateDirectory(output);
@@ -231,7 +231,7 @@ public sealed class SettingsValidationEndToEndTests : ChatEndToEndTestBase<Setti
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task IndexedOverrideErrorFocusesItsContextInputInsideClosedDetails()
+  public async Task IndexedOverrideErrorFocusesItsOutputInputInsideClosedDetails()
   {
     await Page.GotoAsync("/");
     await OpenSettingsAsync();
@@ -240,19 +240,19 @@ public sealed class SettingsValidationEndToEndTests : ChatEndToEndTestBase<Setti
     await Page.Locator("#runtime-override-model").SelectOptionAsync("alpha:latest");
     await Page.Locator("#runtime-override-role").SelectOptionAsync("primary");
     await Expect(Page.Locator("#runtime-override-source")).ToContainTextAsync("role defaults");
-    await Page.Locator("#runtime-override-target").FillAsync("65536");
-    await Page.Locator("#runtime-override-maximum").FillAsync("32768");
+    await Page.Locator("#runtime-override-context").FillAsync("32768");
+    await Page.Locator("#runtime-override-output").FillAsync("32768");
     await Page.Locator("#save-runtime-override").ClickAsync();
     await Expect(Page.Locator("#runtime-override-source")).ToContainTextAsync("Model-specific context override");
     await Page.Locator("#save-settings").ClickAsync();
-    var link = Page.Locator("[data-settings-error-field='ollamaRuntime.modelOverrides.0.overrides.primary']");
+    var link = Page.Locator("[data-settings-error-field='ollamaRuntime.modelOverrides.0.overrides.primary.outputTokenLimit']");
     await Expect(link).ToBeVisibleAsync();
     await Page.Locator("#runtime-override-model").EvaluateAsync("element => element.closest('details').open = false");
     await Page.Locator("[data-settings-target=general]").ClickAsync();
     await link.ClickAsync();
-    await Expect(Page.Locator("#runtime-override-target")).ToBeFocusedAsync();
-    await Expect(Page.Locator("#runtime-override-target")).ToHaveValueAsync("65536");
-    await Expect(Page.Locator("#runtime-override-target")).ToHaveAttributeAsync("aria-invalid", "true");
-    await Expect(Page.Locator("#runtime-override-target")).ToBeInViewportAsync();
+    await Expect(Page.Locator("#runtime-override-output")).ToBeFocusedAsync();
+    await Expect(Page.Locator("#runtime-override-output")).ToHaveValueAsync("32768");
+    await Expect(Page.Locator("#runtime-override-output")).ToHaveAttributeAsync("aria-invalid", "true");
+    await Expect(Page.Locator("#runtime-override-output")).ToBeInViewportAsync();
   }
 }

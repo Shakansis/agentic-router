@@ -46,8 +46,8 @@ public sealed class RealNativeMultiToolBenchmarkEndToEndTests : PageTest
         await Page.Locator("#model-selector").SelectOptionAsync(model);
         await Page.Locator("[data-mode=execute]").ClickAsync();
         await Page.Locator("#approval-policy").SelectOptionAsync("auto");
-        await Page.Locator("#harness-selector").SelectOptionAsync("native");
-        await Page.Locator("#thinking-selector").SelectOptionAsync(thinking);
+        await Page.SelectComposerOptionAsync("#harness-selector", "native");
+        await Page.SelectComposerOptionAsync("#thinking-selector", thinking);
         await Page.Locator("#send-strategy-toggle").ClickAsync();
         await Page.Locator("#send-strategy-menu [data-send-strategy=direct]").ClickAsync();
         // Consume a clone while the UI streams. Chromium can evict a long SSE

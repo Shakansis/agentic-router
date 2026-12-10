@@ -97,6 +97,32 @@ public sealed class DurableSupervisionEndToEndTests
 
   [TestMethod]
   [DoNotParallelize]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task LongSupervisionObjectiveReachesTheModelIntactAfterRestart()
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    _ = await EnableHistoryAsync();
+    var objective = "Build the complete local application in bounded steps.\n"
+      + string.Concat(Enumerable.Range(1, 400).Select(index => $"Requirement {index}: preserve the existing application behavior.\n"))
+      + "FINAL REQUIRED CONSTRAINT: keep the existing configuration.";
+    Assert.IsGreaterThan(16_384, objective.Length);
+
+    var prepared = await PrepareAsync("auto-safe", objective: objective);
+    var runId = prepared["runId"]!.GetValue<string>();
+    await _environment.RestartApplicationAsync();
+
+    var completed = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(30));
+    Assert.AreEqual("completed", completed["state"]!.GetValue<string>(), completed.ToJsonString());
+    Assert.AreEqual(objective, completed["objective"]!.GetValue<string>());
+    Assert.IsTrue(_environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+      .Any(message => message.Content.Contains(objective, StringComparison.Ordinal)),
+      "The supervisor must receive the original objective after the checkpoint is restored.");
+    await DiscardAsync(runId);
+  }
+
+  [TestMethod]
+  [DoNotParallelize]
   [Timeout(30_000, CooperativeCancellation = true)]
   public async Task OversizedRequiredSupervisionConstraintsFailWithoutInference()
   {
@@ -858,7 +884,7 @@ public sealed class DurableSupervisionEndToEndTests
         new() { Name = "Execute", Exact = true }
       ).ClickAsync();
       await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
-      await Page.Locator("#harness-selector").SelectOptionAsync("native");
+      await Page.SelectComposerOptionAsync("#harness-selector", "native");
       await Page.Locator("#send-strategy-toggle").ClickAsync();
       await Page.Locator(
         "#send-strategy-menu [data-send-strategy=\"autonomous\"]"
@@ -951,10 +977,11 @@ public sealed class DurableSupervisionEndToEndTests
       await Expect(plan).ToBeVisibleAsync(
         new() { Timeout = 25_000 }
       );
-      await Expect(plan.Locator(".execution-plan-title")).ToContainTextAsync(
+      await Expect(plan.Locator(".execution-plan-title")).ToHaveTextAsync(
         "Plan"
       );
       await Expect(plan.Locator(".plan-step")).ToHaveCountAsync(1);
+      await Expect(plan.Locator(".execution-plan-step-count")).ToContainTextAsync("/1 items");
       var planStepTitle = plan.Locator(".plan-step > span").Nth(1);
       await Expect(planStepTitle).ToHaveTextAsync(
         "Claude Code-3 (Jogo da Velha) · criar o jogo em hello.txt com o conteúdo…"
@@ -970,6 +997,12 @@ public sealed class DurableSupervisionEndToEndTests
       );
       await plan.Locator("summary").ClickAsync();
       await Expect(plan).ToHaveAttributeAsync("open", string.Empty);
+      await Expect(plan.Locator(".plan-item-steps li")).ToHaveTextAsync([
+        "Inspecionar o conteúdo existente de hello.txt",
+        "Identificar a diferença em relação ao texto solicitado",
+        "Aplicar apenas a alteração faltante",
+        "Reler hello.txt e conferir o texto exato"
+      ]);
       Assert.AreEqual(
         "auto",
         await plan.Locator(".execution-plan-body").EvaluateAsync<string>(
@@ -1008,6 +1041,19 @@ public sealed class DurableSupervisionEndToEndTests
           new() { HasText = "hello.txt" }
         ).First
       ).ToBeVisibleAsync();
+      var workerCommentary = assistant.Locator(".supervision-update[data-supervision-event='supervision.turn-commentary']")
+        .Filter(new() { HasText = "Worker:" }).First;
+      await Expect(workerCommentary).ToBeVisibleAsync();
+      await Expect(workerCommentary.Locator("time")).ToHaveAttributeAsync("datetime",
+        new System.Text.RegularExpressions.Regex(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"));
+      Assert.IsTrue(await assistant.Locator(".assistant-work").EvaluateAsync<bool>("""
+        work => {
+          const thinking = [...work.querySelectorAll("[data-author-role=worker]")].find(node =>
+            node.textContent.includes("Reasoning segment 30"));
+          const tool = work.querySelector(".work-action[data-state=completed] .work-action-file");
+          return Boolean(thinking && tool && (thinking.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING));
+        }
+        """), "The Worker thinking must precede the tool call it led to.");
       await Expect(assistant.Locator(".assistant-response")).ToContainTextAsync(
         "Completed and verified from current Host evidence",
         new() { Timeout = 25_000 }
@@ -1024,6 +1070,9 @@ public sealed class DurableSupervisionEndToEndTests
           StringComparison.Ordinal
         ))
       ));
+      Assert.IsTrue(_environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+        .Any(message => message.Content.StartsWith("SUPERVISION_WORKER_V1", StringComparison.Ordinal)
+          && message.Content.Contains("Planned approach:\nInspecionar o conteúdo existente de hello.txt", StringComparison.Ordinal)));
     }
     finally
     {
@@ -1073,7 +1122,7 @@ public sealed class DurableSupervisionEndToEndTests
       new() { Name = "Execute", Exact = true }
     ).ClickAsync();
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Page.Locator("#send-strategy-toggle").ClickAsync();
     await Page.Locator(
       "#send-strategy-menu [data-send-strategy=\"autonomous\"]"
@@ -1802,6 +1851,7 @@ public sealed class DurableSupervisionEndToEndTests
     Assert.IsEmpty(events.Where(item =>
       item["type"]!.GetValue<string>() == "supervision.deterministic-completion"
     ));
+    Assert.AreEqual("supervisor", (string?)run["runtime"]?["finalAnswerRole"]);
   }
 
   [TestMethod]
@@ -1891,6 +1941,76 @@ public sealed class DurableSupervisionEndToEndTests
       "hello world today",
       await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "hello.txt"))
     );
+  }
+
+  [TestMethod]
+  [DataRow("automatic")]
+  [DataRow("continue")]
+  [DataRow("stop")]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task SupervisedStaleReplaceRecoversWithConfirmedEdits(string choice)
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await Page.SelectComposerOptionAsync("#harness-selector", "native");
+    await Page.Locator("#send-strategy-toggle").ClickAsync();
+    await Page.Locator("#send-strategy-menu [data-send-strategy=supervised]").ClickAsync();
+    var stream = Page.WaitForResponseAsync(response => response.Request.Method == "POST"
+      && response.Url.EndsWith("/api/chat/stream", StringComparison.Ordinal));
+    var objective = "stale replace supervised fixture";
+    if (choice != "automatic") objective += " choose status";
+    await StartMessageAsync(objective);
+    var path = Path.Combine(_environment.WorkspaceDirectory, "hello.txt");
+
+    if (choice != "automatic")
+    {
+      var panel = Page.Locator(".recovery-decision");
+      await Expect(panel).ToContainTextAsync("Should the status be set to done now?", new() { Timeout = 25_000 });
+      await Expect(Page.Locator("#messages").GetByText("Awaiting user", new() { Exact = true })).ToBeVisibleAsync();
+      Assert.AreEqual("confirmed first edit; status=pending", await File.ReadAllTextAsync(path));
+      await Expect(panel.GetByRole(AriaRole.Button, new() { Name = "Continue with this approach" })).ToBeEnabledAsync();
+      var decision = await Page.RunAndWaitForResponseAsync(() => panel.GetByRole(AriaRole.Button, new()
+      {
+        Name = choice == "stop" ? "Stop and keep changes" : "Continue with this approach"
+      }).ClickAsync(), response => response.Request.Method == "POST" && response.Url.Contains("/api/recovery/", StringComparison.Ordinal));
+      Assert.AreEqual(200, decision.Status, await decision.TextAsync());
+    }
+
+    var events = ParseSseEvents(await (await stream).TextAsync());
+    var types = events.Select(item => (string?)item["type"]).ToArray();
+    CollectionAssert.Contains(types, "action.semantic-repair-requested");
+    CollectionAssert.Contains(types, choice == "automatic"
+      ? "action.deterministic-repeat-suppressed" : "agent.coordination-path-change-required");
+    CollectionAssert.Contains(types, "supervision.worker-recovery-started");
+    var wait = events.SingleOrDefault(item => (string?)item["type"] == "action.recovery-decision-required");
+    if (choice == "automatic")
+      Assert.IsNull(wait, "A stale replace with a known recovery should not require user input.");
+    else
+      Assert.AreEqual("awaiting-user", (string?)wait?["supervisionProgress"]?["state"]);
+    var advisorPrompt = _environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+      .First(message => message.Content.StartsWith("SUPERVISION_WORKER_RECOVERY_DECISION_V1", StringComparison.Ordinal)).Content;
+    StringAssert.Contains(advisorPrompt, "The requested text was not found");
+    StringAssert.Contains(advisorPrompt, "confirmed first edit; status=pending");
+
+    if (choice == "stop")
+    {
+      CollectionAssert.Contains(types, "action.recovery-stopped");
+      Assert.IsTrue(events.Any(item => (string?)item["supervisionProgress"]?["state"] == "partial"));
+      Assert.AreEqual("confirmed first edit; status=pending", await File.ReadAllTextAsync(path));
+      Assert.IsFalse(events.Any(item => (string?)item["type"] == "supervision.retry-started"));
+    }
+    else
+    {
+      Assert.AreEqual("confirmed first edit; status=done", await File.ReadAllTextAsync(path));
+      Assert.IsTrue(events.Any(item => (string?)item["supervisionProgress"]?["state"] == "completed"));
+      var retryPrompt = _environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+        .First(message => message.Content.StartsWith("SUPERVISION_CORRECTION_V1", StringComparison.Ordinal)).Content;
+      StringAssert.Contains(retryPrompt, "Set status to done using the current file and preserve the first edit.");
+      StringAssert.Contains(retryPrompt, "Verified effects: hello.txt");
+    }
   }
 
   [TestMethod]
@@ -2064,6 +2184,12 @@ public sealed class DurableSupervisionEndToEndTests
       )
     );
 
+    var correction = _environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+      .First(message => message.Content.Contains("SUPERVISION_CORRECTION_V1", StringComparison.Ordinal)).Content;
+    StringAssert.Contains(correction, "Example expected line: hello world today.");
+    StringAssert.Contains(correction, "Verify by reading the resulting line.");
+    StringAssert.Contains(correction, "Current Host evidence revision 1, relevant paths: hello.txt.");
+
     var supervisorRequests = _environment.FakeOllama.Requests.Where(
       request => request.Messages.Any(message =>
         message.Content.Contains("SUPERVISION_", StringComparison.Ordinal)
@@ -2199,6 +2325,10 @@ public sealed class DurableSupervisionEndToEndTests
     var runId = activeRun["runId"]!.GetValue<string>();
     var conversationSessionId = activeRun["conversationSessionId"]!.GetValue<string>();
     var revisionBeforeReload = activeRun["revision"]!.GetValue<long>();
+    var workerStarted = Page.Locator(".supervision-update[data-supervision-event='supervision.worker-started'] time").First;
+    await Expect(workerStarted).ToBeVisibleAsync();
+    var workerStartedAt = await workerStarted.GetAttributeAsync("datetime");
+    await Expect(Page.Locator(".execution-plan-title").Last).ToHaveTextAsync("Work queue");
 
     await Page.ReloadAsync();
     var afterReload = await GetRunAsync(runId);
@@ -2223,14 +2353,26 @@ public sealed class DurableSupervisionEndToEndTests
     var inferenceBySession = completed["runtime"]!["inferenceMetricsBySession"]!.AsObject();
     Assert.IsGreaterThanOrEqualTo(3, inferenceBySession.Count,
       "Decomposition, worker and verification inference must all contribute.");
-    var outputTokens = inferenceBySession.Sum(item => item.Value!["outputTokens"]!.GetValue<long>());
-    var generationMilliseconds = inferenceBySession.Sum(item => item.Value!["generationMilliseconds"]!.GetValue<double>());
-    var expectedThroughput = (outputTokens * 1000d / generationMilliseconds)
-      .ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
-    await Expect(Page.Locator(".execution-session-footer [data-metric=tokens]").Last)
-      .ToContainTextAsync(outputTokens.ToString(System.Globalization.CultureInfo.InvariantCulture));
-    await Expect(Page.Locator(".execution-session-footer [data-metric=throughput]").Last)
-      .ToContainTextAsync(expectedThroughput);
+    var roleBySession = completed["runtime"]!["inferenceRoleBySession"]!.AsObject();
+    CollectionAssert.AreEquivalent(inferenceBySession.Select(item => item.Key).ToArray(),
+      roleBySession.Select(item => item.Key).ToArray());
+    var footer = Page.Locator(".execution-session-footer").Last;
+    await Expect(footer.Locator("[data-metric-role]")).ToHaveCountAsync(2);
+    foreach (var role in new[] { "supervisor", "worker" })
+    {
+      var sessionsForRole = inferenceBySession.Where(item => (string?)roleBySession[item.Key] == role).ToArray();
+      Assert.IsNotEmpty(sessionsForRole);
+      var outputTokens = sessionsForRole.Sum(item => item.Value!["outputTokens"]!.GetValue<long>());
+      var generationMilliseconds = sessionsForRole.Sum(item => item.Value!["generationMilliseconds"]!.GetValue<double>());
+      var expectedThroughput = (outputTokens * 1000d / generationMilliseconds)
+        .ToString("F2", System.Globalization.CultureInfo.InvariantCulture);
+      var roleMetrics = footer.Locator($"[data-metric-role={role}]");
+      await Expect(roleMetrics.Locator("[data-metric=tokens] strong")).ToHaveTextAsync(
+        outputTokens.ToString("N0", System.Globalization.CultureInfo.InvariantCulture));
+      await Expect(roleMetrics.Locator("[data-metric=throughput] strong")).ToContainTextAsync(expectedThroughput);
+    }
+    await Expect(footer.Locator("[data-metric=tokens]")).ToHaveCountAsync(2);
+    await Expect(Page.Locator(".assistant-response-author").Last).ToHaveTextAsync("Host");
     using var sessionsResponse = await _environment.HttpClient.GetAsync("api/sessions");
     sessionsResponse.EnsureSuccessStatusCode();
     var sessions = JsonNode.Parse(
@@ -2266,6 +2408,14 @@ public sealed class DurableSupervisionEndToEndTests
     );
     await Expect(Page.Locator("#conversation-persistence")).ToContainTextAsync("Saved locally");
     await Expect(Page.Locator("#supervision-recovery")).ToBeHiddenAsync();
+    await Expect(Page.Locator(".assistant-reasoning[data-author-role=supervisor] > summary").First)
+      .ToHaveAttributeAsync("aria-label", "Supervisor reasoning");
+    await Expect(Page.Locator(".assistant-reasoning[data-author-role=worker] > summary").First)
+      .ToHaveAttributeAsync("aria-label", "Worker reasoning");
+    await Expect(Page.Locator(".supervision-update[data-supervision-event='supervision.worker-started'] time").First)
+      .ToHaveAttributeAsync("datetime", workerStartedAt!);
+    await Expect(Page.Locator(".assistant-response-author").Last).ToHaveTextAsync("Host");
+    await Expect(Page.Locator(".execution-session-footer").Last.Locator("[data-metric-role]")).ToHaveCountAsync(2);
     using var completedRunsResponse = await _environment.HttpClient.GetAsync(
       "api/supervision/runs"
     );
@@ -2402,24 +2552,27 @@ public sealed class DurableSupervisionEndToEndTests
   }
 
   [TestMethod]
+  [DataRow("autonomous")]
+  [DataRow("supervised")]
   [DoNotParallelize]
   [Timeout(90_000, CooperativeCancellation = true)]
-  public async Task ExplicitCancelTerminatesAutonomousCheckpointBeforeEditedPromptRestarts()
+  public async Task ExplicitCancelAllowsRollbackAndResendInBothSupervisedStrategies(string strategy)
   {
     _environment.FakeOllama.Reset();
     ResetSupervisionFixture();
     var workspaceId = await EnableHistoryAsync();
     await Page.GotoAsync("/");
+    const string retainedPrompt = "Keep this earlier chat turn visible";
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SendMessageAsync(retainedPrompt);
     await Page.GetByRole(
       AriaRole.Button,
       new() { Name = "Execute", Exact = true }
     ).ClickAsync();
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
-    await Page.Locator("#harness-selector").SelectOptionAsync("native");
+    await Page.SelectComposerOptionAsync("#harness-selector", "native");
     await Page.Locator("#send-strategy-toggle").ClickAsync();
-    await Page.Locator(
-      "#send-strategy-menu [data-send-strategy=\"autonomous\"]"
-    ).ClickAsync();
+    await Page.Locator($"#send-strategy-menu [data-send-strategy='{strategy}']").ClickAsync();
     const string prompt = "supervision restart boundary";
     await StartMessageAsync(prompt);
 
@@ -2435,7 +2588,7 @@ public sealed class DurableSupervisionEndToEndTests
         await response.Content.ReadAsStringAsync()
       )!["runs"]!.AsArray().Select(item => item!.AsObject()).Where(run =>
         run["objective"]!.GetValue<string>() == prompt
-        && run["executionStrategy"]!.GetValue<string>() == "autonomous"
+        && run["executionStrategy"]!.GetValue<string>() == strategy
         && !run["terminal"]!.GetValue<bool>()
       ).OrderByDescending(run => run["createdAt"]!.GetValue<DateTimeOffset>())
         .FirstOrDefault();
@@ -2470,10 +2623,21 @@ public sealed class DurableSupervisionEndToEndTests
       Assert.IsFalse(persisted["interrupted"]!.GetValue<bool>());
     }
 
-    await Page.Locator(".message.user").First.GetByRole(
+    var rewindResponse = Page.WaitForResponseAsync(response => response.Request.Method == "POST"
+      && response.Url.Contains("/api/history-files/rewind/", StringComparison.Ordinal));
+    await Page.Locator(".message.user").Last.GetByRole(
       AriaRole.Button,
       new() { Name = "Rollback", Exact = true }
     ).ClickAsync();
+    var rewind = await rewindResponse;
+    Assert.AreEqual(200, rewind.Status);
+    var rewindResult = JsonNode.Parse(await rewind.TextAsync())!;
+    Assert.AreEqual("completed", (string?)rewindResult["progress"]?["state"]);
+    Assert.IsNull(rewindResult["session"]);
+    Assert.AreEqual(2, (int?)rewindResult["persistedMessageCount"]);
+    await Expect(Page.Locator(".host-file-operation")).ToContainTextAsync("Rollback complete");
+    await Expect(Page.Locator(".message.user")).ToHaveCountAsync(1);
+    await Expect(Page.Locator(".message.user")).ToContainTextAsync(retainedPrompt);
     await Expect(Page.Locator("#message-input")).ToHaveJSPropertyAsync("value", prompt);
     await Expect(Page.Locator("#message-input")).ToBeEnabledAsync();
     await StartMessageAsync(prompt);
@@ -2914,7 +3078,7 @@ public sealed class DurableSupervisionEndToEndTests
 
   [TestMethod]
   [Timeout(40_000, CooperativeCancellation = true)]
-  public async Task FinalSupervisorStopBlockedPreservesItsTypedReason()
+  public async Task FinalSupervisorStopBlockedDeliversAcceptedWorkAndPreservesItsTypedReason()
   {
     _environment.FakeOllama.Reset();
     var runId = await StartNativeSupervisionAsync(
@@ -2922,7 +3086,8 @@ public sealed class DurableSupervisionEndToEndTests
     );
 
     var run = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(30));
-    Assert.AreEqual("blocked", run["state"]!.GetValue<string>(), run.ToJsonString());
+    Assert.AreEqual("partial", run["state"]!.GetValue<string>(), run.ToJsonString());
+    StringAssert.Contains(run["runtime"]!["finalAnswer"]!.GetValue<string>(), "### Accepted");
     Assert.AreEqual(
       "supervision-completion-blocked",
       run["waitCode"]!.GetValue<string>()
@@ -3149,17 +3314,14 @@ public sealed class DurableSupervisionEndToEndTests
         item["type"]!.GetValue<string>() == "supervision.turn-harness-recovery"
       )
     );
-    var terminal = events.Single(item => item["type"]!.GetValue<string>() == "error");
-    var error = terminal["error"]!.AsObject();
-    Assert.AreEqual(
-      "harness-output-limit-exhausted",
-      error["code"]!.GetValue<string>()
-    );
+    Assert.IsFalse(events.Any(item => (string?)item["type"] == "error"));
+    var terminal = events.Single(item => (string?)item["type"] == "response.completed");
+    Assert.AreEqual("partial", (string?)terminal["supervisionProgress"]?["state"]);
     StringAssert.Contains(
-      error["message"]!.GetValue<string>(),
+      events.Single(item => (string?)item["type"] == "response.delta")["delta"]!.GetValue<string>(),
       "recovery budget was consumed"
     );
-    var runId = error["details"]!["runId"]!.GetValue<string>();
+    var runId = terminal["supervisionProgress"]!["runId"]!.GetValue<string>();
     var run = await GetRunAsync(runId);
     Assert.AreEqual(
       "harness-output-limit-exhausted",
@@ -3314,8 +3476,184 @@ public sealed class DurableSupervisionEndToEndTests
   }
 
   [TestMethod]
+  [DataRow("supervised")]
+  [DataRow("autonomous")]
   [Timeout(45_000, CooperativeCancellation = true)]
-  public async Task RepeatedIdenticalCorrectionStopsBeforeGenericRetryBudget()
+  public async Task UserSteersTheActiveWorkerFromTheComposer(string strategy)
+  {
+    const string objective = "manual supervisor steering fixture create file hello.txt with exact text hello world today";
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await Page.SelectComposerOptionAsync("#harness-selector", "native");
+    await Page.Locator("#send-strategy-toggle").ClickAsync();
+    await Page.Locator($"#send-strategy-menu [data-send-strategy={strategy}]").ClickAsync();
+    var stream = Page.WaitForResponseAsync(item => item.Request.Method == "POST"
+      && item.Url.EndsWith("/api/chat/stream", StringComparison.Ordinal));
+    await StartMessageAsync(objective);
+    await WaitUntilAsync(() => _environment.FakeOllama.Requests.Any(request => request.Messages.Any(message =>
+      message.Content.StartsWith("SUPERVISION_WORKER_V1", StringComparison.Ordinal)
+      && message.Content.Contains("manual supervisor steering fixture", StringComparison.Ordinal))), TimeSpan.FromSeconds(15));
+
+    await Page.Locator("#message-input").FillAsync("Create the artifact now. MANUAL_SUPERVISED_STEER");
+    await Page.Locator("#send-button").ClickAsync();
+    var receipt = await Page.RunAndWaitForResponseAsync(
+      () => Page.Locator(".message-buffer-action[data-action=steer]").ClickAsync(),
+      item => item.Url.EndsWith("/api/harnesses/active/steer", StringComparison.Ordinal));
+    Assert.AreEqual(200, receipt.Status, await receipt.TextAsync());
+    await Expect(Page.Locator("#messages")).ToContainTextAsync("Completed and verified from current Host evidence");
+    Assert.AreEqual("hello world today", await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+
+    var events = ParseSseEvents(await (await stream).TextAsync());
+    var metrics = events.Last(item => item["supervisionProgress"]?["workerInferenceMetrics"] is not null)
+      ["supervisionProgress"]!["workerInferenceMetrics"]!;
+    Assert.IsNull(metrics["outputTokens"], "The cancelled inference did not report its final usage.");
+    Assert.IsNull(metrics["tokensPerSecond"]);
+    StringAssert.Contains(metrics["telemetryError"]!.GetValue<string>(), "cancelled before final usage");
+    var partial = metrics["partial"]!;
+    var output = partial["outputTokens"]!.GetValue<long>();
+    Assert.IsTrue(output > 0 && output % 30 == 0, partial.ToJsonString());
+    Assert.AreEqual(output, partial["timedOutputTokens"]!.GetValue<long>());
+    Assert.AreEqual(50d, partial["tokensPerSecond"]!.GetValue<double>());
+    var worker = Page.Locator(".execution-session-footer [data-metric-role=worker]").Last;
+    await Expect(worker.Locator("[data-metric=tokens][data-metric-state=partial]")).ToContainTextAsync("tokens · partial");
+    await Expect(worker.Locator("[data-metric=throughput][data-metric-state=partial]")).ToContainTextAsync("50.00tok/s · partial");
+  }
+
+  [TestMethod]
+  [Timeout(45_000, CooperativeCancellation = true)]
+  public async Task SupervisorReceivesCoverageForOverlappingReadsAndEmptySearches()
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "inspection-proof.txt"), "abcdefghijklmnopqrstuvwxyz");
+    var runId = await StartNativeSupervisionAsync("Read inspection-proof.txt for the supervisor inspection coverage fixture.");
+    var terminal = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(25));
+    Assert.AreEqual("completed", terminal["state"]!.GetValue<string>(), terminal.ToJsonString());
+
+    static bool IsInspection(RecordedMessage message) => message.Role == "tool" && message.ToolName is "read_file" or "search_text";
+    var request = _environment.FakeOllama.Requests.Last(item => item.Messages.Count(IsInspection) == 6);
+    var results = request.Messages.Where(IsInspection).Select(message =>
+      JsonNode.Parse(JsonNode.Parse(message.Content)!["output"]!.GetValue<string>())!["facts"]!.AsArray()
+        .ToDictionary(fact => (string)fact!["name"]!, fact => (string)fact!["value"]!)).ToArray();
+    Assert.IsFalse(results[0].ContainsKey("readCoverage"));
+    StringAssert.Contains(results[1]["readCoverage"], "2 of 8 returned bytes were already read");
+    StringAssert.Contains(results[1]["readCoverage"], "offsetBytes 18");
+    Assert.AreEqual("klmnopqr", (string?)JsonNode.Parse(results[1]["message"])!["content"]);
+    StringAssert.Contains(results[2]["readCoverage"], "4 of 4 returned bytes were already read");
+    StringAssert.Contains(results[2]["readCoverage"], "offsetBytes 18");
+    Assert.IsFalse(results[3].ContainsKey("readCoverage"));
+    Assert.AreEqual("stuvwxyz", (string?)JsonNode.Parse(results[3]["message"])!["content"]);
+    Assert.IsFalse(results[4].ContainsKey("searchCoverage"));
+    StringAssert.Contains(results[5]["searchCoverage"], "previous search in this scope also returned no matches");
+    Assert.AreEqual(results[4]["message"], results[5]["message"]);
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task RepeatedSuccessfulSearchPromptsACheckInAndKeepsTheValidWorkerAttempt()
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "search-progress.txt"), "anchor alias equivalent");
+    var runId = await StartNativeSupervisionAsync("repeated search progress fixture create hello.txt with exact text hello world today");
+    var run = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(35));
+    Assert.AreEqual("completed", (string?)run["state"], run.ToJsonString());
+    Assert.AreEqual(1, run["runtime"]!["workItems"]![0]!["attemptCount"]!.GetValue<int>());
+    Assert.AreEqual("hello world today", await File.ReadAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+
+    var comparison = _environment.FakeOllama.Requests.Select(request => request.Messages
+      .Where(message => message.Role == "tool" && message.ToolName == "search_text").ToArray()).Last(results => results.Length == 4);
+    var answers = comparison.Select(message => JsonNode.Parse(message.Content)!).ToArray();
+    Assert.IsTrue(answers.All(answer => (string?)answer["status"] == "completed"));
+    static string HostOutput(JsonNode response) => response["output"]!.GetValue<string>();
+    Assert.DoesNotContain("searchCoverage", HostOutput(answers[0]));
+    Assert.IsTrue(answers.Skip(1).All(answer => HostOutput(answer).Contains("no new matching locations or excerpts", StringComparison.Ordinal)));
+    using var response = await _environment.HttpClient.GetAsync($"api/supervision/runs/{runId}/events?follow=false");
+    response.EnsureSuccessStatusCode();
+    var events = ParseSseEvents(await response.Content.ReadAsStringAsync());
+    Assert.HasCount(4, events.Where(item => (string?)item["type"] == "tools.call-recorded"
+      && (string?)item["message"] == "search_text: completed."));
+    var actionCheckpoints = events.Where(item => ((string?)item["type"])?.StartsWith("supervision.action-", StringComparison.Ordinal) == true);
+    Assert.IsFalse(actionCheckpoints.Select(item => (string?)item["message"] ?? string.Empty).Any(message =>
+      message.Contains("(search_text)", StringComparison.Ordinal) || message.Contains("(read_file)", StringComparison.Ordinal)));
+    Assert.IsTrue(events.Any(item => (string?)item["type"] == "supervision.action-committed"
+      && ((string?)item["message"])?.Contains("(create_file)", StringComparison.Ordinal) == true));
+    Assert.IsTrue(events.Any(item => (string?)item["type"] == "supervision.worker-check-in"
+      && ((string?)item["message"])?.Contains("Several successful searches returned the same evidence", StringComparison.Ordinal) == true));
+    Assert.IsTrue(events.Any(item => (string?)item["type"] == "supervision.worker-intervention"
+      && ((string?)item["message"])?.Contains("leaving the current Worker attempt active", StringComparison.Ordinal) == true));
+  }
+
+  [TestMethod]
+  [Timeout(45_000, CooperativeCancellation = true)]
+  public async Task SupervisorSteersEquivalentReadsAndRestartsFromAStoredCheckpoint()
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    await File.WriteAllTextAsync(Path.Combine(_environment.WorkspaceDirectory, "steering-proof.txt"), "Referenced by both read calls.");
+    var supervisorPath = Path.Combine(_environment.WorkspaceDirectory, "supervisor-proof.txt");
+    await File.WriteAllTextAsync(supervisorPath, "Supervisor-only evidence before the first Worker attempt.");
+    _environment.FakeOllama.BeforeChatResponse = request => request.Messages.Any(message =>
+      message.Content.StartsWith("SUPERVISION_WORKER_INTERVENTION_V1", StringComparison.Ordinal))
+      ? File.WriteAllTextAsync(supervisorPath, "Supervisor source changed during recovery.") : Task.CompletedTask;
+    using var originalResponse = await _environment.HttpClient.GetAsync("api/settings");
+    var original = JsonNode.Parse(await originalResponse.Content.ReadAsStringAsync())!.AsObject();
+    var changed = original.DeepClone().AsObject();
+    changed["runtime"]!["generationTimeoutSeconds"] = 3;
+    using var save = await _environment.HttpClient.PutAsJsonAsync("api/settings", changed);
+    save.EnsureSuccessStatusCode();
+    try
+    {
+      using var prepare = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
+      {
+        workspaceId = await ActiveWorkspaceIdAsync(),
+        objective = "equivalent reads supervisor fixture create file hello.txt with exact text hello world today",
+        model = "qwen3-coder:30b",
+        harness = "native",
+        approvalPolicy = "auto",
+        resumePolicy = "manual",
+        executionStrategy = "supervised",
+        browserSessionId = Guid.NewGuid().ToString("N")
+      });
+      prepare.EnsureSuccessStatusCode();
+      var runId = JsonNode.Parse(await prepare.Content.ReadAsStringAsync())!["runId"]!.GetValue<string>();
+      using var start = await _environment.HttpClient.PostAsync($"api/supervision/runs/{runId}/start", null);
+      start.EnsureSuccessStatusCode();
+      var terminal = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(25));
+      Assert.AreEqual("completed", terminal["state"]!.GetValue<string>(), terminal.ToJsonString());
+      Assert.AreEqual(2, terminal["runtime"]!["workItems"]![0]!["attemptCount"]!.GetValue<int>());
+      Assert.IsTrue(_environment.FakeOllama.Requests.Any(request => request.Messages.Any(message =>
+          message.Content.StartsWith(AgenticRouter.Api.Execution.NativeSteeringTurn.MessagePrefix, StringComparison.Ordinal)
+          && message.Content.Contains("unchanged revision", StringComparison.Ordinal))));
+      Assert.IsTrue(_environment.FakeOllama.Requests.Any(request => request.Messages.Any(message =>
+        message.Content.Contains("Resume from this checkpoint:", StringComparison.Ordinal)
+        && message.Content.Contains("without repeating that inspection", StringComparison.Ordinal))));
+      var first = _environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+        .First(message => message.Content.StartsWith("SUPERVISION_WORKER_V1", StringComparison.Ordinal)).Content;
+      StringAssert.Contains(first, "Priority files and evidence paths: hello.txt, supervisor-proof.txt, steering-proof.txt");
+      StringAssert.Contains(first, "Confirmed the data contract in supervisor-proof.txt.");
+      StringAssert.Contains(first, "Supervisor-only evidence before the first Worker attempt.");
+      StringAssert.Contains(first, "If the evidence supports a better approach, use it");
+      var retry = _environment.FakeOllama.Requests.SelectMany(request => request.Messages)
+        .First(message => message.Content.StartsWith("SUPERVISION_CORRECTION_V1", StringComparison.Ordinal)).Content;
+      StringAssert.Contains(retry, "Referenced by both read calls.");
+      StringAssert.Contains(retry, "The observed file revision changed or is unavailable.");
+      Assert.DoesNotContain("Supervisor-only evidence before the first Worker attempt.", retry);
+    }
+    finally
+    {
+      _environment.FakeOllama.BeforeChatResponse = null;
+      using var restore = await _environment.HttpClient.PutAsJsonAsync("api/settings", original);
+      restore.EnsureSuccessStatusCode();
+    }
+  }
+
+  [TestMethod]
+  [Timeout(45_000, CooperativeCancellation = true)]
+  public async Task RepeatedIdenticalCorrectionGetsOneCleanAttemptAndKeepsPartialWork()
   {
     _environment.FakeOllama.Reset();
     ResetSupervisionFixture();
@@ -3356,15 +3694,9 @@ public sealed class DurableSupervisionEndToEndTests
     } while (DateTimeOffset.UtcNow < deadline);
 
     Assert.IsTrue(run["terminal"]!.GetValue<bool>(), run.ToJsonString());
-    Assert.AreEqual("blocked", run["state"]!.GetValue<string>());
-    Assert.AreEqual(
-      "supervision-correction-no-progress",
-      run["waitCode"]!.GetValue<string>()
-    );
-    Assert.AreEqual(
-      2,
-      run["runtime"]!["workItems"]![0]!["attemptCount"]!.GetValue<int>()
-    );
+    Assert.AreEqual("partial", run["state"]!.GetValue<string>(), run.ToJsonString());
+    Assert.AreEqual(3, run["runtime"]!["workItems"]![0]!["attemptCount"]!.GetValue<int>());
+    StringAssert.Contains(run["runtime"]!["finalAnswer"]!.GetValue<string>(), "### Remaining");
     Assert.IsGreaterThan(
       0,
       run["runtime"]!["noProgressCount"]!.GetValue<int>()
@@ -3384,10 +3716,77 @@ public sealed class DurableSupervisionEndToEndTests
       1,
       events.Count(item => item["type"]!.GetValue<string>() == "supervision.no-progress")
     );
-    Assert.HasCount(
-      1,
-      events.Where(item => item["type"]!.GetValue<string>() == "supervision.blocked")
-    );
+    Assert.HasCount(1, events.Where(item => (string?)item["type"] == "supervision.work-deferred"));
+    Assert.HasCount(1, events.Where(item => (string?)item["type"] == "supervision.work-unresolved"));
+  }
+
+  [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task AutoApprovalCompletesIndependentWorkBeforeCleanRetryAndDeliversReport(bool cleanRetrySucceeds)
+  {
+    _environment.FakeOllama.Reset();
+    var directory = _environment.CreateWorkspaceDirectory($"deferred-work-{Guid.NewGuid():N}");
+    using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces",
+      new { name = "Deferred work", path = directory });
+    created.EnsureSuccessStatusCode();
+    var workspaceId = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspaceId}/history", new { enabled = true });
+    history.EnsureSuccessStatusCode();
+    await File.WriteAllTextAsync(Path.Combine(directory, "proof.txt"), "proof from the independent workspace file");
+    using var stream = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
+    {
+      workspaceId,
+      message = cleanRetrySucceeds ? "/supervisor deferred queue fixture accept after ready" : "/supervisor deferred queue fixture",
+      model = "qwen3-coder:30b",
+      harness = "native",
+      interactionMode = "execute",
+      executionStrategy = "supervised",
+      approvalPolicy = "auto",
+      browserSessionId = Guid.NewGuid().ToString("N")
+    });
+    stream.EnsureSuccessStatusCode();
+    var events = ParseSseEvents(await stream.Content.ReadAsStringAsync());
+    var final = events.Single(item => (string?)item["type"] == "response.completed");
+    var deferred = events.Single(item => (string?)item["type"] == "supervision.work-deferred")["supervisionProgress"]!;
+    var accepted = events.Single(item => (string?)item["type"] == "supervision.work-accepted"
+      && (string?)item["supervisionProgress"]?["workItemId"] == "work-002")["supervisionProgress"]!;
+    var fresh = events.Single(item => (string?)item["type"] == "supervision.worker-started"
+      && ((string?)item["supervisionProgress"]?["contextId"])?.Contains("-fresh-", StringComparison.Ordinal) == true)
+      ["supervisionProgress"]!;
+    Assert.IsTrue((long)deferred["eventSequence"]! < (long)accepted["eventSequence"]!
+      && (long)accepted["eventSequence"]! < (long)fresh["eventSequence"]!);
+    Assert.AreEqual("work-001", (string?)fresh["workItemId"]);
+
+    var run = await GetRunAsync((string)deferred["runId"]!);
+    Assert.AreEqual(cleanRetrySucceeds ? "completed" : "partial", (string?)run["state"], run.ToJsonString());
+    var runtime = run["runtime"]!;
+    Assert.AreEqual(cleanRetrySucceeds ? 2 : 1, (int?)runtime["completedItems"]);
+    Assert.AreEqual(cleanRetrySucceeds ? "completed" : "blocked", (string?)runtime["workItems"]?[0]?["status"]);
+    Assert.AreEqual("completed", (string?)runtime["workItems"]?[1]?["status"]);
+    Assert.IsTrue(runtime["workItems"]?[1]?["evidencePaths"]?.AsArray().Any(path => (string?)path == "proof.txt"));
+    Assert.AreEqual("ready", await File.ReadAllTextAsync(Path.Combine(directory, "ready.txt")));
+    var path = Path.Combine(_environment.DataDirectory, "workspaces", workspaceId, "supervision",
+      (string)run["conversationSessionId"]!, (string)run["runId"]! + ".json");
+    var checkpoint = JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+    Assert.AreEqual((string?)run["state"], (string?)checkpoint["state"]);
+    if (!cleanRetrySucceeds)
+    {
+      StringAssert.Contains(final["renderedHtml"]!.GetValue<string>(), "The first artifact still has the old text");
+      await Page.GotoAsync("/");
+      await Page.EvaluateAsync("""
+        async json => {
+          const events = JSON.parse(json);
+          await consumeEventStream(null, appendAssistantMessage(), {
+            events, historical: true, conversationVersion: state.conversationVersion
+          });
+        }
+        """, JsonSerializer.Serialize(events));
+      await Expect(Page.Locator(".assistant-answer").Last).ToContainTextAsync("Partial delivery");
+      await Expect(Page.Locator(".plan-step[data-step-id=work-001]")).ToContainTextAsync("The first artifact still has the old text");
+      await Expect(Page.Locator(".plan-step[data-step-id=work-002]")).ToHaveClassAsync(new Regex("completed"));
+    }
   }
 
   [TestMethod]
@@ -3691,6 +4090,35 @@ public sealed class DurableSupervisionEndToEndTests
   [TestMethod]
   [DoNotParallelize]
   [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task AutoSafeRestartPreservesPendingWorkerRecoveryChoice()
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    _ = await EnableHistoryAsync();
+    var runId = await StartNativeSupervisionAsync("stale replace supervised fixture choose status", resumePolicy: "auto-safe");
+    var pending = await WaitForStateAsync(runId, "awaiting-user", TimeSpan.FromSeconds(20));
+    Assert.AreEqual("supervision-worker-recovery-choice-required", (string?)pending["waitCode"]);
+    var inferenceRequests = _environment.FakeOllama.Requests.Count;
+
+    await _environment.RestartApplicationAsync();
+    var restored = await WaitForStateAsync(runId, "awaiting-user", TimeSpan.FromSeconds(10));
+    Assert.AreEqual("supervision-worker-recovery-choice-required", (string?)restored["waitCode"]);
+    Assert.IsFalse(restored["executionActive"]!.GetValue<bool>());
+    Assert.AreEqual(inferenceRequests, _environment.FakeOllama.Requests.Count);
+    var path = Path.Combine(_environment.WorkspaceDirectory, "hello.txt");
+    Assert.AreEqual("confirmed first edit; status=pending", await File.ReadAllTextAsync(path));
+
+    await Page.GotoAsync("/");
+    await PostFromBrowserAsync($"/api/supervision/runs/{runId}/resume", new { browserSessionId = Guid.NewGuid().ToString("N") });
+    var completed = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(25));
+    Assert.AreEqual("completed", (string?)completed["state"], completed.ToJsonString());
+    Assert.AreEqual("confirmed first edit; status=done", await File.ReadAllTextAsync(path));
+    await DiscardAsync(runId);
+  }
+
+  [TestMethod]
+  [DoNotParallelize]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task AutoSafeRestartWaitsForPendingApprovalWithoutNewInference()
   {
     _environment.FakeOllama.Reset();
@@ -3844,6 +4272,74 @@ public sealed class DurableSupervisionEndToEndTests
   [TestMethod]
   [DoNotParallelize]
   [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task AutoSafeRestartDeduplicatesEvidenceAliasesAndDetectsDriftBeyondSixtyFourFiles()
+  {
+    var directory = _environment.CreateWorkspaceDirectory("large-file-ledger");
+    using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces",
+      new { name = "Large file ledger", path = directory });
+    created.EnsureSuccessStatusCode();
+    var workspace = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    using var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true });
+    history.EnsureSuccessStatusCode();
+    for (var index = 0; index < 66; index++)
+    {
+      await File.WriteAllTextAsync(Path.Combine(directory, $"ledger-{index:00}.txt"), "original");
+    }
+
+    _environment.FakeOllama.Reset();
+    var releaseWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    _environment.FakeOllama.BeforeChatResponse = request => request.Messages.Any(message =>
+      message.Content.Contains("SUPERVISION_WORKER_V1", StringComparison.Ordinal)
+      && message.Content.Contains("Verify evidence files for batch 1.", StringComparison.Ordinal))
+        ? releaseWorker.Task : Task.CompletedTask;
+
+    try
+    {
+      using var prepared = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
+      {
+        workspaceId = workspace,
+        objective = "supervision large file ledger",
+        model = "qwen3-coder:30b",
+        harness = "native",
+        browserSessionId = Guid.NewGuid().ToString("N"),
+        approvalPolicy = "auto",
+        resumePolicy = "auto-safe"
+      });
+      Assert.AreEqual(HttpStatusCode.Accepted, prepared.StatusCode, await prepared.Content.ReadAsStringAsync());
+      var runId = (await prepared.Content.ReadFromJsonAsync<JsonObject>())!["runId"]!.GetValue<string>();
+      using var started = await _environment.HttpClient.PostAsync($"api/supervision/runs/{runId}/start", null);
+      started.EnsureSuccessStatusCode();
+      await WaitUntilAsync(async () =>
+      {
+        var run = await GetRunAsync(runId);
+        Assert.IsFalse(run["terminal"]!.GetValue<bool>(), run.ToJsonString());
+        return run["recovery"]?["trackedFiles"]?.AsArray().Count == 66;
+      }, TimeSpan.FromSeconds(15));
+      var tracking = (await GetRunAsync(runId))["recovery"]!["trackedFiles"]!.AsArray();
+      Assert.AreEqual(1, tracking.Count(file => (string?)file!["relativePath"] == "ledger-00.txt"));
+      Assert.AreEqual(1, tracking.Count(file => (string?)file!["relativePath"] == "ledger-33.txt"));
+
+      var modified = Path.Combine(directory, "ledger-65.txt");
+      await File.WriteAllTextAsync(modified, "changed outside the Router");
+      await _environment.RestartApplicationAsync();
+
+      var restored = await WaitForStateAsync(runId, "awaiting-user", TimeSpan.FromSeconds(10));
+      Assert.AreEqual("supervision-recovery-workspace-drift", (string?)restored["waitCode"], restored.ToJsonString());
+      StringAssert.Contains(restored["waitReason"]!.GetValue<string>(), "ledger-65.txt");
+      Assert.HasCount(66, restored["recovery"]!["trackedFiles"]!.AsArray());
+      Assert.AreEqual("changed outside the Router", await File.ReadAllTextAsync(modified));
+      await DiscardAsync(runId);
+    }
+    finally
+    {
+      releaseWorker.TrySetResult();
+      _environment.FakeOllama.BeforeChatResponse = null;
+    }
+  }
+
+  [TestMethod]
+  [DoNotParallelize]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task AutoSafeRestartReportsRepositoryInstructionDrift()
   {
     _environment.FakeOllama.Reset();
@@ -3878,6 +4374,124 @@ public sealed class DurableSupervisionEndToEndTests
     var completed = await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(30));
     Assert.AreEqual("completed", completed["state"]!.GetValue<string>());
     File.Delete(Path.Combine(_environment.WorkspaceDirectory, "AGENTS.md"));
+    await DiscardAsync(runId);
+  }
+
+  [TestMethod]
+  [DataRow(true)]
+  [DataRow(false)]
+  [DoNotParallelize]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ResumeShowsProgressOrRecoversAnUnshownResultInTheOriginalChat(bool useButton)
+  {
+    _environment.FakeOllama.Reset();
+    ResetSupervisionFixture();
+    var workspaceId = await EnableHistoryAsync();
+    var conversationId = Guid.NewGuid().ToString("N");
+    const string objective = "Create file hello.txt with exact text hello world today.";
+    using var saved = await _environment.HttpClient.PutAsJsonAsync("api/sessions/current", new
+    {
+      sessionId = conversationId,
+      messages = new[] { new { role = "user", content = objective, createdAt = DateTimeOffset.UtcNow } },
+      interactionMode = "execute",
+      selectedModel = "qwen3-coder:30b",
+      state = "interrupted"
+    });
+    saved.EnsureSuccessStatusCode();
+    var prepared = await PrepareAsync("manual", conversationId, objective);
+    var runId = (string)prepared["runId"]!;
+    var instructions = Path.Combine(_environment.WorkspaceDirectory, "AGENTS.md");
+    await File.WriteAllTextAsync(instructions, "# Changed before recovery\n");
+    var releaseWorker = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    try
+    {
+      await _environment.RestartApplicationAsync();
+      await WaitForStateAsync(runId, "awaiting-user", TimeSpan.FromSeconds(10));
+      if (useButton)
+      {
+        _environment.FakeOllama.BeforeChatResponse = request => request.Messages.Any(message =>
+          message.Content.Contains("SUPERVISION_WORKER_V1", StringComparison.Ordinal))
+          ? releaseWorker.Task : Task.CompletedTask;
+        await Page.GotoAsync("/");
+        var resumeButton = Page.Locator("#supervision-recovery-resume");
+        await Expect(resumeButton).ToBeVisibleAsync();
+        await Page.EvaluateAsync("""
+          () => {
+            window.resumeStatuses = [];
+            const status = document.querySelector('#supervision-recovery-instructions');
+            new MutationObserver(() => window.resumeStatuses.push(status.textContent))
+              .observe(status, { childList: true, subtree: true, characterData: true });
+          }
+          """);
+        await resumeButton.ClickAsync();
+        await Expect(Page.Locator("#messages")).ToContainTextAsync(objective);
+        await Expect(Page.Locator(".assistant-work-narrative").Last).ToContainTextAsync("Worker:");
+        await Expect(Page.Locator("#cancel-request")).ToBeVisibleAsync();
+        var statusHistory = await Page.EvaluateAsync<string[]>("() => window.resumeStatuses");
+        Assert.IsTrue(statusHistory.Any(status => status.Contains("Opening the conversation", StringComparison.Ordinal)));
+        Assert.IsTrue(statusHistory.Any(status => status.Contains("Checking the saved progress", StringComparison.Ordinal)));
+        releaseWorker.TrySetResult();
+      }
+      else
+      {
+        using var resumed = await _environment.HttpClient.PostAsJsonAsync($"api/supervision/runs/{runId}/resume",
+          new { browserSessionId = Guid.NewGuid().ToString("N") });
+        resumed.EnsureSuccessStatusCode();
+        await WaitForTerminalAsync(runId, TimeSpan.FromSeconds(20));
+        var before = (await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/sessions/{conversationId}?workspaceId={workspaceId}"))!;
+        Assert.HasCount(1, before["messages"]!.AsArray());
+        await Page.GotoAsync("/");
+        await Page.Locator("#recent-sessions").EvaluateAsync("element => element.open = true");
+        await Page.Locator($".session-entry[data-session-id='{conversationId}'] .session-entry-content").ClickAsync();
+      }
+      await Expect(Page.Locator(".assistant-answer").Last).ToContainTextAsync("Completed and verified from current Host evidence");
+      await Expect(Page.Locator("#cancel-request")).ToBeHiddenAsync();
+      var session = (await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/sessions/{conversationId}?workspaceId={workspaceId}"))!;
+      var messages = session["messages"]!.AsArray();
+      Assert.HasCount(1, messages.Where(message => (string?)message?["role"] == "user"));
+      Assert.HasCount(1, messages.Where(message => (string?)message?["role"] == "assistant"));
+      Assert.AreEqual("completed", (string?)(await GetRunAsync(runId))["state"]);
+      await DiscardAsync(runId);
+    }
+    finally
+    {
+      releaseWorker.TrySetResult();
+      _environment.FakeOllama.BeforeChatResponse = null;
+      File.Delete(instructions);
+    }
+  }
+
+  [TestMethod]
+  [DoNotParallelize]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ResumeButtonExplainsInChatWhenTheHostStillNeedsTheOriginalImages()
+  {
+    _environment.FakeOllama.Reset();
+    var workspaceId = await EnableHistoryAsync();
+    const string png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    using var prepared = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
+    {
+      workspaceId,
+      objective = "Review the attached image before creating the layout.",
+      model = "qwen3-coder:30b",
+      harness = "native",
+      browserSessionId = Guid.NewGuid().ToString("N"),
+      images = new[] { new { id = "image", fileName = "layout.png", mimeType = "image/png", base64Data = png, declaredBytes = Convert.FromBase64String(png).Length } }
+    });
+    prepared.EnsureSuccessStatusCode();
+    var runId = (string)(await prepared.Content.ReadFromJsonAsync<JsonObject>())!["runId"]!;
+    await _environment.RestartApplicationAsync();
+    await WaitForStateAsync(runId, "awaiting-user", TimeSpan.FromSeconds(10));
+    await Page.GotoAsync("/");
+
+    var resumeButton = Page.Locator("#supervision-recovery-resume");
+    var response = await Page.RunAndWaitForResponseAsync(() => resumeButton.ClickAsync(), item =>
+      item.Request.Method == "POST" && item.Url.EndsWith($"/api/supervision/runs/{runId}/resume", StringComparison.Ordinal));
+    Assert.AreEqual((int)HttpStatusCode.Conflict, response.Status);
+    await Expect(Page.Locator("#messages .assistant-work-narrative").Last).ToContainTextAsync("Attach the original images");
+    await Expect(resumeButton).ToBeEnabledAsync();
+    await Expect(Page.Locator("#cancel-request")).ToBeHiddenAsync();
+    Assert.HasCount(0, _environment.FakeOllama.Requests);
     await DiscardAsync(runId);
   }
 
@@ -4171,7 +4785,8 @@ public sealed class DurableSupervisionEndToEndTests
 
   private static async Task<JsonObject> PrepareAsync(
     string resumePolicy,
-    string? conversationSessionId = null
+    string? conversationSessionId = null,
+    string objective = "Build the complete local application in bounded steps"
   )
   {
     using var response = await _environment.HttpClient.PostAsJsonAsync(
@@ -4179,7 +4794,7 @@ public sealed class DurableSupervisionEndToEndTests
       new
       {
         workspaceId = await ActiveWorkspaceIdAsync(),
-        objective = "Build the complete local application in bounded steps",
+        objective,
         model = "qwen3-coder:30b",
         harness = "native",
         browserSessionId = Guid.NewGuid().ToString("N"),
@@ -4220,7 +4835,7 @@ public sealed class DurableSupervisionEndToEndTests
     Assert.AreEqual(projectA, await ActiveWorkspaceIdAsync());
   }
 
-  private static async Task<string> StartNativeSupervisionAsync(string objective, string? workspaceId = null)
+  private static async Task<string> StartNativeSupervisionAsync(string objective, string? workspaceId = null, string resumePolicy = "manual")
   {
     using var prepareResponse = await _environment.HttpClient.PostAsJsonAsync(
       "api/supervision/runs/prepare",
@@ -4231,7 +4846,7 @@ public sealed class DurableSupervisionEndToEndTests
         model = "qwen3-coder:30b",
         harness = "native",
         approvalPolicy = "auto",
-        resumePolicy = "manual",
+        resumePolicy,
         browserSessionId = Guid.NewGuid().ToString("N")
       }
     );

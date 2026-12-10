@@ -39,7 +39,16 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
   public abstract string ProtocolVersion { get; }
 
-  private bool SupportsSeed => ProviderId == ModelProviderIds.Groq;
+  private bool SupportsSeed => ProviderId is ModelProviderIds.Groq or ModelProviderIds.Strata or ModelProviderIds.Seppia;
+  private bool SupportsStrataSampling => ProviderId == ModelProviderIds.Strata;
+  private bool SupportsExtendedSampling => SupportsStrataSampling || ProviderId == ModelProviderIds.Seppia;
+  private bool? EnableSeppiaThinking(string thinking) =>
+    ProviderId == ModelProviderIds.Seppia && thinking == "disabled" ? false : null;
+
+  protected virtual bool RequireCompleteStream => false;
+  protected virtual string? InferenceHttpClientName => null;
+
+  protected virtual ProviderTokenUsage? ReadUsage(JsonElement response) => ProviderUsageMapper.FromOpenAiCompatible(response);
 
   protected virtual IReadOnlyList<string> SupportedThinkingModes(string? modelId)
   {
@@ -220,8 +229,13 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
           : ToMultimodalMessages(messages, options.Images),
         temperature = options.EffectiveGenerationProfile.Temperature,
         top_p = options.EffectiveGenerationProfile.TopP,
+        top_k = SupportsExtendedSampling ? options.EffectiveGenerationProfile.TopK : null,
+        min_p = SupportsExtendedSampling ? options.EffectiveGenerationProfile.MinP : null,
+        repetition_penalty = SupportsStrataSampling ? options.EffectiveGenerationProfile.RepeatPenalty : null,
+        penalty_last_n = SupportsStrataSampling ? options.EffectiveGenerationProfile.RepeatLastN : null,
         seed = SupportsSeed ? options.EffectiveGenerationProfile.Seed : null,
         reasoning_effort = ResolveThinking(modelId, options.EffectiveGenerationProfile.Thinking),
+        enable_thinking = EnableSeppiaThinking(options.EffectiveGenerationProfile.Thinking),
         max_tokens = options.EffectiveGenerationProfile.MaximumOutputTokens,
         stream = false,
         response_format = responseFormat
@@ -258,7 +272,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
     return new CloudCallResult<string>(
       content,
-      ProviderUsageMapper.FromOpenAiCompatible(
+      ReadUsage(
         document.RootElement
       ),
       ReadRateLimit(
@@ -279,50 +293,10 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
   )
   {
     generationProfile ??= ProviderGenerationProfiles.Deterministic;
-    object payload = tools.Count == 0
-      ? new
-      {
-        model = modelId,
-        messages = ToOpenAiMessages(
-          messages
-        ),
-        temperature = generationProfile.Temperature,
-        top_p = generationProfile.TopP,
-        seed = SupportsSeed ? generationProfile.Seed : null,
-        reasoning_effort = ResolveThinking(modelId, generationProfile.Thinking),
-        max_tokens = generationProfile.MaximumOutputTokens,
-        stream = false
-      }
-      : new
-      {
-        model = modelId,
-        messages = ToOpenAiMessages(
-          messages
-        ),
-        tools = tools.Select(
-          tool => new
-          {
-            type = "function",
-            function = new
-            {
-              name = tool.Name,
-              description = tool.Description,
-              parameters = tool.Parameters
-            }
-          }
-        ),
-        tool_choice = "auto",
-        temperature = generationProfile.Temperature,
-        top_p = generationProfile.TopP,
-        seed = SupportsSeed ? generationProfile.Seed : null,
-        reasoning_effort = ResolveThinking(modelId, generationProfile.Thinking),
-        max_tokens = generationProfile.MaximumOutputTokens,
-        stream = false
-      };
     using var request = CreateJsonRequest(
       "chat/completions",
       apiKey,
-      payload
+      CreateToolPayload(modelId, messages, tools, generationProfile, false)
     );
     using var response = await SendAsync(
       request,
@@ -370,7 +344,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
           message.Value
         )
       ),
-      ProviderUsageMapper.FromOpenAiCompatible(
+      ReadUsage(
         document.RootElement
       ),
       ReadRateLimit(
@@ -378,6 +352,31 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
       )
     );
   }
+
+  protected object CreateToolPayload(string modelId, IReadOnlyList<OllamaToolMessage> messages,
+    IReadOnlyList<OllamaToolDefinition> tools, ProviderGenerationProfile profile, bool stream) => new
+    {
+      model = modelId,
+      messages = ToOpenAiMessages(messages),
+      tools = tools.Count == 0 ? null : tools.Select(tool => new
+      {
+        type = "function",
+        function = new { name = tool.Name, description = tool.Description, parameters = tool.Parameters }
+      }),
+      tool_choice = tools.Count == 0 ? null : "auto",
+      temperature = profile.Temperature,
+      top_p = profile.TopP,
+      top_k = SupportsExtendedSampling ? profile.TopK : null,
+      min_p = SupportsExtendedSampling ? profile.MinP : null,
+      repetition_penalty = SupportsStrataSampling ? profile.RepeatPenalty : null,
+      penalty_last_n = SupportsStrataSampling ? profile.RepeatLastN : null,
+      seed = SupportsSeed ? profile.Seed : null,
+      reasoning_effort = ResolveThinking(modelId, profile.Thinking),
+      enable_thinking = EnableSeppiaThinking(profile.Thinking),
+      max_tokens = profile.MaximumOutputTokens,
+      stream_options = stream && ProviderId == ModelProviderIds.Seppia ? new { include_usage = true } : null,
+      stream
+    };
 
   public virtual async IAsyncEnumerable<OllamaChatUpdate> StreamChatAsync(
     string apiKey,
@@ -400,8 +399,13 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         ),
         temperature = options.EffectiveGenerationProfile.Temperature,
         top_p = options.EffectiveGenerationProfile.TopP,
+        top_k = SupportsExtendedSampling ? options.EffectiveGenerationProfile.TopK : null,
+        min_p = SupportsExtendedSampling ? options.EffectiveGenerationProfile.MinP : null,
+        repetition_penalty = SupportsStrataSampling ? options.EffectiveGenerationProfile.RepeatPenalty : null,
+        penalty_last_n = SupportsStrataSampling ? options.EffectiveGenerationProfile.RepeatLastN : null,
         seed = SupportsSeed ? options.EffectiveGenerationProfile.Seed : null,
         reasoning_effort = ResolveThinking(modelId, options.EffectiveGenerationProfile.Thinking),
+        enable_thinking = EnableSeppiaThinking(options.EffectiveGenerationProfile.Thinking),
         max_tokens = options.EffectiveGenerationProfile.MaximumOutputTokens,
         stream = true,
         citation_options = options.WebSearchEnabled
@@ -409,7 +413,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
           : "disabled",
         stream_options = new
         {
-          include_usage = true
+          include_usage = !SupportsStrataSampling
         }
       }
     );
@@ -514,7 +518,12 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
       using (document)
       {
-        finalUsage = ProviderUsageMapper.FromOpenAiCompatible(
+        if (RequireCompleteStream && document.RootElement.TryGetProperty("error", out _))
+        {
+          throw Error("provider-stream-invalid", "generation", modelId,
+            "The runtime reported a failure during streaming.", response.StatusCode, false, response);
+        }
+        finalUsage = ReadUsage(
           document.RootElement
         ) ?? finalUsage;
         foreach (var citation in ReadCitations(
@@ -529,10 +538,14 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         var delta = ReadDeltaContent(
           document.RootElement
         );
+        var thinking = RequireCompleteStream && document.RootElement.TryGetProperty("choices", out var choices)
+          && choices.ValueKind == JsonValueKind.Array && choices.GetArrayLength() > 0
+          && choices[0].TryGetProperty("delta", out var choiceDelta)
+          ? ReadString(choiceDelta, "reasoning_content") : null;
 
         if (!string.IsNullOrEmpty(
           delta
-        ))
+        ) || !string.IsNullOrEmpty(thinking))
         {
           if (!accepted)
           {
@@ -545,10 +558,17 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
           yield return new OllamaChatUpdate(
             false,
-            delta
+            delta,
+            ThinkingDelta: thinking
           );
         }
       }
+    }
+
+    if (RequireCompleteStream)
+    {
+      throw Error("provider-stream-incomplete", "generation", modelId,
+        "The runtime closed the stream before its completion marker.", response.StatusCode, false, response);
     }
 
     yield return new OllamaChatUpdate(
@@ -802,10 +822,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         path
       )
     );
-    request.Headers.Authorization = new AuthenticationHeaderValue(
-      "Bearer",
-      apiKey
-    );
+    if (apiKey.Length > 0) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
     request.Headers.Accept.Add(
       new MediaTypeWithQualityHeaderValue(
         "application/json"
@@ -847,6 +864,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
     try
     {
       await ConfigureRequestAsync(request, cancellationToken);
+      clientName ??= InferenceHttpClientName;
       using var client = clientName is null
         ? _httpClientFactory.CreateClient()
         : _httpClientFactory.CreateClient(clientName);
@@ -906,7 +924,12 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         response
       );
       var status = (int)response.StatusCode;
-      var code = response.StatusCode == HttpStatusCode.TooManyRequests
+      var contextWindow = response.StatusCode == HttpStatusCode.BadRequest
+        ? ReadRejectedContextWindow(error)
+        : null;
+      var code = contextWindow is not null
+        ? CloudProviderException.ContextWindowExceeded
+        : response.StatusCode == HttpStatusCode.TooManyRequests
         ? "provider-rate-limited"
         : response.StatusCode is HttpStatusCode.Unauthorized
           or HttpStatusCode.Forbidden
@@ -925,7 +948,10 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         status == 429 || (retryAmbiguousFailure && status is 408 or >= 500),
         rateLimit,
         retryAfter: retryAfter
-      );
+      )
+      {
+        ContextWindowTokens = contextWindow
+      };
     }
 
     return response;
@@ -935,6 +961,8 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
     HttpRequestMessage request,
     CancellationToken cancellationToken
   ) => Task.CompletedTask;
+
+  protected virtual int? ReadRejectedContextWindow(string diagnostic) => null;
 
   protected ProviderRateLimitSnapshot? ReadRateLimit(
     HttpResponseMessage response
@@ -993,14 +1021,10 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
     JsonElement model
   )
   {
-    var context = ReadInt64(
-      model,
-      "context_window"
-    ) ?? ReadNestedInt64(
-      model,
-      "limits",
-      "max_context_length"
-    );
+    var advertisedWindow = ReadInt64(model, "context_window");
+    var maximumWindow = ReadNestedInt64(model, "limits", "max_context_length");
+    var context = advertisedWindow is > 0 and <= int.MaxValue ? advertisedWindow : maximumWindow;
+    var tokens = context is > 0 and <= int.MaxValue ? (int?)context.Value : null;
     var capabilities = model.TryGetProperty(
       "capabilities",
       out var value
@@ -1056,14 +1080,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
       tools,
       vision,
       webSearch,
-      context is null
-        ? null
-        : Convert.ToInt32(
-          Math.Min(
-            int.MaxValue,
-            context.Value
-          )
-        ),
+      tokens,
       confirmed
         ? "provider-model-metadata"
         : "provider-adapter-default",
@@ -1082,7 +1099,9 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         ? CapabilityLimits.ImageMimeTypes
         : [],
       AdapterGenerationParameters: generationParameters,
-      ThinkingModes: thinkingModes
+      ThinkingModes: thinkingModes,
+      ContextLimit: tokens is int limit ? new(limit, ProviderContextLimit.ModelWindow,
+        advertisedWindow is > 0 and <= int.MaxValue ? "context_window" : "limits.max_context_length") : null
     );
   }
 
@@ -1245,7 +1264,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
     return result;
   }
 
-  private IReadOnlyList<OllamaToolCall> ReadToolCalls(
+  protected IReadOnlyList<OllamaToolCall> ReadToolCalls(
     JsonElement message
   )
   {
@@ -1689,12 +1708,15 @@ public sealed class CerebrasCloudProvider : OpenAiCompatibleCloudProvider
         ),
         cancellationToken: cancellationToken
       );
+      var capabilities = ReadCapabilities(document.RootElement);
       enriched.Add(
         model with
         {
-          Capabilities = ReadCapabilities(
-            document.RootElement
-          ),
+          Capabilities = capabilities with
+          {
+            ContextTokens = capabilities.ContextTokens ?? model.Capabilities?.ContextTokens,
+            ContextLimit = capabilities.ContextLimit ?? model.Capabilities?.ContextLimit
+          },
           Pricing = ReadPublicPricing(
             document.RootElement
           )

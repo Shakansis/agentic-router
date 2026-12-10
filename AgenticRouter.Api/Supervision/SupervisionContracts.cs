@@ -30,11 +30,12 @@ public static class DurableSupervisionRunStates
   public const string Cancelling = "cancelling";
   public const string Cancelled = "cancelled";
   public const string Completed = "completed";
+  public const string Partial = "partial";
   public const string Blocked = "blocked";
 
   public static bool IsTerminal(string state)
   {
-    return state is Cancelled or Completed or Blocked;
+    return state is Cancelled or Completed or Partial or Blocked;
   }
 }
 
@@ -65,6 +66,8 @@ public static class SupervisionEventTypeIds
   public const string WorkerClaimed = "supervision.worker-claimed";
   public const string VerificationStarted = "supervision.verification-started";
   public const string WorkRejected = "supervision.work-rejected";
+  public const string WorkDeferred = "supervision.work-deferred";
+  public const string WorkUnresolved = "supervision.work-unresolved";
   public const string WorkAccepted = "supervision.work-accepted";
   public const string RetryStarted = "supervision.retry-started";
   public const string TurnSlowWarning = "supervision.turn-slow-warning";
@@ -97,6 +100,7 @@ public static class SupervisionRetryReasons
   public const string WorkerFailure = "worker-failure";
   public const string PlanningNoProgress = "planning-no-progress";
   public const string AcceptanceMismatch = "acceptance-mismatch";
+  public const string DeferredWork = "deferred-work";
   public const string StaleEvidenceReverification = "stale-evidence-reverification";
   public const string ValidationFailure = "validation-failure";
   public const string HarnessRecovery = "harness-recovery";
@@ -126,7 +130,10 @@ public sealed record PrepareSupervisionRunRequest(
   string? Thinking = null,
   string? Specialist = null,
   AgenticRouter.Api.Chat.ToolWindowContext? ToolWindow = null,
-  BackgroundBrowserReference? BackgroundBrowser = null
+  BackgroundBrowserReference? BackgroundBrowser = null,
+  int? ContextWindowOverrideTokens = null,
+  bool WebSearchEnabled = false,
+  string? DiagnosticTraceId = null
 );
 
 public sealed record ResumeSupervisionRunRequest(
@@ -164,7 +171,9 @@ public sealed record SupervisionRunEvent(
   string? RetryReason = null,
   long? DurationMilliseconds = null,
   [property: JsonIgnore]
-  AgenticRouter.Api.Chat.ToolWindowOutput? ToolWindow = null
+  AgenticRouter.Api.Chat.ToolWindowOutput? ToolWindow = null,
+  [property: JsonIgnore]
+  RecoveryDecisionEvent? RecoveryDecision = null
 );
 
 public static class SupervisionWorkItemStates
@@ -173,6 +182,7 @@ public static class SupervisionWorkItemStates
   public const string Active = "active";
   public const string Verifying = "verifying";
   public const string Completed = "completed";
+  public const string Deferred = "deferred";
   public const string Blocked = "blocked";
 }
 
@@ -203,8 +213,29 @@ public sealed record SupervisionWorkItemView(
   string? LastDiscrepancy,
   string? EvidenceSha256,
   string? RejectionReason = null,
-  string? RetryReason = null
-);
+  string? RetryReason = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  int? DeferredAtCompletedItems = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  int? AttemptCountAtDeferral = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? RecoveryCheckpoint = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? PlanOutline = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  IReadOnlyList<string>? SupervisorFindings = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  IReadOnlyList<SupervisionObservation>? Observations = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  IReadOnlyList<string>? SearchEvidenceKeys = null
+)
+{
+  [JsonIgnore]
+  public int AttemptsSinceDeferral => AttemptCount - (AttemptCountAtDeferral ?? 0);
+}
+
+public sealed record SupervisionObservation(string Kind, string Source, string Description, string Detail,
+  string? Path = null, string? Sha256 = null);
 
 public sealed record SupervisionTelemetryView(
   long DecompositionDurationMilliseconds,
@@ -265,12 +296,32 @@ public sealed record SupervisionRuntimeView(
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
   ExecutionCompletionReport? CompletionReport = null,
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-  string? CompletionCheckId = null
+  string? CompletionCheckId = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  IReadOnlyDictionary<string, string>? InferenceRoleBySession = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? FinalAnswerRole = null
 )
 {
-  [JsonIgnore]
-  public ExecutionInferenceMetrics? InferenceMetrics => InferenceMetricsBySession?.Values.Aggregate(
-    (ExecutionInferenceMetrics?)null, ExecutionInferenceMetrics.Combine);
+  public (ExecutionInferenceMetrics? Worker, ExecutionInferenceMetrics? Supervisor) GetInferenceMetricsByRole()
+  {
+    ExecutionInferenceMetrics? worker = null;
+    ExecutionInferenceMetrics? supervisor = null;
+    if (InferenceMetricsBySession is null || InferenceRoleBySession is null)
+      return (worker, supervisor);
+
+    foreach (var (sessionId, metrics) in InferenceMetricsBySession)
+    {
+      if (!InferenceRoleBySession.TryGetValue(sessionId, out var role))
+        return (null, null);
+
+      if (role == "worker")
+        worker = ExecutionInferenceMetrics.Combine(worker, metrics);
+      else if (role == "supervisor")
+        supervisor = ExecutionInferenceMetrics.Combine(supervisor, metrics);
+    }
+    return (worker, supervisor);
+  }
 
   public static SupervisionRuntimeView Empty(bool recoverableInCurrentProcess = true)
   {
@@ -317,9 +368,25 @@ public sealed record SupervisionRouteSnapshot(
   string? SupervisorInheritedGpuSelection = null,
   [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
   string? WorkerThinking = null,
-  string? Specialist = null
+  string? Specialist = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  int? WorkerContextWindowOverrideTokens = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? SupervisorHarness = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? SupervisorHarnessVersion = null,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+  bool WebSearchEnabled = false,
+  [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+  string? DiagnosticTraceId = null
 )
 {
+  [JsonIgnore]
+  public string EffectiveSupervisorHarness => SupervisorHarness ?? Harness;
+
+  [JsonIgnore]
+  public string EffectiveSupervisorHarnessVersion => SupervisorHarnessVersion ?? HarnessVersion;
+
   [JsonIgnore]
   public string EffectiveSupervisorProvider => SupervisorProvider ?? Provider;
 

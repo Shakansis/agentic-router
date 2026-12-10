@@ -1,3 +1,4 @@
+using AgenticRouter.Api.Platform;
 using AgenticRouter.Api.WorkspaceProfiles;
 
 namespace AgenticRouter.Api.Execution;
@@ -199,6 +200,17 @@ public sealed class ProcessPolicyService : IProcessPolicyService
       }
       var absoluteCandidate = Path.GetFullPath(pathCandidate, resolvedWorkingDirectory);
       await _workspace.ResolvePathAsync(absoluteCandidate, cancellationToken);
+    }
+
+    if (WindowsPythonStoreAlias.IsRedirector(executable))
+    {
+      var alternative = executableName.Equals("python3", StringComparison.OrdinalIgnoreCase) ? "python" : "python3";
+      var candidate = ResolveExecutable(alternative);
+      var guidance = candidate is not null && !WindowsPythonStoreAlias.IsRedirector(candidate)
+        ? $"Retry with '{alternative}' and the same arguments."
+        : "Use an installed Python interpreter available on the Host PATH.";
+      throw new LocalActionException("process-executable-unavailable",
+        $"'{executableName}' is the Microsoft Store Python shortcut. No script was started. {guidance}");
     }
 
     var command = arguments.FirstOrDefault() ?? string.Empty;

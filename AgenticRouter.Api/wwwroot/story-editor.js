@@ -155,6 +155,7 @@ function initializeStoryEditor() {
   document.getElementById("story-repetition-distance").addEventListener("input", renderStoryRepetitions);
   initializeStoryWordMenu();
   initializeStoryFiles();
+  initializeStoryContextReview();
   document.getElementById("story-confirm-import").addEventListener("click", () => {
     if (storyEditor.pendingImport) replaceStoryDraft(storyEditor.pendingImport);
   });
@@ -168,6 +169,7 @@ function initializeStoryEditor() {
 }
 
 function closeStoryEditor() {
+  storyReviewRequest?.abort();
   closeStoryViewMenu();
   document.getElementById("story-files-dialog").close();
   closeStoryWordMenu();
@@ -229,7 +231,7 @@ function storyStatus(message) {
 }
 
 function storyWords(text) {
-  return [...text.matchAll(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)];
+  return [...text.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*(?:['’-][\p{L}\p{N}][\p{L}\p{N}\p{M}]*)*/gu)];
 }
 
 function setStoryDisplayMode(mode) {
@@ -285,8 +287,10 @@ function updateStorySelection() {
   storyEditor.elements["story-selection-status"].textContent =
     `${storyWords(draft.value).length} words · ${draft.value.length.toLocaleString()} characters · `
     + (length ? `${length.toLocaleString()} selected${storyEditor.mode === "view" ? " in View" : ""}${length > 16000 ? " · Select at most 16,000 characters" : ""}` : "Select a passage in Raw or View");
-  const disabled = Boolean(storyEditor.controller || state.requestController)
-    || length < 1 || length > 16000;
+  const busy = Boolean(storyEditor.controller || state.requestController);
+  document.getElementById("story-update-review").disabled = busy;
+  document.getElementById("story-restart-review").disabled = busy;
+  const disabled = busy || length < 1 || length > 16000;
   storyEditor.elements["story-revise"].disabled = disabled;
   storyEditor.elements["story-rewrite"].disabled = disabled;
   storyEditor.elements["story-synonyms"].disabled = disabled;
@@ -306,6 +310,9 @@ function updateStorySelection() {
 function storyDraftChanged() {
   closeStoryViewMenu();
   storyEditor.revision++;
+  storyReviewRequest?.abort();
+  storyReviewDraftChanged();
+  scheduleStoryRecovery();
   storyEditor.viewSelection = null;
   storyEditor.undo = null;
   updateStorySelection();
@@ -453,7 +460,37 @@ function syncStoryComparisonScroll(source, fromScrollEvent = false) {
   }
 }
 
-async function requestStoryProposal(operation) {
+function renderStoryAlternatives(choices, replacement) {
+  const alternatives = storyEditor.elements["story-alternatives"];
+  alternatives.replaceChildren();
+  storyEditor.elements["story-replacement"].value = replacement;
+  setStoryProposalEditing(false);
+  renderStoryChanges();
+  for (const alternative of choices) {
+    if (choices.length === 1) break;
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "secondary-button";
+    button.textContent = alternative.text;
+    button.setAttribute("aria-pressed", String(alternative.text === replacement));
+    const item = document.createElement("div");
+    item.append(button);
+    if (alternative.explanation) {
+      const reason = document.createElement("small");
+      reason.textContent = alternative.explanation;
+      item.append(reason);
+    }
+    button.addEventListener("click", () => {
+      storyEditor.elements["story-replacement"].value = alternative.text;
+      renderStoryChanges();
+      alternatives.querySelectorAll("button").forEach(option => option.setAttribute("aria-pressed", String(option === button)));
+      updateStoryProposalControls();
+    });
+    alternatives.append(item);
+  }
+}
+
+async function requestStoryProposal(operation, seed, instruction = storyEditor.elements["story-instruction"].value) {
   if (storyEditor.controller || state.requestController) return;
   const draft = storyEditor.elements["story-document"];
   const { start, end } = currentStorySelection();
@@ -488,42 +525,19 @@ async function requestStoryProposal(operation) {
       body: JSON.stringify({
         workspaceId: state.conversationWorkspaceId ?? activeWorkspaceProfile()?.id,
         operation, document: draft.value, selectionStart: start, selectionEnd: end,
-        instruction: storyEditor.elements["story-instruction"].value || null,
+        instruction: instruction || null,
         model: elements.modelSelector.value,
-        thinking: elements.thinkingSelector.value || null
+        thinking: elements.thinkingSelector.value || null,
+        seed
       })
     });
     if (controller.signal.aborted || storyEditor.controller !== controller) return;
     if (result.original !== original || !result.alternatives?.length) throw new Error("The proposal did not match the selected passage.");
-    storyEditor.proposal = snapshot;
+    storyEditor.proposal = { ...snapshot, seed: result.seed ?? seed ?? null };
     storyEditor.elements["story-proposal-model"].textContent = `RPG storytelling · ${result.model ?? "Selected model"}`;
-    const alternatives = storyEditor.elements["story-alternatives"];
-    alternatives.replaceChildren();
-    storyEditor.elements["story-replacement"].value = result.alternatives[0].text;
-    setStoryProposalEditing(false);
-    renderStoryChanges();
-    for (const [index, alternative] of result.alternatives.entries()) {
-      if (result.alternatives.length === 1) break;
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "secondary-button";
-      button.textContent = alternative.text;
-      button.setAttribute("aria-pressed", String(index === 0));
-      const item = document.createElement("div");
-      item.append(button);
-      if (alternative.explanation) {
-        const reason = document.createElement("small");
-        reason.textContent = alternative.explanation;
-        item.append(reason);
-      }
-      button.addEventListener("click", () => {
-        storyEditor.elements["story-replacement"].value = alternative.text;
-        renderStoryChanges();
-        alternatives.querySelectorAll("button").forEach(option => option.setAttribute("aria-pressed", String(option === button)));
-        updateStoryProposalControls();
-      });
-      alternatives.append(item);
-    }
+    storyEditor.proposal.alternatives = result.alternatives;
+    renderStoryAlternatives(result.alternatives, result.alternatives[0].text);
+    scheduleStoryRecovery();
     storyEditor.elements["story-comparison"].showModal();
     reportToolActivity("Proposal generated. Waiting for review and Apply.");
     storyStatus(snapshot.revision === storyEditor.revision
@@ -592,7 +606,7 @@ const storyCommonWords = new Set(("a o as os um uma uns umas de da do das dos e 
   + "at for from with without is was were be been it its he she they we you his her their my that this "
   + "these those not but as by had has have").split(/\s+/));
 
-function renderStoryRepetitions() {
+async function renderStoryRepetitions() {
   closeStoryWordMenu();
   const draft = storyEditor.elements["story-document"];
   const revision = storyEditor.revision;
@@ -603,12 +617,24 @@ function renderStoryRepetitions() {
   }
   const maximumDistance = Number(distance.value);
   const groups = new Map();
-  for (const [index, match] of storyWords(draft.value).entries()) {
-    const word = match[0].normalize("NFC").toLocaleLowerCase("pt-BR");
-    if (storyEditor.ignoredWords.has(word)) continue;
-    if (storyEditor.elements["story-ignore-common"].checked && storyCommonWords.has(word)) continue;
-    if (!groups.has(word)) groups.set(word, []);
-    groups.get(word).push({ start: match.index, end: match.index + match[0].length, index });
+  let passages;
+  try { passages = await storyProse(); }
+  catch (error) {
+    if (revision === storyEditor.revision) storyEditor.elements["story-repetition-results"].textContent = error.message;
+    return;
+  }
+  if (revision !== storyEditor.revision || maximumDistance !== Number(distance.value)) return;
+  let index = -1;
+  for (const passage of passages) {
+    for (const match of storyWords(passage.text)) {
+      index++;
+      const word = match[0].normalize("NFC").toLocaleLowerCase("pt-BR");
+      if (storyEditor.ignoredWords.has(word)) continue;
+      if (storyEditor.elements["story-ignore-common"].checked && storyCommonWords.has(word)) continue;
+      if (!groups.has(word)) groups.set(word, []);
+      const range = storyTextRange(passage, match.index, match[0].length);
+      if (range) groups.get(word).push({ ...range, index });
+    }
   }
   const repeated = [...groups].map(([word, occurrences]) => [word, occurrences.filter((item, index) =>
     index > 0 && item.index - occurrences[index - 1].index <= maximumDistance
@@ -796,6 +822,7 @@ function replaceStoryDraft(imported) {
     return;
   }
   cancelStoryProposal();
+  storyEditor.review = null;
   storyEditor.ignoredWords.clear();
   storyEditor.highlightedWord = null;
   renderStoryIgnoredWords();

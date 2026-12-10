@@ -48,6 +48,8 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       );
       StringAssert.Contains(deterministicFallback, "router.model-harness-fallback");
       StringAssert.Contains(deterministicFallback, "deterministic Native fallback");
+      var defaultReview = await ReviewAsync(deterministicFallback);
+      Assert.AreEqual("native-default", defaultReview.Summary.RoutingEvidence!.SelectionBasis);
       Assert.HasCount(0, _environment.FakeCloud.Requests);
 
       var startedAt = new DateTimeOffset(2026, 8, 23, 21, 0, 0, TimeSpan.Zero);
@@ -89,6 +91,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       Assert.AreEqual("alpha:latest", firstReview.Summary.RoutingEvidence.SelectedModel);
       Assert.AreEqual(HarnessIds.Native, firstReview.Summary.RoutingEvidence.SelectedHarness);
       Assert.IsFalse(firstReview.Summary.RoutingEvidence.Fallback);
+      Assert.AreEqual("exact-model", firstReview.Summary.RoutingEvidence.SelectionBasis);
       Assert.IsTrue(firstReview.Summary.RoutingEvidence.SupportingRunIds.Contains(
         available.RunId,
         StringComparer.OrdinalIgnoreCase
@@ -106,6 +109,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
         retainedReview.Summary.RoutingEvidence!.RecommendationId
       );
       Assert.AreEqual(HarnessIds.Native, retainedReview.Summary.RoutingEvidence.SelectedHarness);
+      Assert.AreEqual("exact-model", retainedReview.Summary.RoutingEvidence.SelectionBasis);
 
       var correctness = await ExecuteAsync(
         "router-session-correctness",
@@ -120,7 +124,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       Assert.AreEqual(HarnessIds.Codex, correctnessReview.Summary.RoutingEvidence.SelectedHarness);
 
       var aggregate = await ExecuteAsync(
-        "router-session-aggregate",
+        "router-session-general",
         "architect the service boundaries",
         autoModelHarness: true
       );
@@ -128,6 +132,11 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       var aggregateReview = await ReviewAsync(aggregate);
       Assert.AreEqual("beta:code", aggregateReview.Summary.SelectedModel);
       Assert.IsTrue(aggregateReview.Summary.RoutingEvidence!.Fallback);
+      Assert.AreEqual("other-models", aggregateReview.Summary.RoutingEvidence.SelectionBasis);
+      Assert.AreEqual(aggregateReview.Summary.SelectedModel, aggregateReview.Summary.RoutingEvidence.SelectedModel);
+      var repeated = await ExecuteAsync("router-session-general", "architect the service boundaries", autoModelHarness: true);
+      StringAssert.Contains(repeated, "no mid-session rerouting was performed");
+      Assert.AreEqual("beta:code", (await ReviewAsync(repeated)).Summary.RoutingEvidence!.SelectedModel);
 
       using (var customProfile = await routingClient.PutAsJsonAsync(
         "api/benchmarks/scoring-profile",
@@ -161,16 +170,45 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
 
       await Page.GotoAsync("/");
       await Page.Locator("[data-mode=\"execute\"]").ClickAsync();
-      await Page.Locator("#harness-selector").SelectOptionAsync("auto-model-harness");
+      await Page.SelectComposerOptionAsync("#harness-selector", "auto-model-harness");
       await Expect(Page.Locator("#harness-selector option:checked"))
         .ToHaveTextAsync("Auto Model × Harness");
       await Expect(Page.Locator("#model-selector")).ToBeDisabledAsync();
       await Expect(Page.Locator("#composer-status"))
         .ToContainTextAsync("Auto Model × Harness");
-      await Page.EvaluateAsync(
-        "sessionId => openChangeReview(sessionId)",
-        firstReview.Summary.Id
-      );
+      var firstUrl = $"**/api/execution-sessions/{firstReview.Summary.Id}/review";
+      var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+      await Page.RouteAsync(firstUrl, async route =>
+      {
+        started.TrySetResult();
+        await resume.Task;
+        await route.ContinueAsync();
+      });
+      var openingFirst = Page.EvaluateAsync("id => openChangeReview(id)", firstReview.Summary.Id);
+      try
+      {
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(8));
+        await Page.Locator("#close-change-review").ClickAsync();
+        await Page.EvaluateAsync("id => openChangeReview(id)", aggregateReview.Summary.Id);
+      }
+      finally
+      {
+        resume.TrySetResult();
+        await openingFirst;
+        await Page.UnrouteAsync(firstUrl);
+      }
+      Assert.AreEqual(aggregateReview.Summary.Id, await Page.EvaluateAsync<string>("() => state.activeReview.summary.id"));
+      await Expect(Page.Locator(".change-review-summary")).ToContainTextAsync("architect the service boundaries");
+      foreach (var (review, label) in new[] {
+        (defaultReview, "Native default without benchmark evidence"),
+        (aggregateReview, "Estimated from other models"),
+        (firstReview, "Measured on this model")
+      })
+      {
+        await Page.EvaluateAsync("sessionId => openChangeReview(sessionId)", review.Summary.Id);
+        await Expect(Page.Locator(".routing-evidence")).ToContainTextAsync(label);
+      }
       await Expect(Page.Locator(".routing-evidence"))
         .ToContainTextAsync("alpha:latest × Native");
       await Page.Locator(".routing-evidence details > summary").ClickAsync();
@@ -325,7 +363,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     Assert.IsFalse(
       claudeCode["definition"]!["capabilities"]!["supportsSandbox"]!.GetValue<bool>()
     );
-    Assert.IsFalse(
+    Assert.IsTrue(
       claudeCode["definition"]!["capabilities"]!["supportsSteering"]!.GetValue<bool>()
     );
   }
@@ -448,17 +486,26 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   }
 
   [TestMethod]
+  [DataRow(1, 32_768, 4_096)]
+  [DataRow(2, 8_192, 1_024)]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task LegacyBenchmarkContextProfileMigratesTo32kOnce()
+  public async Task LegacyRuntimeProfilesMigrateToOneWindow(int schema, int benchmarkWindow, int benchmarkOutput)
   {
     var legacy = JsonNode.Parse(_environment.BaselineSettings.ToJson())!.AsObject();
     var runtime = legacy["ollamaRuntime"]!.AsObject();
-    runtime["profileSchemaVersion"] = 1;
+    runtime["profileSchemaVersion"] = schema;
     var benchmark = runtime["roleDefaults"]!["benchmark"]!.AsObject();
+    benchmark.Remove("contextTokens");
     benchmark["minimumContextTokens"] = 4_096;
     benchmark["targetContextTokens"] = 8_192;
     benchmark["maximumContextTokens"] = 16_384;
     benchmark["outputTokenLimit"] = 1_024;
+    var primary = runtime["roleDefaults"]!["primary"]!.AsObject();
+    primary.Remove("contextTokens");
+    primary["minimumContextTokens"] = 4_096;
+    primary["targetContextTokens"] = 8_192;
+    primary["maximumContextTokens"] = 32_768;
+    primary["outputTokenLimit"] = 12_288;
     await File.WriteAllTextAsync(
       _environment.SettingsPath,
       legacy.ToJsonString(TestJson.Options) + "\n"
@@ -468,18 +515,23 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
 
     var migrated = await GetSettingsJsonAsync();
     var migratedRuntime = migrated["ollamaRuntime"]!.AsObject();
-    Assert.AreEqual(2, migratedRuntime["profileSchemaVersion"]!.GetValue<int>());
+    Assert.AreEqual(3, migratedRuntime["profileSchemaVersion"]!.GetValue<int>());
     var migratedBenchmark = migratedRuntime["roleDefaults"]!["benchmark"]!.AsObject();
-    Assert.AreEqual(32_768, migratedBenchmark["minimumContextTokens"]!.GetValue<int>());
-    Assert.AreEqual(32_768, migratedBenchmark["targetContextTokens"]!.GetValue<int>());
-    Assert.AreEqual(40_960, migratedBenchmark["maximumContextTokens"]!.GetValue<int>());
-    Assert.AreEqual(4_096, migratedBenchmark["outputTokenLimit"]!.GetValue<int>());
+    Assert.AreEqual(benchmarkWindow, migratedBenchmark["contextTokens"]!.GetValue<int>());
+    Assert.AreEqual(benchmarkOutput, migratedBenchmark["outputTokenLimit"]!.GetValue<int>());
+
+    var migratedPrimary = migratedRuntime["roleDefaults"]!["primary"]!.AsObject();
+    Assert.AreEqual(8_192, migratedPrimary["contextTokens"]!.GetValue<int>());
+    Assert.AreEqual(8_191, migratedPrimary["outputTokenLimit"]!.GetValue<int>());
+    Assert.IsFalse(migratedPrimary.ContainsKey("minimumContextTokens"));
+    Assert.IsFalse(migratedPrimary.ContainsKey("targetContextTokens"));
+    Assert.IsFalse(migratedPrimary.ContainsKey("maximumContextTokens"));
 
     var persisted = JsonNode.Parse(
       await File.ReadAllTextAsync(_environment.SettingsPath)
     )!.AsObject();
     Assert.AreEqual(
-      2,
+      3,
       persisted["ollamaRuntime"]!["profileSchemaVersion"]!.GetValue<int>()
     );
   }
@@ -2999,6 +3051,48 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   }
 
   [TestMethod]
+  [DataRow("unquoted-assets", true)]
+  [DataRow("commented-assets", false)]
+  [DoNotParallelize]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public async Task RealLifeProblemCreditsAssetsLoadedByTheBrowser(string variant, bool shouldLoad)
+  {
+    _environment.FakeOllama.SetRealLifeProblemFailureMode(variant);
+    try
+    {
+      using var client = new HttpClient { BaseAddress = _environment.BaseUri, Timeout = TimeSpan.FromSeconds(110) };
+      using var response = await client.PostAsJsonAsync("api/benchmarks/suite-runs",
+        new BenchmarkSuiteRunRequest(
+          "qwen3-coder:30b", [HarnessIds.Native], BenchmarkSuiteIds.RealLifeProblem,
+          BenchmarkSuiteIds.RealLifeProblemVersion, TimeoutSeconds: 75, ModelExecutionPermissionGranted: true
+        ));
+      response.EnsureSuccessStatusCode();
+      var result = await response.Content.ReadFromJsonAsync<BenchmarkSuiteRunResult>();
+      Assert.IsNotNull(result);
+      var test = result.HarnessResults.Single().Tests.Single();
+
+      var entryPoint = Path.Combine(test.Run.WorkspacePath, "snake-game", "index.html");
+      await Page.GotoAsync(new Uri(entryPoint).AbsoluteUri);
+      Assert.AreEqual(shouldLoad, await Page.EvaluateAsync<bool>("() => getComputedStyle(document.body).display === 'grid'"));
+      var canvas = Page.Locator("#game");
+      var before = await canvas.EvaluateAsync<string>("c => c.toDataURL()");
+      await Page.Locator("#start").ClickAsync();
+      var after = await canvas.EvaluateAsync<string>("c => c.toDataURL()");
+      Assert.AreEqual(shouldLoad, before != after);
+
+      var facts = test.RawResult.ValidationFacts!;
+      Assert.AreEqual(shouldLoad ? BenchmarkResultStatusIds.Pass : BenchmarkResultStatusIds.Fail, test.RawResult.Status);
+      Assert.AreEqual(shouldLoad ? "passed" : "failed", facts["browserValidation"]);
+      Assert.AreEqual(shouldLoad ? "app.js" : "", facts["referencedScripts"]);
+      Assert.AreEqual(shouldLoad ? "styles.css" : "", facts["referencedStyles"]);
+    }
+    finally
+    {
+      _environment.FakeOllama.Reset();
+    }
+  }
+
+  [TestMethod]
   [DoNotParallelize]
   [Timeout(120_000, CooperativeCancellation = true)]
   public async Task RealLifeProblemFailsWhenGeneratedGameReferencesAMissingLocalAsset()
@@ -3302,7 +3396,8 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       .ToContainTextAsync("The final report was incomplete or inconsistent with the observed result.");
     await Expect(Page.Locator("#benchmark-result-detail > .benchmark-outcome-summary")).ToHaveCountAsync(0);
     await Expect(failedTest.Locator(".benchmark-evidence-grid").First).ToBeHiddenAsync();
-    await failedTest.ScreenshotAsync(new() { Path = Path.Combine(Path.GetTempPath(), "ar-benchmark-friendly-failure.png") });
+    await failedTest.ScrollIntoViewIfNeededAsync();
+    await Page.ScreenshotAsync(new() { Path = Path.Combine(Path.GetTempPath(), "ar-benchmark-friendly-failure.png") });
     await failedTest.Locator(".benchmark-test-advanced > summary").ClickAsync();
     await Expect(failedTest.Locator(".benchmark-evidence-grid").First).ToBeVisibleAsync();
     await Expect(failedTest.Locator(".benchmark-test-advanced")).ToContainTextAsync("misleading");
@@ -4234,7 +4329,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   {
     var settings = await GetSettingsJsonAsync();
     var defaultContext = settings["ollamaRuntime"]!["roleDefaults"]!["benchmark"]![
-      "targetContextTokens"
+      "contextTokens"
     ]!.GetValue<int>();
     var defaultGpu = settings["defaultGpu"]!.GetValue<string>();
     var selectedGpu = defaultGpu == "auto" ? "ollama:0" : "auto";
@@ -4711,7 +4806,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
 
     await Page.Locator("[data-mode=\"execute\"]").ClickAsync();
     await Expect(harness).ToBeEnabledAsync();
-    await harness.SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await Expect(Page.Locator("#composer-status")).ToContainTextAsync(
       "Codex"
     );
@@ -4736,11 +4831,11 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
         document.RootElement.GetProperty("webSource").GetString()
       );
     }
-    await harness.SelectOptionAsync("opencode");
+    await Page.SelectComposerOptionAsync("#harness-selector", "opencode");
     await Expect(Page.Locator("#composer-status")).ToContainTextAsync(
       "OpenCode"
     );
-    await harness.SelectOptionAsync("claude-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "claude-code");
     await Expect(Page.Locator("#composer-status")).ToContainTextAsync(
       "Claude Code"
     );
@@ -4762,7 +4857,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync(model);
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Page.EvaluateAsync(
       """
       () => {
@@ -5097,7 +5192,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.ClaudeCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.ClaudeCode);
     await StartMessageAsync("claude slow watchdog tool recovery");
 
     await Expect(Page.Locator(
@@ -5131,7 +5226,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.ClaudeCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.ClaudeCode);
     await StartMessageAsync(
       "claude git failure recovery"
     );
@@ -5229,7 +5324,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
 
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.Codex);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Codex);
     await SendMessageAsync("create codex file");
     await Expect(Page.Locator("[data-event-type=\"error\"]")).ToHaveCountAsync(0);
     await Expect(Page.Locator("[data-event-type=\"response.completed\"]")).ToHaveCountAsync(1);
@@ -5297,7 +5392,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.ClaudeCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.ClaudeCode);
 
     await StartMessageAsync("long claude task");
     var invocationPath = Path.Combine(
@@ -5323,7 +5418,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("ask");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.ClaudeCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.ClaudeCode);
 
     await StartMessageAsync("claude approval");
     var approval = Page.Locator(".action-approval").Last;
@@ -5414,7 +5509,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("opencode");
+    await Page.SelectComposerOptionAsync("#harness-selector", "opencode");
 
     await SendMessageAsync("opencode deterministic turn");
 
@@ -5785,7 +5880,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("opencode");
+    await Page.SelectComposerOptionAsync("#harness-selector", "opencode");
 
     await StartMessageAsync("long opencode");
     await Expect(Page.Locator("#attach-image")).ToBeDisabledAsync();
@@ -5865,7 +5960,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
 
     await SendMessageAsync("qwen code deterministic turn");
 
@@ -6086,7 +6181,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await _environment.RestartApplicationAsync();
     var effective = Math.Min(262144, modelMaximum);
     var runtime = _environment.BaselineSettings.OllamaRuntime;
-    var largeContextProfile = new TestOllamaRoleRuntimeSettings(8_192, 262_144, 262_144, 300, 4_096);
+    var largeContextProfile = new TestOllamaRoleRuntimeSettings(262_144, 300, 4_096);
     using var saved = await _environment.PutSettingsAsync(
       _environment.BaselineSettings with
       {
@@ -6141,7 +6236,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
     var response = await Page.RunAndWaitForResponseAsync(
       () => SendMessageAsync("activity details qwen code"),
       response => response.Url.Contains("/api/chat/stream", StringComparison.Ordinal));
@@ -6295,7 +6390,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("ask");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
 
     await SendMessageAsync("unmappable permission qwen code");
 
@@ -6383,7 +6478,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("ask");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
 
     await StartMessageAsync(prompt);
     var approval = Page.Locator(".action-approval").Last;
@@ -6512,7 +6607,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await StartMessageAsync(prompt);
 
     var panel = Page.Locator("#user-input-panel");
@@ -6608,7 +6703,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.Native);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Native);
     await StartMessageAsync("global user input native");
 
     var panel = Page.Locator("#user-input-panel");
@@ -6709,7 +6804,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       await Page.GotoAsync("/");
       await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
       await SetExecuteModeAsync("ask");
-      await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+      await Page.SelectComposerOptionAsync("#harness-selector", harness);
       await StartMessageAsync(prompt);
 
       var panel = Page.Locator("#user-input-panel");
@@ -6742,7 +6837,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("ask");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
 
     await StartMessageAsync(prompt);
     var approval = Page.Locator(".action-approval").Last;
@@ -6845,7 +6940,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("qwen-code");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
 
     await StartMessageAsync("long qwen code");
     await Expect(
@@ -7326,7 +7421,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await StartMessageAsync("create codex file");
     var firstAssistant = Page.Locator(".message.assistant").Last;
@@ -7568,7 +7663,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.Codex);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Codex);
     await SendMessageAsync("codex interrupted reasoning fixture");
     await Expect(Page.Locator(".message.assistant .assistant-answer").Last)
       .ToContainTextAsync("REASONING_ORDER_OK");
@@ -7593,13 +7688,140 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   }
 
   [TestMethod]
+  [Timeout(45_000, CooperativeCancellation = true)]
+  public async Task ChatCanSteerASilentNativeInference()
+  {
+    const string prompt = "Native steering fixture: respond when redirected in Chat.";
+    const string message = "Please confirm the steering proof now.";
+    var silent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    _environment.FakeOllama.BeforeChatResponse = request =>
+    {
+      if (!request.Messages.Any(item => item.Role == "user" && item.Content == prompt)
+        || request.Messages.Any(item => item.Content == NativeSteeringTurn.MessagePrefix + message))
+        return Task.CompletedTask;
+      silent.TrySetResult();
+      return release.Task;
+    };
+    try
+    {
+      await Page.GotoAsync("/");
+      await Page.Locator("[data-mode=chat]").ClickAsync();
+      await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+      await StartMessageAsync(prompt);
+      await silent.Task.WaitAsync(TimeSpan.FromSeconds(15));
+      await Page.Locator("#message-input").FillAsync(message);
+      await Page.Locator("#send-button").ClickAsync();
+      var receipt = await Page.RunAndWaitForResponseAsync(
+        () => Page.Locator(".message-buffer-action[data-action=steer]").ClickAsync(),
+        item => item.Url.EndsWith("/api/harnesses/native/steer", StringComparison.Ordinal));
+      Assert.AreEqual(200, receipt.Status, await receipt.TextAsync());
+      await Expect(Page.Locator("#messages")).ToContainTextAsync("Steering proof confirmed.");
+    }
+    finally
+    {
+      _environment.FakeOllama.BeforeChatResponse = null;
+      release.TrySetResult();
+    }
+  }
+
+  [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task NativeSteerReplacesSilentInferenceWithinTheActiveTurn(bool cancelBeforeReceipt)
+  {
+    const string prompt = "Native steering fixture: read steering-proof.txt, then report the finding.";
+    const string message = "Please confirm the steering proof now.";
+    const string providerMessage = NativeSteeringTurn.MessagePrefix + message;
+    const string proof = "Existing tool result must stay in the active turn.";
+    var proofPath = Path.Combine(_environment.WorkspaceDirectory, "steering-proof.txt");
+    await File.WriteAllTextAsync(proofPath, proof);
+    var silent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseOriginal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var redirected = new TaskCompletionSource<RecordedChatRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseRedirected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    _environment.FakeOllama.BeforeChatResponse = request =>
+    {
+      if (!request.Messages.Any(item => item.Role == "user" && item.Content == prompt))
+        return Task.CompletedTask;
+      if (request.Messages.Any(item => item.Role == "user" && item.Content == providerMessage))
+      {
+        redirected.TrySetResult(request);
+        return releaseRedirected.Task;
+      }
+      if (!request.Messages.Any(item => item.Role == "tool")) return Task.CompletedTask;
+      silent.TrySetResult();
+      return releaseOriginal.Task;
+    };
+
+    try
+    {
+      await Page.GotoAsync("/");
+      await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+      await SetExecuteModeAsync("auto");
+      await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Native);
+      await Page.Locator("#send-strategy-toggle").ClickAsync();
+      await Page.Locator("#send-strategy-menu [data-send-strategy=direct]").ClickAsync();
+      await StartMessageAsync(prompt);
+      try
+      {
+        await silent.Task.WaitAsync(TimeSpan.FromSeconds(10));
+      }
+      catch (TimeoutException)
+      {
+        var observed = _environment.FakeOllama.Requests.TakeLast(5).Select(item =>
+          string.Join(" | ", item.Messages.Where(message => message.Role is "user" or "tool")
+            .Select(message => $"{message.Role}: {message.Content[..Math.Min(140, message.Content.Length)]}")));
+        Assert.Fail($"Native did not dispatch the silent inference. {string.Join(" / ", observed)}\n"
+          + await Page.Locator("#messages").InnerTextAsync());
+      }
+
+      await Page.Locator("#message-input").FillAsync(message);
+      await Page.Locator("#send-button").ClickAsync();
+      var steer = Page.Locator(".message-buffer-action[data-action=\"steer\"]");
+      await Expect(steer).ToBeEnabledAsync();
+      var response = Page.WaitForResponseAsync(item => item.Url.EndsWith("/api/harnesses/native/steer", StringComparison.Ordinal));
+      await steer.ClickAsync();
+      var continuation = await redirected.Task.WaitAsync(TimeSpan.FromSeconds(15));
+      Assert.IsFalse(response.IsCompleted, "Receipt arrived while the steered provider request was still silent.");
+      Assert.IsTrue(continuation.Messages.Any(item => item.Role == "tool" && item.Content.Contains(proof, StringComparison.Ordinal)));
+      Assert.HasCount(1, continuation.Messages.Where(item => item.Role == "user" && item.Content == providerMessage));
+
+      if (cancelBeforeReceipt)
+      {
+        await Page.Locator("#cancel-request").ClickAsync();
+        Assert.AreEqual(409, (await response).Status);
+        await Expect(Page.Locator(".steered-message.failed")).ToContainTextAsync(message);
+        await Expect(Page.Locator(".message-buffer-item")).ToContainTextAsync(message);
+      }
+      else
+      {
+        releaseRedirected.TrySetResult();
+        Assert.AreEqual(200, (await response).Status);
+        await Expect(Page.Locator(".message.assistant .activity").Last).ToHaveAttributeAsync("data-terminal", "true");
+        await Expect(Page.Locator("#messages")).ToContainTextAsync("Steering proof confirmed.");
+        await Expect(Page.Locator("#messages")).Not.ToContainTextAsync("Superseded answer.");
+        await Expect(Page.Locator(".message-buffer-item")).ToHaveCountAsync(0);
+      }
+    }
+    finally
+    {
+      _environment.FakeOllama.BeforeChatResponse = null;
+      releaseOriginal.TrySetResult();
+      releaseRedirected.TrySetResult();
+      File.Delete(proofPath);
+    }
+  }
+
+  [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task CodexSteerTargetsTheExactActiveTurnAndRemainsVisibleInTheConversation()
   {
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.Codex);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Codex);
 
     await StartMessageAsync("long codex turn");
     var initialUserMessage = Page.Locator("#messages > .message.user").Last;
@@ -7694,7 +7916,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await StartMessageAsync(prompt);
     await Expect(Page.Locator(".message.assistant .assistant-reasoning-body").Last)
       .ToContainTextAsync("Inspecting", new() { Timeout = 10_000 });
@@ -7731,7 +7953,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.Codex);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Codex);
     await StartMessageAsync("long codex turn hold after steer");
     await Expect(Page.Locator(".message.assistant .assistant-reasoning-body").Last)
       .ToContainTextAsync("Inspecting", new() { Timeout = 10_000 });
@@ -7763,7 +7985,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.QwenCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.QwenCode);
 
     await StartMessageAsync("long qwen code");
     await Expect(Page.Locator(".message.assistant .assistant-reasoning-body").Last)
@@ -7803,7 +8025,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.QwenCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.QwenCode);
     await StartMessageAsync("long qwen code");
     await Expect(Page.Locator(".message.assistant .assistant-reasoning-body").Last)
       .ToContainTextAsync("Inspecting", new() { Timeout = 10_000 });
@@ -7819,58 +8041,28 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   }
 
   [TestMethod]
-  [DataRow(HarnessIds.ClaudeCode, "long claude task", "Claude Code", 1440)]
-  [DataRow(HarnessIds.ClaudeCode, "long claude task", "Claude Code", 390)]
+  [DataRow(1440)]
+  [DataRow(390)]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task SteerExplainsWhyItIsDisabledForQueueOnlyHarnesses(
-    string harness,
-    string prompt,
-    string harnessLabel,
-    int viewportWidth
-  )
+  public async Task ClaudeSteeringResumesTheActiveTurnAtBothViewportWidths(int viewportWidth)
   {
     await Page.SetViewportSizeAsync(viewportWidth, 900);
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.ClaudeCode);
 
-    await StartMessageAsync(prompt);
-    await Expect(Page.Locator("#cancel-request")).ToBeVisibleAsync();
-    await Page.Locator("#message-input").FillAsync("supplemental message");
+    await StartMessageAsync("long claude task");
+    await Expect(Page.Locator(".message.assistant .activity").Last).ToContainTextAsync("Claude Code native event retained", new() { Timeout = 15_000 });
+    await Page.Locator("#message-input").FillAsync("Please report now. CLAUDE_STEERING_FIXTURE");
     await Page.Locator("#send-button").ClickAsync();
     var steer = Page.Locator(".message-buffer-action[data-action=\"steer\"]");
-    var steerTooltip = Page.Locator(".message-buffer-action-tooltip");
-    var explanation =
-      $"Steer is unavailable for {harnessLabel} in this integration. Keep this message queued.";
-    await Expect(steer).ToBeDisabledAsync();
-    await Expect(steer).ToHaveAttributeAsync(
-      "title",
-      explanation
-    );
-    await Expect(steerTooltip).ToHaveAttributeAsync("data-tooltip", explanation);
-    await Expect(steerTooltip).ToHaveAttributeAsync("tabindex", "0");
-    var tooltip = Page.Locator("#message-buffer-floating-tooltip");
-    await steerTooltip.FocusAsync();
-    await Expect(tooltip).ToBeVisibleAsync();
-    await steerTooltip.BlurAsync();
-    await Expect(tooltip).ToBeHiddenAsync();
-    await steerTooltip.HoverAsync();
-    await Expect(tooltip).ToBeVisibleAsync();
-    await Expect(tooltip).ToHaveTextAsync(explanation);
-    await Expect(steerTooltip).ToHaveAttributeAsync("aria-describedby", "message-buffer-floating-tooltip");
-    Assert.IsTrue(await tooltip.EvaluateAsync<bool>("el => el.matches(':popover-open')"));
-    Assert.IsTrue(await tooltip.EvaluateAsync<bool>("el => { const r=el.getBoundingClientRect(); const list=document.querySelector('.message-buffer-list').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight && r.right <= innerWidth && r.top < list.top; }"));
-    // Verify actual painting outside the scrolling list, not just a z-index value.
-    Assert.IsTrue(await tooltip.EvaluateAsync<bool>("el => { el.style.pointerEvents='auto'; const r=el.getBoundingClientRect(); const painted=document.elementFromPoint(r.left+10,r.top+5) === el; el.style.pointerEvents=''; return painted; }"));
-    await steerTooltip.FocusAsync();
-    await steerTooltip.PressAsync("Escape");
-    await Expect(tooltip).ToBeHiddenAsync();
-    await steerTooltip.BlurAsync();
-    await steerTooltip.FocusAsync();
-    await Expect(tooltip).ToBeVisibleAsync();
-    await Page.Locator("#cancel-request").ClickAsync();
-    await Expect(Page.Locator("#send-button-label")).ToHaveTextAsync("Send");
+    await Expect(steer).ToBeEnabledAsync();
+    var receipt = await Page.RunAndWaitForResponseAsync(() => steer.ClickAsync(),
+      item => item.Url.EndsWith("/api/harnesses/claude-code/steer", StringComparison.Ordinal));
+    Assert.AreEqual(200, receipt.Status, await receipt.TextAsync());
+    await Expect(Page.Locator("#messages")).ToContainTextAsync("Claude steering confirmed.");
+    await Expect(Page.Locator(".message-buffer-item")).ToHaveCountAsync(0);
   }
 
   [TestMethod]
@@ -7960,7 +8152,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.OpenCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.OpenCode);
     await StartMessageAsync(prompt);
     await Expect(Page.Locator(".message.assistant .assistant-reasoning-body").Last)
       .ToContainTextAsync("Inspecting long OpenCode task", new() { Timeout = 10_000 });
@@ -8018,7 +8210,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await Page.Locator("#image-input").SetInputFilesAsync(imagePath);
 
     await StartMessageAsync("codex live context usage");
@@ -8087,7 +8279,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     for (var turn = 0; turn < 2; turn++)
     {
       await SendMessageAsync("codex footer token totals");
@@ -8119,7 +8311,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await SendMessageAsync("execute create file");
     var footer = Page.Locator(".execution-session-footer").Last;
     await Expect(footer).ToBeVisibleAsync();
@@ -8150,6 +8342,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
   [DataRow("responses stream only buffered")]
   [DataRow("responses missing usage")]
   [DataRow("responses nonstream first")]
+  [DataRow("responses nonstream first untimed")]
   [DataRow("native generate")]
   [DataRow("native generate malformed metadata")]
   [DataRow("native generate large input")]
@@ -8163,7 +8356,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await SendMessageAsync("harness HTTP metrics " + fixture);
     var footer = Page.Locator(".execution-session-footer").Last;
     var executionId = await Page.EvaluateAsync<string>("() => state.latestExecutionSessionId");
@@ -8178,13 +8371,25 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
       Assert.IsTrue(calls.All(call => call.Limit is > 0 and < 16_384),
         "The Host must cap generation to actual input headroom without changing the context window.");
     }
-    if (fixture.Contains("server failure last", StringComparison.Ordinal)
-      || fixture.Contains("all rejected", StringComparison.Ordinal))
+    if (fixture.Contains("server failure last", StringComparison.Ordinal))
     {
-      var diagnostic = fixture.Contains("all rejected", StringComparison.Ordinal)
-        ? "Inference returned HTTP 400." : "Inference returned HTTP 500.";
       Assert.IsNull(metrics["outputTokens"]);
       Assert.IsNull(metrics["tokensPerSecond"]);
+      Assert.AreEqual("Inference returned HTTP 500.", metrics["telemetryError"]!.GetValue<string>());
+      Assert.AreEqual(100L, metrics["partial"]!["outputTokens"]!.GetValue<long>());
+      Assert.AreEqual(25d, metrics["partial"]!["tokensPerSecond"]!.GetValue<double>());
+      await Expect(footer.Locator("[data-metric=tokens][data-metric-state=partial]")).ToContainTextAsync("100tokens · partial");
+      var rate = footer.Locator("[data-metric=throughput][data-metric-state=partial]");
+      await Expect(rate).ToContainTextAsync("25.00tok/s · partial");
+      await Expect(rate).ToHaveAttributeAsync("title", new Regex("Inference returned HTTP 500"));
+      return;
+    }
+    if (fixture.Contains("all rejected", StringComparison.Ordinal))
+    {
+      const string diagnostic = "Inference returned HTTP 400.";
+      Assert.IsNull(metrics["outputTokens"]);
+      Assert.IsNull(metrics["tokensPerSecond"]);
+      Assert.IsNull(metrics["partial"]);
       Assert.AreEqual(diagnostic, metrics["telemetryError"]!.GetValue<string>());
       await Expect(footer.Locator("[data-metric=tokens], [data-metric=throughput]")).ToHaveCountAsync(2);
       foreach (var name in new[] { "tokens", "throughput" })
@@ -8203,6 +8408,15 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     }
     Assert.AreEqual(100L, metrics["outputTokens"]!.GetValue<long>());
     await Expect(footer.Locator("[data-metric=tokens]")).ToContainTextAsync("100");
+    if (fixture.Contains("untimed", StringComparison.Ordinal))
+    {
+      Assert.IsNull(metrics["tokensPerSecond"]);
+      Assert.AreEqual(60L, metrics["partial"]!["timedOutputTokens"]!.GetValue<long>());
+      Assert.AreEqual(20d, metrics["partial"]!["tokensPerSecond"]!.GetValue<double>());
+      await Expect(footer.Locator("[data-metric=tokens]")).ToHaveAttributeAsync("data-metric-state", "available");
+      await Expect(footer.Locator("[data-metric=throughput][data-metric-state=partial]")).ToContainTextAsync("20.00tok/s · partial");
+      return;
+    }
     if (fixture.Contains("buffered", StringComparison.Ordinal))
     {
       Assert.IsNull(metrics["generationMilliseconds"], "One buffered batch supplies no generation interval.");
@@ -8262,7 +8476,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Expect(Page.Locator("#attach-image")).ToBeEnabledAsync();
     await Page.Locator("#image-input").SetInputFilesAsync(imagePath);
 
@@ -8324,7 +8538,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("native");
+    await Page.SelectComposerOptionAsync("#harness-selector", "native");
 
     await StartMessageAsync(
       "create file native-live-context.txt with marker LIVE-CONTEXT chronological thinking stream"
@@ -8358,7 +8572,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.ClaudeCode);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.ClaudeCode);
 
     await StartMessageAsync("claude live context usage");
     await Expect(Page.Locator("#context-usage-summary"))
@@ -8486,7 +8700,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await SendMessageAsync("create codex file");
     var created = Path.Combine(_environment.WorkspaceDirectory, "codex-created.txt");
@@ -8495,7 +8709,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await File.WriteAllTextAsync(unrelated, "preserved unrelated bytes");
 
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
-    await Page.Locator("#harness-selector").SelectOptionAsync("opencode");
+    await Page.SelectComposerOptionAsync("#harness-selector", "opencode");
     await SendMessageAsync(
       "delete permission opencode: delete the file created by the earlier harness"
     );
@@ -8504,7 +8718,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     Assert.AreEqual("preserved unrelated bytes", await File.ReadAllTextAsync(unrelated));
 
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await SendMessageAsync(
       "Does the conversation show that the file created earlier was removed?"
     );
@@ -8665,7 +8879,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await SendMessageAsync("restart codex after completion");
     var firstAnswer = await Page.Locator(
@@ -8763,7 +8977,7 @@ public sealed class BenchmarkAndHarnessEndToEndTests : ChatEndToEndTestBase<Benc
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await SendMessageAsync("chronological codex content");
 

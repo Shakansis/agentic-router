@@ -89,7 +89,10 @@ public sealed record LocalActionResult(
   bool? Changed = null,
   bool? PostconditionSatisfied = null,
   IReadOnlyList<HostActionNextAction>? NextActions = null,
-  IReadOnlyList<string>? ChangedPaths = null
+  IReadOnlyList<string>? ChangedPaths = null,
+  IReadOnlyList<HostActionFact>? AdditionalFacts = null,
+  bool? SearchAddsEvidence = null,
+  IReadOnlyList<string>? SearchEvidenceKeys = null
 );
 
 public sealed record PendingFileChange(
@@ -444,10 +447,12 @@ public sealed class LocalActionService : ILocalActionService
         "search_text" => await SearchTextAsync(
           action,
           executionSession,
-          cancellationToken
+          cancellationToken,
+          availableFileReadTokens
         ),
         "create_file" => await CreateFileAsync(
           action,
+          executionSession,
           cancellationToken
         ),
         "create_files" => await CreateFilesAsync(
@@ -1152,7 +1157,8 @@ public sealed class LocalActionService : ILocalActionService
     }
     else if (proposal.Tool == "search_text")
     {
-      preview = $"Search for: {LimitPreview(GetRequiredString(proposal.Arguments, "query"))}";
+      var terms = ReadSearchQueries(proposal.Arguments);
+      preview = $"Search for: {LimitPreview(string.Join(", ", terms))}";
     }
 
     var pendingFileChange = await PrepareFileChangeAsync(
@@ -1733,10 +1739,7 @@ public sealed class LocalActionService : ILocalActionService
         var existingContent = await File.ReadAllTextAsync(target, cancellationToken);
         if (!string.Equals(existingContent, requested.Content, StringComparison.Ordinal))
         {
-          throw new LocalActionException(
-            "target-conflict",
-            $"{relative}: the file already exists with different content."
-          );
+          throw ExistingFileConflict(relative, executionSession);
         }
         var existingHash = HashText(existingContent);
         var effectiveExistingPath = relative.Replace(Path.DirectorySeparatorChar, '/');
@@ -2329,23 +2332,40 @@ public sealed class LocalActionService : ILocalActionService
   {
     // Revalidate every path at execution, including reparse-point changes after admission.
     var (requests, _) = await ResolveReadFilesAsync(action.Arguments, executionSession, cancellationToken);
+    var writeTimes = executionSession is null ? [] : requests.Select(item => File.GetLastWriteTimeUtc(item.Path)).ToArray();
     var read = await _fileReads.ReadFilesAsync(requests, availableFileReadTokens, cancellationToken);
     if (read.Code is not null)
       return new LocalActionResult(read.Output, "action.output", Succeeded: false, Code: read.Code,
         RetryUnchanged: false, EffectState: HostActionEffectStates.None, Outcome: HostActionOutcomes.Recoverable,
         Changed: false, PostconditionSatisfied: false);
+    List<HostActionFact> facts = [];
     if (executionSession is not null)
     {
       using var response = JsonDocument.Parse(read.Output);
       var returned = response.RootElement.GetProperty("files").EnumerateArray().ToArray();
-      for (var index = 0; index < requests.Count; index++)
+      var equivalent = returned.Length == requests.Count;
+      for (var index = 0; index < returned.Length; index++)
       {
-        if (returned[index].GetProperty("content").GetString() is { Length: > 0 }
-          || !returned[index].GetProperty("truncated").GetBoolean())
-          await RecordObservationAsync(requests[index].Path, null, executionSession, cancellationToken);
+        var content = returned[index].GetProperty("content").GetString();
+        var truncated = returned[index].GetProperty("truncated").GetBoolean();
+        var request = requests[index];
+        var needsFreshRead = executionSession.RequiresFileContentRead(request.RelativePath);
+        if (content is { Length: > 0 } || !truncated)
+        {
+          await RecordObservationAsync(request.Path, null, executionSession, cancellationToken,
+            contentRead: request.OffsetBytes == 0 && !truncated);
+          var coverage = await RecordReadCoverageAsync(executionSession, request.Path, request.RelativePath, request.OffsetBytes,
+            returned[index], false, needsFreshRead, writeTimes[index], cancellationToken);
+          equivalent &= coverage.Equivalent;
+          if (coverage.Fact is not null && facts.Count < 5) facts.Add(coverage.Fact);
+        }
+        else equivalent = false;
       }
+      if (equivalent)
+        executionSession.ReportEquivalentRead("Read batch covered only previously returned byte ranges at unchanged revisions: "
+          + string.Join(", ", requests.Take(5).Select(item => item.RelativePath)));
     }
-    return new LocalActionResult(read.Output, "action.output");
+    return new LocalActionResult(read.Output, "action.output", AdditionalFacts: facts.Count > 0 ? facts : null);
   }
 
   private async Task<LocalActionResult> ReadFileAsync(
@@ -2361,13 +2381,46 @@ public sealed class LocalActionService : ILocalActionService
     var offset = GetOptionalLong(action.Arguments, "offsetBytes", 0);
     int? length = action.Arguments.TryGetProperty("lengthBytes", out _)
       ? GetOptionalInteger(action.Arguments, "lengthBytes", HostFileReadPolicy.MaximumReadBytes) : null;
+    var writeTime = executionSession is null ? default : File.GetLastWriteTimeUtc(target);
     var read = await _fileReads.ReadAsync(target, offset, length, availableFileReadTokens, cancellationToken);
     if (read.Code is not null)
       return new LocalActionResult(read.Output, "action.output", Succeeded: false,
         Code: read.Code, RetryUnchanged: false, EffectState: HostActionEffectStates.None,
         Outcome: HostActionOutcomes.Recoverable, Changed: false, PostconditionSatisfied: false);
-    await RecordObservationAsync(target, read.CompleteContent, executionSession, cancellationToken);
+    var relative = await GetRelativePathAsync(target, cancellationToken);
+    var needsFreshRead = relative is not null && executionSession?.RequiresFileContentRead(relative) == true;
+    await RecordObservationAsync(target, read.CompleteContent, executionSession, cancellationToken,
+      contentRead: read.Complete);
+    if (executionSession is not null && relative is not null)
+    {
+      using var range = read.CompleteContent is null ? JsonDocument.Parse(read.Output) : null;
+      var coverage = await RecordReadCoverageAsync(executionSession, target, relative, offset, range?.RootElement,
+        read.CompleteContent is not null, needsFreshRead, writeTime, cancellationToken);
+      if (coverage.Equivalent)
+        executionSession.ReportEquivalentRead($"{relative}, starting at byte {offset}, unchanged revision and previously returned bytes.");
+      if (coverage.Fact is not null)
+        return new LocalActionResult(read.Output, "action.output", AdditionalFacts: [coverage.Fact]);
+    }
     return new LocalActionResult(read.Output, "action.output");
+  }
+
+  private async Task<(bool Equivalent, HostActionFact? Fact)> RecordReadCoverageAsync(ExecutionSession session, string target, string relative, long offset,
+    JsonElement? result, bool knownTextHash, bool needsFreshRead, DateTime writeTime, CancellationToken cancellationToken)
+  {
+    if (!session.TryGetObservedFile(relative, out var observed) || observed is null) return default;
+    if (observed.LastWriteTimeUtc.UtcDateTime != writeTime) return default;
+    var length = result is { } node && node.TryGetProperty("lengthBytes", out var bytes)
+      ? bytes.GetInt64() : observed.SizeBytes - offset;
+    var revision = knownTextHash ? await HashFileAsync(target, cancellationToken) : observed.Hash;
+    if (File.GetLastWriteTimeUtc(target) != writeTime) return default;
+    var (repeatedBytes, coveredThrough) = session.RecordReadCoverage(relative, revision, offset, length);
+    if (needsFreshRead || repeatedBytes == 0) return default;
+
+    var next = coveredThrough < observed.SizeBytes
+      ? $" If more evidence is needed from this file, continue forward at offsetBytes {coveredThrough}."
+      : " Reuse this evidence or inspect a different uncovered range if needed.";
+    return (repeatedBytes == length, new HostActionFact("readCoverage",
+      $"{relative}: {repeatedBytes} of {length} returned bytes were already read at this unchanged revision." + next));
   }
 
   private async Task<LocalActionResult> GetFileInfoAsync(
@@ -2461,174 +2514,155 @@ public sealed class LocalActionService : ILocalActionService
     );
   }
 
-  private async Task<LocalActionResult> SearchTextAsync(
-    ValidatedLocalAction action,
-    ExecutionSession? executionSession,
-    CancellationToken cancellationToken
-  )
+  private async Task<LocalActionResult> SearchTextAsync(ValidatedLocalAction action,
+    ExecutionSession? executionSession, CancellationToken cancellationToken, long? availableContextTokens)
   {
-    const int maximumSearchFileBytes = 1024 * 1024;
-    const int excerptLimit = 240;
-    var target = RequiredTarget(
-      action
-    );
-    var query = GetRequiredString(
-      action.Arguments,
-      "query"
-    );
+    var target = RequiredTarget(action);
+    var batched = action.Arguments.TryGetProperty("queries", out _);
+    var queries = ReadSearchQueries(action.Arguments);
 
-    if (string.IsNullOrWhiteSpace(
-      query
-    ) || query.Length > 512)
-    {
-      throw new LocalActionException(
-        "action-validation",
-        "Search query must contain between 1 and 512 characters."
-      );
-    }
+    var startAtPath = GetOptionalString(action.Arguments, "startAtPath")?.Replace('\\', '/');
+    var startAtLine = GetOptionalInteger(action.Arguments, "startAtLine", 1);
+    if (startAtLine < 1 || (startAtLine != 1 && startAtPath is null))
+      throw new LocalActionException("action-validation", "A search continuation requires startAtPath and a positive startAtLine.");
 
-    var maxFiles = executionSession?.Limits.MaxSearchFiles
-      ?? 500;
-    var maxMatches = executionSession?.Limits.MaxSearchMatches
-      ?? 200;
-    var root = await _workspace.ResolvePathAsync(
-      null,
-      cancellationToken
-    );
-    var files = File.Exists(
-      target
-    )
-      ? new[]
-      {
-        target
-      }.AsEnumerable()
-      : EnumerateEntries(
-        target,
-        true
-      ).Where(
-        File.Exists
-      );
-    var output = new StringBuilder();
+    var maxFiles = executionSession?.Limits.MaxSearchFiles ?? 500;
+    var maxMatches = executionSession?.Limits.MaxSearchMatches ?? 200;
+    var root = await _workspace.ResolvePathAsync(null, cancellationToken);
+    var files = File.Exists(target) ? [target] : EnumerateEntries(target, true).Where(File.Exists);
+    var hits = new List<SearchHit>();
+    using var scan = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
     var searched = 0;
-    var matches = 0;
-    var truncated = false;
+    var skipped = 0;
+    SearchContinuation? continuation = null;
+    var started = startAtPath is null;
+    var budget = availableContextTokens ?? long.MaxValue;
+
+    string FormatOutput(int count, SearchContinuation? cursor) => batched || startAtPath is not null
+      ? JsonSerializer.Serialize(new
+      {
+        queries,
+        results = hits.Take(count),
+        searchedFiles = searched,
+        skippedFiles = skipped,
+        availableContextTokens,
+        truncated = cursor is not null,
+        continuation = cursor
+      }, JsonSerializerOptions.Web)
+      : FormatSingleSearch(hits.Take(count), count, searched, cursor);
 
     foreach (var file in files)
     {
       cancellationToken.ThrowIfCancellationRequested();
-
-      if (searched >= maxFiles)
+      var path = Path.GetRelativePath(root, file).Replace('\\', '/');
+      if (!started && !FileSystemPathSemantics.Comparer.Equals(path, startAtPath)) continue;
+      started = true;
+      var firstLine = FileSystemPathSemantics.Comparer.Equals(path, startAtPath) ? startAtLine : 1;
+      if (searched + skipped >= maxFiles)
       {
-        truncated = true;
+        continuation = new(path, firstLine);
         break;
       }
-
-      var info = new FileInfo(
-        file
-      );
-
-      if (
-        !info.Exists
-        || info.Length > maximumSearchFileBytes
-        || (
-          info.Attributes
-          & FileAttributes.ReparsePoint
-        ) != 0
-        || await IsBinaryAsync(
-          file,
-          cancellationToken
-        )
-      )
+      var info = new FileInfo(file);
+      if (!info.Exists || info.Length > HostFileReadPolicy.MaximumReadBytes || (info.Attributes & FileAttributes.ReparsePoint) != 0
+        || await IsBinaryAsync(file, cancellationToken))
       {
+        skipped++;
         continue;
       }
-
       searched++;
-      using var reader = new StreamReader(
-        file,
-        Encoding.UTF8,
-        true
-      );
+      scan.AppendData(Encoding.UTF8.GetBytes($"{path}\n{info.Length}\n{info.LastWriteTimeUtc.Ticks}\n"));
+      using var reader = new StreamReader(file, Encoding.UTF8, true);
       var lineNumber = 0;
-
-      while (
-        await reader.ReadLineAsync(
-          cancellationToken
-        ) is
-        {
-        } line
-      )
+      while (await reader.ReadLineAsync(cancellationToken) is { } line)
       {
-        lineNumber++;
+        if (++lineNumber < firstLine) continue;
+        List<int>? matches = null;
+        for (var index = 0; index < queries.Length; index++)
+          if (line.Contains(queries[index], StringComparison.OrdinalIgnoreCase)) (matches ??= []).Add(index);
+        if (matches is null) continue;
 
-        if (!line.Contains(
-          query,
-          StringComparison.OrdinalIgnoreCase
-        ))
+        if (hits.Count == maxMatches)
         {
-          continue;
-        }
-
-        var excerpt = line.Length <= excerptLimit
-          ? line
-          : string.Concat(
-            line.AsSpan(
-              0,
-              excerptLimit
-            ),
-            "..."
-          );
-        output.Append(
-          Path.GetRelativePath(
-            root,
-            file
-          )
-        ).Append(
-          ':'
-        ).Append(
-          lineNumber
-        ).Append(
-          ": "
-        ).AppendLine(
-          excerpt
-        );
-        matches++;
-
-        if (matches >= maxMatches)
-        {
-          truncated = true;
+          continuation = new(path, lineNumber);
           break;
         }
+        var excerpt = line.Length <= 240 ? line : line[..240] + "...";
+        hits.Add(new(path, lineNumber, excerpt, matches));
       }
-
-      if (matches >= maxMatches)
-      {
-        break;
-      }
+      if (continuation is not null) break;
     }
+    if (!started) throw new LocalActionException("action-validation", "The search continuation file is missing from this scope. Start the search again.");
 
-    if (truncated)
+    var output = FormatOutput(hits.Count, continuation);
+    if (availableContextTokens is not null && _fileReads.MeasureResult(output) > budget)
     {
-      output.AppendLine(
-        $"[search truncated: files={searched}/{maxFiles}, matches={matches}/{maxMatches}]"
-      );
+      var lower = 1;
+      var upper = hits.Count - 1;
+      var fitted = 0;
+      while (lower <= upper)
+      {
+        var count = lower + (upper - lower) / 2;
+        var omitted = hits[count];
+        var cursor = new SearchContinuation(omitted.Path, omitted.Line);
+        var candidate = FormatOutput(count, cursor);
+        if (_fileReads.MeasureResult(candidate) <= budget)
+        {
+          fitted = count;
+          continuation = cursor;
+          output = candidate;
+          lower = count + 1;
+        }
+        else upper = count - 1;
+      }
+      if (fitted == 0)
+        return new LocalActionResult("Search results do not fit the remaining context. Reduce the query batch or compact the context.",
+          "action.output", Succeeded: false, Code: "SEARCH_CONTEXT_EXHAUSTED", RetryUnchanged: false,
+          EffectState: HostActionEffectStates.None, Outcome: HostActionOutcomes.Recoverable, Changed: false);
+      hits.RemoveRange(fitted, hits.Count - fitted);
     }
 
-    return new LocalActionResult(
-      matches == 0
-        ? JsonSerializer.Serialize(new
-        {
-          results = Array.Empty<object>(),
-          searchedFiles = searched,
-          truncated
-        })
-        : output.ToString().TrimEnd(),
-      "action.output"
-    );
+    var evidence = hits.Select(hit => HashText($"{hit.Path}\n{hit.Line}\n{hit.Excerpt}")).ToList();
+    if (hits.Count == 0 && searched > 0)
+      evidence.Add(HashText($"empty:{Path.GetRelativePath(root, target)}:{Convert.ToHexString(scan.GetHashAndReset())}:{startAtPath}:{startAtLine}"));
+    var addsEvidence = executionSession is null || executionSession.RecordSearchEvidence(evidence);
+    var coverage = hits.Count == 0 && continuation is null && searched > 0
+      ? "A previous search in this scope also returned no matches."
+      : "This search returned no new matching locations or excerpts.";
+    return new LocalActionResult(output, "action.output", AdditionalFacts: addsEvidence ? null :
+      [new HostActionFact("searchCoverage", coverage + " The search succeeded. Continue if you are testing a distinct hypothesis that can affect the decision.")],
+      SearchAddsEvidence: addsEvidence, SearchEvidenceKeys: evidence);
   }
+
+  private static string FormatSingleSearch(IEnumerable<SearchHit> hits, int count, int searched, SearchContinuation? continuation)
+  {
+    if (count == 0 && continuation is null)
+      return JsonSerializer.Serialize(new { results = Array.Empty<object>(), searchedFiles = searched, truncated = false });
+    var output = string.Join(Environment.NewLine, hits.Select(hit => $"{hit.Path.Replace('/', Path.DirectorySeparatorChar)}:{hit.Line}: {hit.Excerpt}"));
+    return continuation is null ? output : output + Environment.NewLine + "[search truncated; continuation "
+      + JsonSerializer.Serialize(continuation, JsonSerializerOptions.Web) + "]";
+  }
+
+  private static string[] ReadSearchQueries(JsonElement arguments)
+  {
+    if (!arguments.TryGetProperty("queries", out var supplied))
+      return [SearchTerm(GetRequiredString(arguments, "query"))];
+    if (supplied.ValueKind != JsonValueKind.Array || supplied.GetArrayLength() is < 1 or > 128
+      || arguments.TryGetProperty("query", out _))
+      throw new LocalActionException("action-validation", "Supply either query or an array of 1 to 128 queries.");
+    return supplied.EnumerateArray().Select(term => SearchTerm(term.ValueKind == JsonValueKind.String ? term.GetString() : null)).ToArray();
+
+    static string SearchTerm(string? term) => string.IsNullOrWhiteSpace(term) || term.Length > 512
+      ? throw new LocalActionException("action-validation", "Each search query must contain between 1 and 512 characters.")
+      : term;
+  }
+
+  private sealed record SearchHit(string Path, int Line, string Excerpt, IReadOnlyList<int> QueryIndexes);
+  private sealed record SearchContinuation(string StartAtPath, int StartAtLine);
 
   private static async Task<LocalActionResult> CreateFileAsync(
     ValidatedLocalAction action,
+    ExecutionSession? executionSession,
     CancellationToken cancellationToken
   )
   {
@@ -2648,10 +2682,7 @@ public sealed class LocalActionService : ILocalActionService
       var actual = await File.ReadAllTextAsync(target, cancellationToken);
       if (!string.Equals(actual, content, StringComparison.Ordinal))
       {
-        throw new LocalActionException(
-          "target-conflict",
-          "The existing file no longer matches the requested content."
-        );
+        throw ExistingFileConflict(action.PendingFileChange.RelativePath, executionSession);
       }
       return NoOpResult(
         "already_present",
@@ -2659,30 +2690,13 @@ public sealed class LocalActionService : ILocalActionService
       );
     }
 
-    if (File.Exists(
-      target
-    ))
-    {
-      throw new LocalActionException(
-        "action-execution",
-        "The file already exists."
-      );
-    }
-
     var createdDirectories = new HashSet<string>(FileSystemPathSemantics.Comparer);
     try
     {
       TrackAndCreateParents(target, createdDirectories);
-      await File.WriteAllTextAsync(
-        target,
-        content,
-        new UTF8Encoding(
-          false
-        ),
-        cancellationToken
-      );
+      await WriteAtomicallyAsync(target, content, cancellationToken, overwrite: false);
     }
-    catch
+    catch (Exception exception)
     {
       foreach (var directory in createdDirectories.OrderByDescending(path => path.Length))
       {
@@ -2691,6 +2705,8 @@ public sealed class LocalActionService : ILocalActionService
           Directory.Delete(directory);
         }
       }
+      if (exception is IOException && File.Exists(target) && action.PendingFileChange is { } pending)
+        throw ExistingFileConflict(pending.RelativePath, executionSession, exception);
       throw;
     }
 
@@ -3247,7 +3263,7 @@ public sealed class LocalActionService : ILocalActionService
     {
       executionSession?.RecordProcessFinished(action.ActionId, processClock.ElapsedMilliseconds);
     }
-    var changedPaths = await ObserveProcessWorkspaceChangesAsync(
+    var (changedPaths, workspaceInspectionComplete) = await ObserveProcessWorkspaceChangesAsync(
       observationRoot,
       before,
       executionSession,
@@ -3284,9 +3300,9 @@ public sealed class LocalActionService : ILocalActionService
 
     if (result.TimedOut)
     {
-      output.AppendLine(
-        "Process timed out and was terminated."
-      );
+      output.AppendLine(result.ExitConfirmed
+        ? "Process reached its time limit and exited."
+        : "Process reached its time limit. The Host could not confirm that it exited.");
     }
 
     if (changedPaths.Count > 0)
@@ -3307,7 +3323,17 @@ public sealed class LocalActionService : ILocalActionService
         : HostActionEffectStates.Unknown;
     if (!succeeded)
     {
-      executionSession?.RequireProcessRefresh();
+      if (workspaceInspectionComplete && result.ExitConfirmed)
+      {
+        output.AppendLine(changedPaths.Count == 0
+          ? "The Host inspected the workspace and observed no file changes. Continue with a different command or verification method."
+          : "The Host inspected the workspace and listed observed changes above. Use that evidence to continue with a different command or verification method.");
+      }
+      else
+      {
+        executionSession?.RequireProcessRefresh();
+        output.AppendLine("The Host could not verify the full process outcome. Inspect the relevant workspace state before another process execution.");
+      }
     }
 
     return new LocalActionResult(
@@ -3380,7 +3406,7 @@ public sealed class LocalActionService : ILocalActionService
     }
   }
 
-  private static async Task<Dictionary<string, ProcessFileStamp>> CaptureProcessWorkspaceAsync(
+  private static async Task<ProcessWorkspaceSnapshot> CaptureProcessWorkspaceAsync(
     string root,
     CancellationToken cancellationToken
   )
@@ -3420,17 +3446,19 @@ public sealed class LocalActionService : ILocalActionService
       }
     }
     await Task.CompletedTask;
-    return result;
+    return new ProcessWorkspaceSnapshot(result, result.Count < maximumFiles);
   }
 
-  private static async Task<IReadOnlyList<string>> ObserveProcessWorkspaceChangesAsync(
+  private static async Task<(IReadOnlyList<string> ChangedPaths, bool Complete)> ObserveProcessWorkspaceChangesAsync(
     string root,
-    IReadOnlyDictionary<string, ProcessFileStamp> before,
+    ProcessWorkspaceSnapshot beforeSnapshot,
     ExecutionSession? executionSession,
     CancellationToken cancellationToken
   )
   {
-    var after = await CaptureProcessWorkspaceAsync(root, cancellationToken);
+    var afterSnapshot = await CaptureProcessWorkspaceAsync(root, cancellationToken);
+    var before = beforeSnapshot.Files;
+    var after = afterSnapshot.Files;
     var changedPaths = before.Keys.Concat(after.Keys)
       .Distinct(FileSystemPathSemantics.Comparer)
       .Where(path =>
@@ -3472,10 +3500,25 @@ public sealed class LocalActionService : ILocalActionService
         )
       );
     }
-    return changedPaths;
+    return (changedPaths, beforeSnapshot.Complete && afterSnapshot.Complete);
   }
 
+  private sealed record ProcessWorkspaceSnapshot(IReadOnlyDictionary<string, ProcessFileStamp> Files, bool Complete);
+
   private sealed record ProcessFileStamp(long Length, long LastWriteTicks);
+
+  private static LocalActionException ExistingFileConflict(string relativePath, ExecutionSession? executionSession,
+    Exception? cause = null)
+  {
+    executionSession?.RequireFileContentRead(relativePath);
+    return new LocalActionException(
+      "target-conflict",
+      $"{relativePath}: the file already exists with different content. The create action made no changes. "
+      + "Read the existing contents before deciding whether the file already satisfies the objective or needs a targeted edit. "
+      + "Use a different path when a separate file is needed.",
+      cause
+    );
+  }
 
   private static async Task<PendingFileChange?> PrepareFileChangeAsync(
     LocalActionProposal proposal,
@@ -3520,10 +3563,7 @@ public sealed class LocalActionService : ILocalActionService
       var actualContent = await File.ReadAllTextAsync(targetPath, cancellationToken);
       if (!string.Equals(actualContent, expectedContent, StringComparison.Ordinal))
       {
-        throw new LocalActionException(
-          "target-conflict",
-          $"{relativePath}: the file already exists with different content."
-        );
+        throw ExistingFileConflict(relativePath, executionSession);
       }
       var actualHash = HashText(actualContent);
       return new PendingFileChange(
@@ -3542,6 +3582,12 @@ public sealed class LocalActionService : ILocalActionService
 
     if (existedBefore)
     {
+      if (executionSession?.RequiresFileContentRead(relativePath) == true)
+      {
+        throw new LocalActionException("file-not-inspected",
+          $"{relativePath}: read the existing contents before editing this file after the create conflict.");
+      }
+
       var info = new FileInfo(
         targetPath
       );
@@ -3797,6 +3843,9 @@ public sealed class LocalActionService : ILocalActionService
 
     if (exists != pending.ExistedBefore)
     {
+      if (exists && action.Tool == "create_file")
+        throw ExistingFileConflict(pending.RelativePath, executionSession);
+
       throw new LocalActionException(
         "file-conflict",
         "The target file changed after the action was proposed."
@@ -4091,7 +4140,8 @@ public sealed class LocalActionService : ILocalActionService
     string target,
     string? knownContent,
     ExecutionSession? executionSession,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool contentRead = false
   )
   {
     if (executionSession is null)
@@ -4126,7 +4176,8 @@ public sealed class LocalActionService : ILocalActionService
         info.Length,
         info.LastWriteTimeUtc,
         preExisting
-      )
+      ),
+      contentRead
     );
   }
 
@@ -4536,7 +4587,8 @@ public sealed class LocalActionService : ILocalActionService
   private static async Task WriteAtomicallyAsync(
     string path,
     string content,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool overwrite = true
   )
   {
     var temporary = Path.Combine(
@@ -4559,7 +4611,7 @@ public sealed class LocalActionService : ILocalActionService
       File.Move(
         temporary,
         path,
-        true
+        overwrite
       );
     }
     finally

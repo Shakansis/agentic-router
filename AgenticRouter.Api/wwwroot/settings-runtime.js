@@ -147,7 +147,7 @@ function renderUsageSummary() {
     + `Calls: ${usage.requests} · Success: ${usage.successes} · `
     + `Failures: ${usage.failures} · Cancellations: ${usage.cancellations}\n`
     + `Local / cloud: ${formatInteger(local)} / ${formatInteger(cloud)} tokens\n`
-    + `Estimated provider cost: ${formatCurrency(usage.estimatedActualCost)}\n`
+    + `Estimated provider cost: ${formatUsageCost(usage)}\n`
     + `Equivalent cloud estimate: ${formatCurrency(usage.equivalentCloudCost)} `
     + `against ${comparison}\n`
     + `Comparison rates: ${comparisonDetails}\n`
@@ -254,7 +254,7 @@ function createCloudUsageProviderCard(provider) {
     cloudUsageMetric("Requests", formatInteger(provider.requests)),
     cloudUsageMetric(
       "Estimated cost",
-      formatCurrency(provider.estimatedActualCost)
+      formatUsageCost(provider)
     ),
     cloudUsageMetric(
       "Last call",
@@ -292,7 +292,7 @@ function createCloudUsageProviderCard(provider) {
       `${formatInteger(model.inputTokens)} input · `
       + `${formatInteger(model.outputTokens)} output · `
       + `${formatInteger(model.requests)} call(s) · `
-      + `${formatCurrency(model.estimatedActualCost)} · `
+      + `${formatUsageCost(model)} · `
       + `${model.roles.join(", ") || "no observed role"}`;
     const capabilities = document.createElement("div");
     capabilities.className = "cloud-capability-list";
@@ -620,8 +620,14 @@ function renderLoadedModels(runtime) {
     }
   }
 
+  const runtimeModels = (runtime.localRuntimeModels ?? []).map(model => diagnosticRow(
+    state.models.find(candidate => candidate.name === model.model)?.displayName ?? model.model ?? providerLabel(model.provider),
+    [model.state, model.engineVersion, model.contextTokens == null ? null : `${formatInteger(model.contextTokens)} tokens`]
+      .filter(Boolean).join(" · ")
+  ));
   if (groups.size === 0) {
     elements.runtimeModelList.replaceChildren(
+      ...runtimeModels,
       diagnosticRow(
         runtime.loadedModelsStatus === "unavailable"
           ? "Ollama telemetry"
@@ -665,7 +671,7 @@ function renderLoadedModels(runtime) {
       ))} tokens`
     )
   );
-  elements.runtimeModelList.replaceChildren(grid, summary);
+  elements.runtimeModelList.replaceChildren(grid, summary, ...runtimeModels);
 }
 
 function loadedModelGpuIdentity(model) {
@@ -953,6 +959,14 @@ function formatInteger(value) {
   return new Intl.NumberFormat(window.AgenticRouterI18n.locale).format(Number(value ?? 0));
 }
 
+function formatUsageCost(usage) {
+  if (usage.estimatedActualCost != null) return formatCurrency(usage.estimatedActualCost);
+  const missing = `${formatInteger(usage.unpricedRequests)} unpriced request${usage.unpricedRequests === 1 ? "" : "s"}`;
+  return usage.unpricedRequests === usage.requests
+    ? `Unavailable (${missing})`
+    : `${formatCurrency(usage.knownCostSubtotal)} known subtotal (${missing})`;
+}
+
 function formatCurrency(value) {
   const number = Number(value ?? 0);
   const digits = Math.abs(number) > 0 && Math.abs(number) < 0.01
@@ -1101,6 +1115,121 @@ const runtimeRoleLabels = {
   visionRequest: "Vision request"
 };
 
+const runtimeContextLimits = new Map();
+const runtimeContextLookups = new Map();
+
+function runtimeContextModelKey(model) {
+  return JSON.stringify([model.name, model.digest]);
+}
+
+function runtimeContextLimit(model) {
+  if (!model) return null;
+  return model.capabilities?.contextLimit?.tokens
+    ?? runtimeContextLimits.get(runtimeContextModelKey(model))
+    ?? state.runtimeProfiles?.recommendations?.find(item =>
+      item.model === model.name && item.digest === model.digest && item.declaredMaximumContext > 0
+    )?.declaredMaximumContext
+    ?? null;
+}
+
+function sharedRuntimeContextLimit(role) {
+  const byRole = state.runtimeProfiles?.configuredModelsByRole ?? {};
+  const names = [...new Set(byRole[role] ?? Object.values(byRole).flat())];
+  const selected = names.map(name => state.models.find(model => model.provider === "ollama-local" && model.name === name));
+  const reported = selected.filter(Boolean).map(model => ({
+    model: model.displayName ?? model.name,
+    tokens: runtimeContextLimit(model)
+  })).filter(item => item.tokens !== null).sort((first, second) => first.tokens - second.tokens);
+  return {
+    smallest: reported[0],
+    limited: reported.length > 1 && reported.at(-1).tokens > reported[0].tokens,
+    unknown: names.length - reported.length
+  };
+}
+
+function runtimeContextFallback(value) {
+  return Math.max(1024, value, state.settings?.context?.providerContextTokens ?? 0);
+}
+
+function runtimeContextSliderValue(input) {
+  return Number(input.dataset.contextValue ?? input.value);
+}
+
+function updateRuntimeContextSlider(input, value, maximum, description, warning = "") {
+  input.min = "1024";
+  input.max = String(Math.max(1024, maximum));
+  input.value = String(value);
+  input.dataset.contextValue = String(value);
+  const container = input.closest(".context-window-control");
+  const exact = tokens => t("context.window_tokens", { count: formatInteger(tokens) });
+  container.querySelector("output").value = exact(input.valueAsNumber);
+  input.setAttribute("aria-valuetext", exact(input.valueAsNumber));
+  const limit = container.querySelector("small");
+  limit.textContent = description;
+  const note = container.querySelector(".runtime-context-warning");
+  const savedWarning = value > maximum ? "Saved at " + exact(value) + ". Move the slider to change it." : "";
+  note.textContent = [warning, savedWarning].filter(Boolean).join(" ");
+  note.hidden = !note.textContent;
+  input.dataset.limitWarning = warning;
+}
+
+function runtimeContextInputChanged(event) {
+  const input = event.currentTarget;
+  updateRuntimeContextSlider(input, input.valueAsNumber, Number(input.max),
+    input.closest(".context-window-control").querySelector("small").textContent, input.dataset.limitWarning);
+}
+
+function renderRuntimeContextBounds() {
+  for (const input of elements.runtimeRoleProfiles.querySelectorAll('input[type="range"]')) {
+    const { smallest, limited, unknown } = sharedRuntimeContextLimit(input.dataset.runtimeRole);
+    const value = runtimeContextSliderValue(input);
+    const maximum = smallest?.tokens ?? runtimeContextFallback(value);
+    const description = smallest
+      ? "Max " + formatInteger(maximum) + " · " + smallest.model
+      : "Slider maximum · " + formatInteger(maximum);
+    const warnings = [];
+    if (limited) warnings.push("Limited by the smallest context of the selected models.");
+    if (unknown) warnings.push("Context limits unavailable for " + unknown + " selected " + (unknown === 1 ? "model." : "models."));
+    if (smallest && maximum < 1024) warnings.push("This model is below the minimum configurable window of 1,024 tokens.");
+    input.disabled = Boolean(smallest && maximum < 1024);
+    updateRuntimeContextSlider(input, value, maximum, description, warnings.join(" "));
+  }
+
+  const input = elements.runtimeOverrideContext;
+  if (input.dataset.contextValue === undefined) return;
+  const model = state.models.find(candidate => candidate.name === elements.runtimeOverrideModel.value
+    && candidate.provider === "ollama-local");
+  const declared = runtimeContextLimit(model);
+  const value = runtimeContextSliderValue(input);
+  const maximum = declared ?? runtimeContextFallback(value);
+  input.disabled = !model?.digest || maximum < 1024;
+  updateRuntimeContextSlider(input, value, maximum,
+    (declared ? "Model maximum · " : "Slider maximum · ") + formatInteger(maximum),
+    model && declared === null ? "The selected model did not report a context limit."
+      : declared !== null && maximum < 1024 ? "This model is below the minimum configurable window of 1,024 tokens." : "");
+  elements.saveRuntimeOverride.disabled = input.disabled;
+}
+
+async function refreshRuntimeContextLimits() {
+  const roles = state.runtimeProfiles?.configuredModelsByRole ?? {};
+  const names = new Set([...Object.values(roles).flat(), elements.runtimeOverrideModel.value]);
+  const models = state.models.filter(model => model.provider === "ollama-local" && names.has(model.name));
+  await Promise.all(models.map(model => {
+    if (runtimeContextLimit(model) != null) return;
+    const key = runtimeContextModelKey(model);
+    if (!runtimeContextLookups.has(key)) {
+      const lookup = fetchJson("/api/capabilities/model?model=" + encodeURIComponent(model.name))
+        .then(result => {
+          const tokens = result.capabilities?.contextLimit?.tokens;
+          if (Number.isInteger(tokens) && tokens > 0) runtimeContextLimits.set(key, tokens);
+        }).catch(() => {}).finally(() => runtimeContextLookups.delete(key));
+      runtimeContextLookups.set(key, lookup);
+    }
+    return runtimeContextLookups.get(key);
+  }));
+  renderRuntimeContextBounds();
+}
+
 function renderRuntimeProfilesEditor() {
   if (!state.runtimePerformanceDrafts || !state.settingsDirty) {
     state.runtimePerformanceDrafts = {};
@@ -1130,9 +1259,7 @@ function renderRuntimeProfilesEditor() {
     fields.className = "runtime-profile-fields";
 
     for (const [label, field] of [
-      ["Min.", "minimumContextTokens"],
-      ["Target", "targetContextTokens"],
-      ["Max.", "maximumContextTokens"],
+      ["Context window", "contextTokens"],
       ["Output", "outputTokenLimit"],
       ["Keep-alive", "keepAlive"]
     ]) {
@@ -1140,23 +1267,46 @@ function renderRuntimeProfilesEditor() {
       const caption = document.createElement("span");
       caption.className = "runtime-field-caption";
       caption.append(document.createTextNode(label + " "), runtimeHelpButton(label, {
-        minimumContextTokens: "Minimum context window in tokens for this role.",
-        targetContextTokens: "Preferred context window. The existing escalation ladder may increase it when needed.",
-        maximumContextTokens: "Maximum allowed escalation for this role. The model's declared capacity caps the effective window; global context values do not override this profile.",
+        contextTokens: "Fixed context window in tokens. When models share a role, the smallest declared window sets the slider limit so every selected model can use the chosen value.",
         outputTokenLimit: "Maximum generated tokens reserved for this role.",
         keepAlive: "Residency duration in seconds. -1 requests indefinite residency; 0 unloads after the request."
       }[field]));
       const input = document.createElement("input");
-      input.type = "number";
-      input.min = field === "keepAlive" ? "-1" : field === "outputTokenLimit" ? "128" : "1024";
-      input.max = field === "keepAlive" ? "86400" : field === "outputTokenLimit" ? "1048575" : "2147483647";
-      input.value = profile[field];
-      input.id = `runtime-role-${role}-${field}`;
+      input.id = "runtime-role-" + role + "-" + field;
       fieldLabel.htmlFor = input.id;
       input.dataset.runtimeRole = role;
       input.dataset.runtimeField = field;
-      fieldLabel.append(caption, input);
-      fields.append(fieldLabel);
+      if (field === "contextTokens") {
+        input.type = "range";
+        input.step = "1";
+        input.dataset.contextValue = String(profile.contextTokens);
+        input.addEventListener("input", runtimeContextInputChanged);
+        const container = document.createElement("div");
+        container.className = "context-window-control runtime-context-control";
+        const heading = document.createElement("div");
+        heading.className = "context-window-heading";
+        const value = document.createElement("output");
+        value.setAttribute("for", input.id);
+        fieldLabel.append(caption);
+        heading.append(fieldLabel, value);
+        const footer = document.createElement("div");
+        footer.className = "context-window-footer";
+        footer.append(document.createElement("small"));
+        const warning = document.createElement("small");
+        warning.className = "runtime-context-warning";
+        warning.id = input.id + "-warning";
+        warning.hidden = true;
+        input.setAttribute("aria-describedby", warning.id);
+        container.append(heading, input, footer, warning);
+        fields.append(container);
+      } else {
+        input.type = "number";
+        input.min = field === "keepAlive" ? "-1" : "128";
+        input.max = field === "keepAlive" ? "86400" : "1048575";
+        input.value = profile[field];
+        fieldLabel.append(caption, input);
+        fields.append(fieldLabel);
+      }
     }
 
     card.append(title, fields);
@@ -1226,9 +1376,8 @@ function loadRuntimeOverrideEditor() {
     return;
   }
 
-  elements.runtimeOverrideMinimum.value = profile.minimumContextTokens;
-  elements.runtimeOverrideTarget.value = profile.targetContextTokens;
-  elements.runtimeOverrideMaximum.value = profile.maximumContextTokens;
+  elements.runtimeOverrideContext.dataset.contextValue = String(profile.contextTokens);
+  renderRuntimeContextBounds();
   elements.runtimeOverrideOutput.value = profile.outputTokenLimit;
   elements.runtimeOverrideKeepAlive.value = profile.keepAlive;
   elements.removeRuntimeOverride.disabled = !saved;
@@ -1339,9 +1488,7 @@ function saveRuntimeOverrideDraft() {
   }
 
   const profile = {
-    minimumContextTokens: Number(elements.runtimeOverrideMinimum.value),
-    targetContextTokens: Number(elements.runtimeOverrideTarget.value),
-    maximumContextTokens: Number(elements.runtimeOverrideMaximum.value),
+    contextTokens: elements.runtimeOverrideContext.valueAsNumber,
     outputTokenLimit: Number(elements.runtimeOverrideOutput.value),
     keepAlive: Number(elements.runtimeOverrideKeepAlive.value)
   };
@@ -1432,7 +1579,7 @@ function collectOllamaRuntimeSettings() {
       const input = elements.runtimeRoleProfiles.querySelector(
         `[data-runtime-role="${role}"][data-runtime-field="${field}"]`
       );
-      values[field] = input ? Number(input.value) : fallback[field];
+      values[field] = input ? runtimeContextSliderValue(input) : fallback[field];
     }
 
     roles[role] = values;
@@ -1529,7 +1676,7 @@ async function analyzeRuntimeProfile() {
 async function measureRuntimeProfile() {
   const model = elements.runtimeOverrideModel.value;
   const role = elements.runtimeOverrideRole.value;
-  const context = Number(elements.runtimeOverrideTarget.value);
+  const context = elements.runtimeOverrideContext.valueAsNumber;
   const consent =
     `Measure ${model} with ${formatInteger(context)} context tokens?\n\n`
     + "This action will load a real model in Ollama and may use GPU, VRAM, and RAM. "
@@ -1662,12 +1809,22 @@ function renderComposerModels() {
   updateHarnessControls();
 }
 
+function renderTechnicalDetailsPreference() {
+  const show = state.settings.showTechnicalDetails === true;
+  elements.showTechnicalDetails.checked = show;
+  elements.messages.classList.toggle("show-technical-details", show);
+}
+
 function renderSettings() {
   if (!state.settings) {
     return;
   }
 
+  renderTechnicalDetailsPreference();
   elements.ollamaUrl.value = state.settings.ollamaUrl;
+  elements.strataUrl.value = state.settings.strataUrl ?? "";
+  elements.strataCliPath.value = state.settings.strataCliPath ?? "";
+  elements.strataInstallDirectory.value = state.settings.strataInstallDirectory ?? "";
   replaceOptions(elements.routerModel, modelOptions(), state.settings.routerModel);
   replaceOptions(
     elements.routerGpu,
@@ -2060,7 +2217,9 @@ async function revokeProcessPermission(workspaceId, permissionId, button) {
 
 function modelOptions() {
   const groups = {
-    "ollama-local": "Local models",
+    "ollama-local": "Ollama",
+    strata: "Strata",
+    seppia: "Seppia",
     openai: "OpenAI",
     groq: "Groq",
     "google-ai-studio": "Google AI Studio",
@@ -2127,8 +2286,8 @@ function renderModelOrganization() {
             .toLocaleLowerCase()
             .includes(search))
         && (location === "all"
-          || location === "local" && model.providerId === "ollama-local"
-          || location === "cloud" && model.providerId !== "ollama-local")
+          || location === "local" && isLocalProvider(model.providerId)
+          || location === "cloud" && !isLocalProvider(model.providerId))
         && (!elements.modelFilterTools.checked || capability?.nativeTools)
         && (!elements.modelFilterWeb.checked || capability?.webSearch)
         && (!elements.modelFilterVision.checked || capability?.vision)
@@ -2382,6 +2541,7 @@ async function refreshModelLibrary() {
     state.models = models.models;
     renderModelOrganization();
     renderComposerModels();
+    renderModelDiagnostics();
   } finally {
     elements.modelLibraryRefresh.disabled = false;
   }
@@ -2843,9 +3003,6 @@ function renderCloudProviders() {
   }
 
   for (const provider of state.cloudProviders?.providers ?? []) {
-    const health = (state.providerHealth?.providers ?? []).find(
-      item => item.providerId === provider.provider
-    );
     const card = document.createElement("details");
     card.className = "cloud-provider-card";
     card.dataset.provider = provider.provider;
@@ -2874,37 +3031,7 @@ function renderCloudProviders() {
     body.className = "cloud-provider-body";
     const metadata = document.createElement("dl");
     metadata.className = "cloud-provider-metadata";
-    appendDefinition(metadata, "Active", provider.enabled ? "Yes" : "No");
-    appendDefinition(metadata, "Key", provider.maskedKeyState);
-    appendDefinition(metadata, "Models", String(provider.modelCount));
-    appendDefinition(
-      metadata,
-      "Last update",
-      provider.lastRefreshAt
-        ? new Date(provider.lastRefreshAt).toLocaleString(window.AgenticRouterI18n.locale)
-        : "Not updated yet"
-    );
-    appendDefinition(metadata, "Quota", provider.quotaSource);
-    if (health) {
-      appendDefinition(
-        metadata,
-        "Health",
-        providerHealthStateLabel(health.connectionState)
-      );
-      appendDefinition(
-        metadata,
-        "Last success",
-        formatProviderHealthDate(health.lastSuccessfulRequest)
-      );
-      appendDefinition(
-        metadata,
-        "Latency",
-        health.totalLatencyMilliseconds == null
-          ? "unavailable"
-          : `${formatInteger(health.totalLatencyMilliseconds)} ms`
-      );
-      appendDefinition(metadata, "Usage", usageAccuracyLabel(health.tokenUsageAccuracy));
-    }
+    renderCloudProviderMetadata(metadata, provider);
 
     const billingField = document.createElement("label");
     billingField.className = "cloud-billing-field";
@@ -2983,6 +3110,24 @@ function renderCloudProviders() {
 
 }
 
+function renderCloudProviderMetadata(metadata, provider) {
+  metadata.replaceChildren();
+  appendDefinition(metadata, "Active", provider.enabled ? "Yes" : "No");
+  appendDefinition(metadata, "Key", provider.maskedKeyState);
+  appendDefinition(metadata, "Models", String(provider.modelCount));
+  appendDefinition(metadata, "Last update", provider.lastRefreshAt
+    ? new Date(provider.lastRefreshAt).toLocaleString(window.AgenticRouterI18n.locale) : "Not updated yet");
+  appendDefinition(metadata, "Quota", provider.quotaSource);
+  const health = state.providerHealth?.providers.find(item => item.providerId === provider.provider);
+  if (health) {
+    appendDefinition(metadata, "Health", providerHealthStateLabel(health.connectionState));
+    appendDefinition(metadata, "Last success", formatProviderHealthDate(health.lastSuccessfulRequest));
+    appendDefinition(metadata, "Latency", health.totalLatencyMilliseconds == null
+      ? "unavailable" : `${formatInteger(health.totalLatencyMilliseconds)} ms`);
+    appendDefinition(metadata, "Usage", usageAccuracyLabel(health.tokenUsageAccuracy));
+  }
+}
+
 function renderOpenAiOptions(container) {
   const options = state.settings.cloudProviders.openAiOptions ?? {};
   for (const [name, label, type] of [
@@ -3033,7 +3178,6 @@ function createProviderHealthCard(provider) {
   const card = document.createElement("details");
   card.className = "cloud-provider-card provider-health-card";
   card.dataset.provider = provider.providerId;
-  card.dataset.state = provider.connectionState;
   card.open = state.openCloudProviders.has(provider.providerId);
   card.addEventListener("toggle", () => {
     if (card.open) {
@@ -3047,17 +3191,28 @@ function createProviderHealthCard(provider) {
   title.className = "cloud-provider-title";
   title.textContent = provider.displayName;
   const badge = document.createElement("span");
-  badge.className = `badge ${provider.connectionState === "healthy"
-    ? "success"
-    : ["degraded", "unavailable"].includes(provider.connectionState)
-      ? "error"
-      : "muted"}`;
-  badge.textContent = providerHealthStateLabel(provider.connectionState);
+  badge.className = "badge";
   summary.append(title, badge);
   const body = document.createElement("div");
   body.className = "cloud-provider-body";
   const metadata = document.createElement("dl");
   metadata.className = "cloud-provider-metadata";
+  const diagnostic = document.createElement("pre");
+  diagnostic.className = "provider-health-diagnostic";
+  body.append(metadata, diagnostic);
+  card.append(summary, body);
+  updateLocalProviderHealth(card, provider);
+  return card;
+}
+
+function updateLocalProviderHealth(card, provider) {
+  card.dataset.state = provider.connectionState;
+  const badge = card.querySelector("summary .badge");
+  badge.className = `badge ${provider.connectionState === "healthy" ? "success"
+    : ["degraded", "unavailable"].includes(provider.connectionState) ? "error" : "muted"}`;
+  badge.textContent = providerHealthStateLabel(provider.connectionState);
+  const metadata = card.querySelector(".cloud-provider-metadata");
+  metadata.replaceChildren();
   appendDefinition(metadata, "Last success", formatProviderHealthDate(provider.lastSuccessfulRequest));
   appendDefinition(
     metadata,
@@ -3068,17 +3223,12 @@ function createProviderHealthCard(provider) {
   );
   appendDefinition(metadata, "Quota", provider.quotaState);
   appendDefinition(metadata, "Usage", usageAccuracyLabel(provider.tokenUsageAccuracy));
-  const diagnostic = document.createElement("pre");
-  diagnostic.className = "provider-health-diagnostic";
-  diagnostic.textContent = [
+  card.querySelector(".provider-health-diagnostic").textContent = [
     `status: ${provider.diagnostic.lastStatusCode ?? "unavailable"}`,
     `retry: ${provider.diagnostic.retryDecision}`,
     `source: ${provider.healthSource}`,
     `stale: ${provider.stale ? "yes" : "no"}`
   ].join("\n");
-  body.append(metadata, diagnostic);
-  card.append(summary, body);
-  return card;
 }
 
 let pendingSearchPreview = null;
@@ -3733,7 +3883,9 @@ function createIntentionCard(name, intention) {
     affinity.disabled = !local;
     affinity.title = local
       ? "Explicit model affinity overrides every role GPU. Auto uses General Default GPU."
-      : "Cloud-provider models do not use a local GPU affinity.";
+      : providerFromModel(modelIdentity ?? "") === "strata"
+        ? "GPU placement comes from the selected Strata serving profile."
+        : "GPU placement is managed by the provider.";
   };
   modelSelect.addEventListener("change", refreshAffinity);
   affinity.addEventListener("change", () => {
@@ -3863,34 +4015,88 @@ function replaceOptions(select, options, selected) {
   select.value = selected;
 }
 
-function renderModelDiagnostics() {
-  if (!state.modelDiagnostics) {
-    elements.modelDiagnosticsList.replaceChildren();
-    elements.modelContextDiagnostic.textContent = "Loading diagnostic…";
+let strataModelRefresh;
+
+async function refreshStrataModels() {
+  strataModelRefresh?.abort();
+  const refresh = new AbortController();
+  strataModelRefresh = refresh;
+  elements.refreshStrataModels.disabled = true;
+  elements.strataModelStatus.textContent = "Refreshing Strata models…";
+  try {
+    const catalog = await fetchJson("/api/models", { signal: refresh.signal });
+    if (refresh.signal.aborted) return;
+    state.models = catalog.models;
+  } catch (error) {
+    if (!refresh.signal.aborted) elements.strataModelStatus.textContent = error.message;
     return;
+  } finally {
+    if (strataModelRefresh === refresh) {
+      strataModelRefresh = null;
+      elements.refreshStrataModels.disabled = false;
+    }
   }
+  renderModelDiagnostics();
+  renderComposerModels();
+}
+
+function renderModelDiagnostics() {
+  const diagnostics = state.modelDiagnostics?.models ?? [];
+  const forProvider = provider => diagnostics.filter(diagnostic =>
+    providerFromModel(diagnostic.resolvedModel ?? diagnostic.configuredValue ?? "").toLowerCase() === provider
+  );
 
   elements.modelContextDiagnostic.textContent =
-    state.modelDiagnostics.contextDiagnostic;
+    state.modelDiagnostics?.contextDiagnostic ?? "Loading diagnostic…";
   elements.modelDiagnosticsList.replaceChildren(
-    ...state.modelDiagnostics.models.map(
-      diagnostic => {
-        const row = document.createElement("div");
-        row.className = "model-diagnostic-row";
-        const configuration = document.createElement("span");
-        configuration.textContent = diagnostic.configuration;
-        const model = document.createElement("strong");
-        model.textContent = diagnostic.resolvedModel
-          ?? diagnostic.configuredValue
-          ?? "—";
-        const status = document.createElement("span");
-        status.className = `model-status ${diagnostic.status.toLowerCase()}`;
-        status.textContent = diagnostic.status;
-        row.append(configuration, model, status);
-        return row;
-      }
-    )
+    ...forProvider("ollama-local").map(diagnostic => createModelDiagnosticRow("div", diagnostic))
   );
+
+  renderRuntimeModelList("strata", elements.strataModelList, forProvider("strata"));
+  if (!strataModelRefresh) {
+    elements.strataModelStatus.textContent = elements.strataModelList.childElementCount
+      ? "" : "No Strata models found.";
+  }
+
+  renderRuntimeModelList("seppia", elements.seppiaModelList, forProvider("seppia"));
+  elements.seppiaModelStatus.textContent = elements.seppiaModelList.childElementCount
+    ? "" : "No Seppia models found.";
+}
+
+function renderRuntimeModelList(provider, list, diagnostics) {
+  const models = new Map(state.models.filter(model => model.provider === provider)
+    .map(model => [model.name.toLowerCase(), model]));
+  const configured = new Set();
+  const rows = diagnostics.map(diagnostic => {
+    const name = (diagnostic.resolvedModel ?? diagnostic.configuredValue).toLowerCase();
+    configured.add(name);
+    return createModelDiagnosticRow("li", diagnostic, models.get(name)?.displayName);
+  });
+
+  for (const [name, model] of models) {
+    if (configured.has(name)) continue;
+    const row = document.createElement("li");
+    row.textContent = model.displayName ?? model.name;
+    rows.push(row);
+  }
+  list.replaceChildren(...rows);
+}
+
+function createModelDiagnosticRow(tag, diagnostic, displayName) {
+  const row = document.createElement(tag);
+  row.className = "model-diagnostic-row";
+  const configuration = document.createElement("span");
+  configuration.textContent = diagnostic.configuration;
+  const model = document.createElement("strong");
+  model.textContent = displayName
+    ?? diagnostic.resolvedModel
+    ?? diagnostic.configuredValue
+    ?? "—";
+  const status = document.createElement("span");
+  status.className = `model-status ${diagnostic.status.toLowerCase()}`;
+  status.textContent = diagnostic.status;
+  row.append(configuration, model, status);
+  return row;
 }
 
 async function testSelectedModel() {
@@ -4002,6 +4208,7 @@ async function openSettings(section = "general") {
   state.settingsDirty = false;
   updateSettingsDirtyState();
   setSettingsSection(section, false);
+  if (normalizeSettingsSection(section) === "general") void refreshStrataModels();
   document.querySelector(
     `[data-settings-target="${normalizeSettingsSection(section)}"]`
   )?.focus();
@@ -4017,6 +4224,7 @@ async function openSettings(section = "general") {
     ]);
     renderModelDiagnostics();
     if (!state.settingsDirty) renderRuntimeProfilesEditor();
+    if (state.settingsSection === "ollama-context") void refreshRuntimeContextLimits();
   } catch (error) {
     elements.modelContextDiagnostic.textContent = error.message;
     elements.runtimeProfileResult.textContent = error.message;
@@ -4059,6 +4267,9 @@ function collectSelectedSettings() {
   const nextSettings = {
     schemaVersion: state.settings.schemaVersion,
     ollamaUrl: elements.ollamaUrl.value.trim(),
+    strataUrl: elements.strataUrl.value.trim(),
+    strataCliPath: elements.strataCliPath.value.trim(),
+    strataInstallDirectory: elements.strataInstallDirectory.value.trim(),
     routerModel: elements.routerModel.value,
     routerGpu: elements.routerGpu.value,
     actionModel: elements.actionModel.value,
@@ -4068,6 +4279,7 @@ function collectSelectedSettings() {
     defaultModel: elements.defaultModel.value,
     supervisorModel: elements.supervisorModel.value,
     defaultGpu: elements.defaultGpu.value,
+    showTechnicalDetails: elements.showTechnicalDetails.checked,
     modelGpuAffinities: {
       ...(state.settings.modelGpuAffinities ?? {})
     },
@@ -4152,6 +4364,10 @@ async function saveSettings(event) {
   elements.saveStatus.textContent = "Saving…";
   updateSettingsDirtyState();
   const nextSettings = collectSelectedSettings();
+  const refreshLocalSetup = nextSettings.ollamaUrl !== state.settings.ollamaUrl
+    || !state.setup?.coreReady;
+  const strataConnectionChanged = ["strataUrl", "strataCliPath", "strataInstallDirectory"]
+    .some(field => nextSettings[field] !== (state.settings[field] ?? ""));
   try {
     state.settings = await fetchJson(
       "/api/settings",
@@ -4163,18 +4379,21 @@ async function saveSettings(event) {
         body: JSON.stringify(nextSettings)
       }
     );
+    renderTechnicalDetailsPreference();
     elements.saveStatus.textContent = "Saved";
     state.settingsDirty = false;
     state.inferenceProfileDrafts = null;
     const changedSearch = state.webSearchDraft !== null;
     state.webSearchDraft = null;
     updateSettingsDirtyState();
+    if (refreshLocalSetup) await refreshSetupStatus();
     if (changedSearch) {
       state.webSearch = await fetchJson("/api/web-search");
       await refreshSelectedModelCapabilities();
     }
     state.modelDiagnostics = await fetchJson("/api/models/diagnostics");
     renderSettings();
+    if (strataConnectionChanged) void refreshStrataModels();
     await refreshRuntimeStatus();
     scheduleRuntimeRefresh();
   } catch (error) {
@@ -4281,7 +4500,7 @@ function settingsValidationControl(field, activate = false) {
     return elements.supervisorModel;
   } else {
     const role = field.match(/^ollamaRuntime\.roleDefaults\.([^.]+)(?:\.([^.]+))?$/);
-    if (role) return document.getElementById(`runtime-role-${role[1]}-${role[2] ?? "targetContextTokens"}`);
+    if (role) return document.getElementById(`runtime-role-${role[1]}-${role[2] ?? "contextTokens"}`);
     if (field === "ollamaRuntime.modelOverrides") return elements.runtimeOverrideModel;
     const override = field.match(/^ollamaRuntime\.modelOverrides\.(\d+)(?:\.(.*))?$/);
     if (override) {
@@ -4308,9 +4527,8 @@ function settingsValidationControl(field, activate = false) {
       }
       if (elements.runtimeOverrideModel.value !== saved.model
         || overrideRole && elements.runtimeOverrideRole.value !== selectedRole) return null;
-      return ({ minimumContextTokens: elements.runtimeOverrideMinimum,
-        targetContextTokens: elements.runtimeOverrideTarget, maximumContextTokens: elements.runtimeOverrideMaximum,
-        outputTokenLimit: elements.runtimeOverrideOutput, keepAlive: elements.runtimeOverrideKeepAlive })[overrideRole ? overrideRole[2] ?? "targetContextTokens" : ""]
+      return ({ contextTokens: elements.runtimeOverrideContext,
+        outputTokenLimit: elements.runtimeOverrideOutput, keepAlive: elements.runtimeOverrideKeepAlive })[overrideRole ? overrideRole[2] ?? "contextTokens" : ""]
         ?? elements.runtimeOverrideModel;
     }
     const openAi = field.match(/^cloudProviders\.openAiOptions\.([^.]+)$/);
@@ -4818,6 +5036,8 @@ function setSettingsSection(section, moveFocus) {
     )
   );
 
+  if (normalizedSection === "ollama-context") void refreshRuntimeContextLimits();
+
   if (normalizedSection === "advanced") {
     setSettingsSubsection(
       state.settingsSubsection
@@ -4839,7 +5059,7 @@ function navigateToSettingsError(field) {
       ? "general"
     : field.startsWith("ollamaRuntime")
       ? "ollama-context"
-    : field.startsWith("ollama")
+    : field.startsWith("ollama") || field.startsWith("strata")
       ? "general"
     : field.startsWith("inferenceProfiles")
       ? "inference"
@@ -4986,6 +5206,7 @@ async function refreshSelectedModelCapabilities(
   }
 
   renderCapabilityContext();
+  renderComposerOptions();
   renderPendingContextUsage();
 }
 
@@ -5007,7 +5228,7 @@ function renderCapabilityContext() {
     "https://github.com/Shakansis/agentic-router#configuration";
   const routerCapabilityDocumentation =
     "https://github.com/Shakansis/agentic-router#web-search-citations-and-image-input";
-  const isLocal = view.provider === "ollama-local";
+  const isLocal = isLocalProvider(view.provider);
   elements.activeProviderModel.textContent =
     `${view.providerDisplayName} · ${view.model}`;
   const tags = [
@@ -5017,9 +5238,13 @@ function renderCapabilityContext() {
       status: "Active in this conversation",
       enabled: true,
       description: isLocal
-        ? `Model ${view.model} is running through Ollama Local.`
+        ? `Model ${view.model} is available through ${view.providerDisplayName}.`
         : `Model ${view.model} is running through provider ${view.providerDisplayName}.`,
-      documentationUrl: isLocal
+      documentationUrl: view.provider === "strata"
+        ? "https://github.com/Niko1221/Strata/blob/v0.2.27/docs/DETAILS.md"
+        : view.provider === "seppia"
+        ? "https://github.com/sfumato-ai/seppia/blob/v0.5.0/README.md"
+        : view.provider === "ollama-local"
         ? "https://docs.ollama.com/api/introduction"
         : routerConfigurationDocumentation
     },
@@ -5239,11 +5464,17 @@ function providerFromModel(model) {
 function providerLabel(provider) {
   return {
     "ollama-local": "Ollama Local",
+    strata: "Strata",
+    seppia: "Seppia",
     openai: "OpenAI",
     groq: "Groq",
     "google-ai-studio": "Google AI Studio",
     cerebras: "Cerebras"
   }[provider] ?? provider;
+}
+
+function isLocalProvider(provider) {
+  return provider === "ollama-local" || provider === "strata" || provider === "seppia";
 }
 
 function hasConfiguredLocalFallback(model) {
@@ -5432,7 +5663,7 @@ async function ensureCloudImageApproval(model) {
 
   const provider = providerFromModel(model);
 
-  if (provider === "ollama-local") {
+  if (isLocalProvider(provider)) {
     return true;
   }
 
@@ -5457,19 +5688,24 @@ async function ensureCloudImageApproval(model) {
     return false;
   }
 
-  await fetchJson(
-    "/api/privacy/cloud-images/approve",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        browserSessionId: state.browserSessionId,
-        provider
-      })
-    }
-  );
+  try {
+    await fetchJson(
+      "/api/privacy/cloud-images/approve",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          browserSessionId: state.browserSessionId,
+          provider
+        })
+      }
+    );
+  } catch (error) {
+    elements.composerStatus.textContent = error.message;
+    return false;
+  }
   state.cloudImageApprovals.add(key);
   return true;
 }
@@ -5649,8 +5885,8 @@ async function validateRuntimePerformanceDrafts(failureLabel = "Save failed") {
 }
 
 const modelTestSettingsFields = {
-  "ollamaRuntime.roleDefaults.modelTest.maximumContextTokens": "runtime-role-modelTest-maximumContextTokens",
-  "ollamaRuntime.modelOverrides": "runtime-override-maximum",
+  "ollamaRuntime.roleDefaults.modelTest.contextTokens": "runtime-role-modelTest-contextTokens",
+  "ollamaRuntime.modelOverrides": "runtime-override-context",
   "context.providerContextTokens": "provider-context-tokens",
   "runtime.generationTimeoutSeconds": "generation-timeout-seconds",
   "runtime.chatConclusionAfterSeconds": "chat-conclusion-after-seconds",

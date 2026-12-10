@@ -52,7 +52,7 @@ public sealed class RealHarnessSteeringEndToEndTests : PageTest
     await Page.Locator("#send-strategy-toggle").ClickAsync();
     await Page.Locator("#send-strategy-menu [data-send-strategy=direct]").ClickAsync();
     await Page.Locator("#approval-policy").SelectOptionAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(harness);
+    await Page.SelectComposerOptionAsync("#harness-selector", harness);
     await Page.Locator("#message-input").FillAsync(prompt);
     await Page.Locator("#send-button").ClickAsync();
     try

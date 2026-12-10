@@ -9,8 +9,10 @@ internal static class ExecutionTerminalState
     "request.cancelled" => "cancelled",
     "error" => "failed",
     "response.completed" when item.ExecutionSession?.State == "blocked"
-      || item.ExecutionSession?.CompletionStatus?.StartsWith("blocked-", StringComparison.Ordinal) == true => "blocked",
-    "response.completed" when item.ExecutionSession?.CompletionStatus == "partial-context-exhausted" => "partial",
+      || item.ExecutionSession?.CompletionStatus?.StartsWith("blocked-", StringComparison.Ordinal) == true
+      || item.SupervisionProgress?.State == "blocked" => "blocked",
+    "response.completed" when item.ExecutionSession?.CompletionStatus == "partial-context-exhausted"
+      || item.SupervisionProgress?.State == "partial" => "partial",
     "response.completed" => "completed",
     _ => "observed"
   };

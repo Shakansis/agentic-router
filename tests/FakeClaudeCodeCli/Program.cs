@@ -140,6 +140,20 @@ await EmitAsync(new
   capabilities = new[] { "interrupt_receipt_v1" }
 });
 
+if (prompt.Contains(InferenceFixture.SeppiaContextPrompt, StringComparison.Ordinal))
+{
+  await InferenceFixture.VerifySeppiaContextAsync(baseUrl!.TrimEnd('/') + "/v1", model, prompt, "messages");
+  await EmitAsync(new
+  {
+    type = "result",
+    subtype = "success",
+    is_error = false,
+    result = "Seppia inference reached Claude Code.",
+    session_id = nativeSessionId
+  });
+  return;
+}
+
 if (prompt.Contains("global output fixture", StringComparison.Ordinal))
 {
   var recovering = prompt.Contains("HOST_OUTPUT_LIMIT_RECOVERY_V1", StringComparison.Ordinal);
@@ -250,7 +264,8 @@ if (prompt.Contains("claude envelope storm", StringComparison.OrdinalIgnoreCase)
 }
 
 if (
-  prompt.Contains("long claude task", StringComparison.OrdinalIgnoreCase)
+  (prompt.Contains("long claude task", StringComparison.OrdinalIgnoreCase)
+    && !prompt.Contains("CLAUDE_STEERING_FIXTURE", StringComparison.Ordinal))
   || (
     string.Equals(model, "unused:latest", StringComparison.Ordinal)
     && prompt.Contains("Benchmark test: FS-READ-001", StringComparison.Ordinal)
@@ -270,7 +285,9 @@ if (prompt.Contains("claude live context usage", StringComparison.OrdinalIgnoreC
 {
   await Task.Delay(1_500);
 }
-var finalText = "Claude Code streamed with " + model;
+var finalText = prompt.Contains("CLAUDE_STEERING_FIXTURE", StringComparison.Ordinal)
+  ? "Claude steering confirmed."
+  : "Claude Code streamed with " + model;
 var isolatedReply = await SupervisionSessionFixture.RespondAsync(prompt, nativeSessionId, runtime, cwd);
 var suppressFinalText = false;
 

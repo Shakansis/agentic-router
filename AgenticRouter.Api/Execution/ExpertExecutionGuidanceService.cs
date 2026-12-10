@@ -127,7 +127,8 @@ public sealed class ExpertExecutionGuidanceService : IExpertExecutionGuidanceSer
     AddLast(compact, messages, item => item.Role == "user" && !IsControlMessage(item.Content) && !item.Content.StartsWith(GuidanceMarker, StringComparison.Ordinal));
     AddLast(compact, messages, item => item.Content.StartsWith(GuidanceMarker, StringComparison.Ordinal));
     compact.Add(new ChatMessage("system", $"APPLICATION_OWNED_EXECUTION_STATE_V1\n{hostStateSummary}"));
-    AddLast(compact, messages, item => IsControlMessage(item.Content));
+    AddLast(compact, messages, item => IsControlMessage(item.Content) && !NativeSteeringTurn.IsMessage(item.Content));
+    AddLast(compact, messages, item => item.Role == "user" && NativeSteeringTurn.IsMessage(item.Content));
     compact = compact.DistinctBy(item => $"{item.Role}:{item.Content}", StringComparer.Ordinal).ToList();
     var after = MeasureRequest(
       compact,

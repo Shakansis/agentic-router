@@ -169,21 +169,8 @@ public sealed class UsageController : ControllerBase
       provider => provider.Enabled || provider.HasKey
     ))
     {
-      var filter = new UsageFilter(
-        ProviderId: connection.Provider
-      );
-      var aggregate = await _ledger.AggregateAsync(
-        window,
-        filter,
-        false,
-        cancellationToken
-      );
-      var events = await _ledger.QueryAsync(
-        window,
-        filter,
-        5_000,
-        cancellationToken
-      );
+      var usage = await _ledger.ReadCloudWindowAsync(window, connection.Provider, cancellationToken);
+      var models = usage.Models.Values;
       var cachedModels = await _cloudProviders.GetCachedModelsAsync(
         connection.Provider,
         cancellationToken
@@ -196,7 +183,7 @@ public sealed class UsageController : ControllerBase
         connection,
         providerSettings,
         settings.Usage,
-        events,
+        usage,
         now,
         cancellationToken
       );
@@ -222,24 +209,18 @@ public sealed class UsageController : ControllerBase
           quota.Percentage,
           quota.Window,
           quota.ResetAt,
-          aggregate.Requests,
-          aggregate.InputTokens,
-          aggregate.OutputTokens,
-          aggregate.TotalTokens,
-          aggregate.EstimatedActualCost,
-          aggregate.LastUpdatedAt,
-          events.Any(
-            usageEvent => usageEvent.HttpStatus == 429
-              || string.Equals(
-                usageEvent.ErrorCode,
-                "provider-rate-limited",
-                StringComparison.Ordinal
-              )
-          ),
+          models.Sum(model => model.Requests),
+          models.Sum(model => model.InputTokens),
+          models.Sum(model => model.OutputTokens),
+          models.Sum(model => model.TotalTokens),
+          models.Sum(model => model.KnownCostSubtotal),
+          models.Sum(model => model.UnpricedRequests),
+          usage.LastUpdatedAt,
+          usage.HasRateLimitWarning,
           alert,
           BuildModelViews(
             connection.Provider,
-            events,
+            usage.Models,
             cachedModels
           )
         )
@@ -343,22 +324,16 @@ public sealed class UsageController : ControllerBase
     CloudProviderConnectionView connection,
     CloudProviderIntegrationSettings providerSettings,
     UsageSettings usageSettings,
-    IReadOnlyList<UsageEvent> selectedEvents,
+    CloudUsageWindow usage,
     DateTimeOffset now,
     CancellationToken cancellationToken
   )
   {
-    var rateLimit = selectedEvents
-      .Select(
-        usageEvent => usageEvent.RateLimit
-      )
-      .FirstOrDefault(
-        value => value is not null
-      ) ?? connection.LastRateLimit;
-
+    var rateLimit = usage.LastRateLimit ?? connection.LastRateLimit;
     if (
       rateLimit?.TokenLimit is > 0
       && rateLimit.TokenRemaining is not null
+      && (rateLimit.TokenResetAt is null || rateLimit.TokenResetAt > now)
     )
     {
       return new QuotaView(
@@ -376,6 +351,7 @@ public sealed class UsageController : ControllerBase
     if (
       rateLimit?.RequestLimit is > 0
       && rateLimit.RequestRemaining is not null
+      && (rateLimit.RequestResetAt is null || rateLimit.RequestResetAt > now)
     )
     {
       return new QuotaView(
@@ -391,15 +367,7 @@ public sealed class UsageController : ControllerBase
     }
 
     var quota = providerSettings.ModelQuotas
-      .OrderByDescending(
-        pair => selectedEvents.Count(
-          usageEvent => string.Equals(
-            usageEvent.ModelId,
-            pair.Key,
-            StringComparison.Ordinal
-          )
-        )
-      )
+      .OrderByDescending(pair => usage.Models.GetValueOrDefault(pair.Key)?.Requests ?? 0)
       .FirstOrDefault();
     var limit = quota.Value?.LongWindowTokenLimit
       ?? quota.Value?.ShortWindowTokenLimit;
@@ -455,13 +423,11 @@ public sealed class UsageController : ControllerBase
 
   private static IReadOnlyList<CloudUsageModelView> BuildModelViews(
     string providerId,
-    IReadOnlyList<UsageEvent> events,
+    IReadOnlyDictionary<string, CloudUsageModelView> models,
     IReadOnlyList<InstalledModel> cachedModels
   )
   {
-    var modelIds = events.Select(
-      usageEvent => usageEvent.ModelId
-    ).Concat(
+    var modelIds = models.Keys.Concat(
       cachedModels.Select(
         model => ProviderModelReference.Parse(
           model.Name
@@ -474,13 +440,6 @@ public sealed class UsageController : ControllerBase
     return modelIds.Select(
       modelId =>
       {
-        var modelEvents = events.Where(
-          usageEvent => string.Equals(
-            usageEvent.ModelId,
-            modelId,
-            StringComparison.Ordinal
-          )
-        ).ToArray();
         var metadata = cachedModels.FirstOrDefault(
           model => string.Equals(
             ProviderModelReference.Parse(
@@ -490,31 +449,9 @@ public sealed class UsageController : ControllerBase
             StringComparison.Ordinal
           )
         );
-        return new CloudUsageModelView(
-          providerId,
-          modelId,
-          modelEvents.Sum(
-            usageEvent => usageEvent.InputTokens
-          ),
-          modelEvents.Sum(
-            usageEvent => usageEvent.OutputTokens
-          ),
-          modelEvents.Sum(
-            usageEvent => usageEvent.TotalTokens
-          ),
-          modelEvents.LongLength,
-          modelEvents.Sum(
-            usageEvent => usageEvent.EstimatedActualCost
-          ),
-          modelEvents.Select(
-            usageEvent => usageEvent.ModelRole
-          ).Distinct(
-            StringComparer.Ordinal
-          ).Order().ToArray(),
-          Capabilities(
-            metadata?.Capabilities
-          )
-        );
+        var view = models.GetValueOrDefault(modelId)
+          ?? new CloudUsageModelView(providerId, modelId, 0, 0, 0, 0, 0, 0, [], []);
+        return view with { Capabilities = Capabilities(metadata?.Capabilities) };
       }
     ).OrderByDescending(
       model => model.TotalTokens

@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.Json;
 using AgenticRouter.Api.Configuration;
+using AgenticRouter.Api.Providers;
 using AgenticRouter.Api.WorkspaceProfiles;
 
 namespace AgenticRouter.Api.Supervision;
@@ -587,7 +588,7 @@ public sealed class SupervisionCheckpointStore : ISupervisionCheckpointStore
     if (
       checkpoint.SchemaVersion != DurableSupervisionCheckpoint.CurrentSchemaVersion
       || checkpoint.Revision < 1
-      || checkpoint.Objective.Length is < 1 or > 16_384
+      || string.IsNullOrWhiteSpace(checkpoint.Objective)
       || !string.Equals(
         checkpoint.ObjectiveSha256,
         SupervisionRequestPolicy.Hash(
@@ -619,6 +620,11 @@ public sealed class SupervisionCheckpointStore : ISupervisionCheckpointStore
         "unavailable",
         StringComparison.Ordinal
       )
+      || (checkpoint.Route.SupervisorHarness is null) != (checkpoint.Route.SupervisorHarnessVersion is null)
+      || (checkpoint.Route.SupervisorHarness is not null
+        && (string.IsNullOrWhiteSpace(checkpoint.Route.SupervisorHarness)
+          || string.IsNullOrWhiteSpace(checkpoint.Route.SupervisorHarnessVersion)
+          || checkpoint.Route.SupervisorHarnessVersion == "unavailable"))
       || checkpoint.ApprovalPolicy is not "auto" and not "ask"
       || checkpoint.ExecutionStrategy is not SupervisionExecutionStrategies.Auto
         and not SupervisionExecutionStrategies.Autonomous
@@ -664,10 +670,9 @@ public sealed class SupervisionCheckpointStore : ISupervisionCheckpointStore
   private static bool ValidProviderModel(string provider, string model)
   {
     if (string.IsNullOrWhiteSpace(model)) return false;
-    var reference = AgenticRouter.Api.Providers.ProviderModelReference.Parse(model);
-    return (provider == AgenticRouter.Api.Providers.ModelProviderIds.OllamaLocal
-      || AgenticRouter.Api.Providers.ModelProviderIds.Cloud.Contains(provider))
-      && reference.ProviderId == provider && !string.IsNullOrWhiteSpace(reference.ModelId);
+    var reference = ProviderModelReference.Parse(model);
+    return reference.ProviderId == provider && !string.IsNullOrWhiteSpace(reference.ModelId)
+      && (reference.IsLocalInference || ModelProviderIds.Cloud.Contains(provider));
   }
 
   private static void ValidateRecovery(
@@ -679,7 +684,6 @@ public sealed class SupervisionCheckpointStore : ISupervisionCheckpointStore
       recovery.InstructionSha256.Length != 64
       || recovery.InstructionFiles.Count > 32
       || recovery.InstructionFiles.Any(IsUnsafeRelativePath)
-      || recovery.TrackedFiles.Count > 64
       || recovery.TrackedFiles.Any(file =>
         IsUnsafeRelativePath(file.RelativePath)
         || file.State is not "file" and not "directory" and not "missing"

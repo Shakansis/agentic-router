@@ -11,6 +11,182 @@ namespace AgenticRouter.EndToEndTests;
 public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorEndToEndTests>
 {
   [TestMethod]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public async Task ContextReviewCorrectsSpellingThenReusesUnaffectedFindingsAndSeed()
+  {
+    const string source = "O cagé esfriou.\n\nO dia clareou.\n\nEla abriu. Ela saiu.\n\nUma luz.\n\nFim.";
+    await OpenEditorAsync(source);
+    var update = Page.Locator("#story-update-review");
+    var results = Page.Locator("#story-context-findings");
+    var status = Page.Locator("#story-context-status");
+    var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    _environment.FakeOllama.BeforeChatResponse = r =>
+    {
+      if (!IsEditorRequest(r)) return Task.CompletedTask;
+      arrived.TrySetResult();
+      return release.Task;
+    };
+    int? originalSeed;
+    try
+    {
+      await update.ClickAsync();
+      await arrived.Task.WaitAsync(TimeSpan.FromSeconds(20));
+      originalSeed = ReviewCalls("spelling").Single().Seed;
+      await Expect(Page.Locator("#story-recovery-status")).ToHaveTextAsync("Recovery copy saved");
+      await Page.ReloadAsync();
+      await Expect(status).ToContainTextAsync("Update to check affected passages");
+      Assert.AreEqual(1, ReviewCalls("spelling").Count());
+    }
+    finally { _environment.FakeOllama.BeforeChatResponse = null; release.TrySetResult(); }
+    await update.ClickAsync();
+    await Expect(status).ToContainTextAsync("spelling suggestions");
+    await Expect(results).ToContainTextAsync("cagé");
+    Assert.IsFalse(ReviewCalls("context").Any());
+    var seed = ReviewCalls("spelling").Last().Seed;
+    Assert.AreEqual(originalSeed, seed);
+    await results.GetByRole(AriaRole.Button, new() { Name = "Apply suggestion" }).ClickAsync();
+    await Expect(Page.Locator("#story-document")).ToHaveValueAsync(source.Replace("cagé", "café"));
+    await update.ClickAsync();
+    await Expect(status).ToContainTextAsync("1 to review");
+    await Expect(results.Locator("article")).ToHaveCountAsync(1);
+    await results.GetByRole(AriaRole.Button, new() { Name = "Count as issue" }).ClickAsync();
+    await Expect(status).ToContainTextAsync("1 confirmed");
+    Assert.AreEqual(seed, ReviewCalls("context").Single().Seed);
+    var total = _environment.FakeOllama.Requests.Count(IsEditorRequest);
+    await Expect(Page.Locator("#story-recovery-status")).ToHaveTextAsync("Recovery copy saved");
+    await Page.ReloadAsync();
+    await Expect(status).ToContainTextAsync("1 confirmed");
+    await update.ClickAsync();
+    await Expect(update).ToBeEnabledAsync();
+    Assert.AreEqual(total, _environment.FakeOllama.Requests.Count(IsEditorRequest));
+    await Page.Locator("#story-document").FillAsync("Prólogo.\n\n" + source.Replace("cagé", "café"));
+    await update.ClickAsync();
+    await Expect(status).ToContainTextAsync("Review up to date");
+    await Expect(status).ToContainTextAsync("1 confirmed");
+    var latest = ReviewCalls("context").Last();
+    var message = latest.Messages.Last(m => m.Role == "user").Content;
+    using var input = JsonDocument.Parse(message[(message.LastIndexOf('\n') + 1)..]);
+    Assert.IsFalse(input.RootElement.GetProperty("targets").EnumerateArray().Any(n => n.GetInt32() == 3));
+    Assert.AreEqual(seed, latest.Seed);
+    await Page.Locator("#story-restart-review").ClickAsync();
+    await Expect(status).ToContainTextAsync("1 to review");
+    Assert.AreNotEqual(seed, ReviewCalls("context").Last().Seed);
+  }
+
+  private static IEnumerable<RecordedChatRequest> ReviewCalls(string stage) =>
+    _environment.FakeOllama.Requests.Where(r => r.Messages.Any(m => m.Role == "user"
+      && m.Content.Contains("CONTEXTUAL_REVIEW_" + stage, StringComparison.Ordinal)));
+
+  [TestMethod]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public async Task ContextReviewRetiresChangedEvidenceAndDiscardsLateGeneration()
+  {
+    const string source = "O farol rangeu.\n\nUm.\n\nDois.\n\nTrês.\n\nA luz do farol.";
+    await OpenEditorAsync(source);
+    var update = Page.Locator("#story-update-review");
+    var status = Page.Locator("#story-context-status");
+    await update.ClickAsync();
+    await Expect(status).ToContainTextAsync("1 to review");
+    await Expect(Page.Locator("#story-context-findings")).ToContainTextAsync("A luz do farol.");
+    // The word frequency stays identical. Only the remote corroborating passage changed.
+    await Page.Locator("#story-document").FillAsync(source.Replace("A luz do farol.", "O teto do farol."));
+    await update.ClickAsync();
+    await Expect(status).ToContainTextAsync("Review up to date");
+    await Expect(Page.Locator("#story-context-findings article")).ToHaveCountAsync(0);
+    var arrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    _environment.FakeOllama.BeforeChatResponse = r =>
+    {
+      if (!IsEditorRequest(r)) return Task.CompletedTask;
+      arrived.TrySetResult();
+      return release.Task;
+    };
+    try
+    {
+      await Page.Locator("#story-restart-review").ClickAsync();
+      await arrived.Task.WaitAsync(TimeSpan.FromSeconds(20));
+      await Page.Locator("#story-document").FillAsync("Edição durante a análise.");
+      release.TrySetResult();
+      await Expect(update).ToBeEnabledAsync();
+      await Expect(Page.Locator("#story-document")).ToHaveValueAsync("Edição durante a análise.");
+      await Expect(status).Not.ToContainTextAsync("Review up to date");
+    }
+    finally { release.TrySetResult(); _environment.FakeOllama.BeforeChatResponse = null; }
+  }
+
+  [TestMethod]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task WordFrequenciesUseVisibleMarkdownAndKeepRawOffsets()
+  {
+    await OpenEditorAsync("O dra**gão** veio. O dragão voltou. [mapa](https://exemplo.test/torre) e [guia](https://exemplo.test/torre).");
+    await Page.Locator("#story-repetitions").ClickAsync();
+    var panel = Page.Locator("#story-repetition-results");
+    var dragon = panel.GetByRole(AriaRole.Button, new() { Name = "dragão · 2", Exact = true });
+    await Expect(dragon).ToBeVisibleAsync();
+    await Expect(panel).Not.ToContainTextAsync("torre");
+    await dragon.ClickAsync();
+    Assert.AreEqual("dra**gão**", await SelectedPassageAsync());
+    await dragon.ClickAsync();
+    Assert.AreEqual("dragão", await SelectedPassageAsync());
+  }
+
+  [TestMethod]
+  [Timeout(120_000, CooperativeCancellation = true)]
+  public async Task PendingProposalAndOfflineDraftSurviveReloadAndHostRestart()
+  {
+    await OpenEditorAsync("O mago antigo entrou.");
+    await SelectPassageAsync("antigo");
+    await Page.Locator("#story-revise").ClickAsync();
+    await Expect(Page.Locator("#story-apply")).ToBeEnabledAsync();
+    await Expect(Page.Locator("#story-recovery-status")).ToHaveTextAsync("Recovery copy saved");
+    var requests = _environment.FakeOllama.Requests.Count(IsEditorRequest);
+    await _environment.RestartApplicationAsync();
+    await Page.ReloadAsync();
+    await Expect(Page.Locator("#story-comparison")).ToBeVisibleAsync();
+    await Expect(Page.Locator("#story-apply")).ToBeEnabledAsync();
+    await Page.Locator("#story-apply").ClickAsync();
+    await Expect(Page.Locator("#story-undo")).ToBeEnabledAsync();
+    await Expect(Page.Locator("#story-recovery-status")).ToHaveTextAsync("Recovery copy saved");
+    await Page.ReloadAsync();
+    await Page.Locator("#story-undo").ClickAsync();
+    await Expect(Page.Locator("#story-document")).ToHaveValueAsync("O mago antigo entrou.");
+    await _environment.RestartApplicationAsync(async () =>
+    {
+      await Page.Locator("#story-document").FillAsync("Última edição offline.");
+      await Expect(Page.Locator("#story-recovery-status")).ToContainTextAsync("retrying");
+    });
+    await Page.ReloadAsync();
+    await Expect(Page.Locator("#story-document")).ToHaveValueAsync("Última edição offline.");
+    await Expect(Page.Locator("#story-recovery-status")).ToHaveTextAsync("Recovery copy saved");
+    Assert.AreEqual(requests, _environment.FakeOllama.Requests.Count(IsEditorRequest));
+  }
+
+  [TestMethod]
+  public async Task RecoveryRejectsAnOlderWriteAndAcceptsRetryAfterAcknowledgementLoss()
+  {
+    var path = $"api/story-editor/recovery/{Guid.NewGuid()}";
+    var first = Guid.NewGuid();
+    var second = Guid.NewGuid();
+    async Task<HttpStatusCode> SaveAsync(Guid? parent, Guid version, string text)
+    {
+      using var response = await _environment.HttpClient.PutAsJsonAsync(path, new
+      {
+        baseVersion = parent,
+        version,
+        state = new { schema = 1, document = text }
+      });
+      return response.StatusCode;
+    }
+    Assert.AreEqual(HttpStatusCode.NoContent, await SaveAsync(null, first, "First."));
+    Assert.AreEqual(HttpStatusCode.NoContent, await SaveAsync(first, second, "Second."));
+    Assert.AreEqual(HttpStatusCode.NoContent, await SaveAsync(first, second, "Second."));
+    Assert.AreEqual(HttpStatusCode.Conflict, await SaveAsync(first, Guid.NewGuid(), "Late edit."));
+    var saved = await _environment.HttpClient.GetFromJsonAsync<JsonObject>(path);
+    Assert.AreEqual("Second.", saved!["state"]!["document"]!.GetValue<string>());
+  }
+
+  [TestMethod]
   [DataRow(true)]
   [DataRow(false)]
   [Timeout(90_000, CooperativeCancellation = true)]
@@ -1049,7 +1225,8 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
   [Timeout(90_000, CooperativeCancellation = true)]
   public async Task RepetitionsUseUnicodeCountsAndCycleExactOccurrencesWithoutInference()
   {
-    await OpenEditorAsync("O dragão viu o DRAGÃO. Ação, ação; avó e avô. Guarda-chuva guarda-chuva.");
+    const string source = "O dragão viu o DRAGÃO. Ação, ação; avó e avô. Guarda-chuva guarda-chuva. Café, cafe\u0301; cafe e cagé.";
+    await OpenEditorAsync(source);
     var requests = _environment.FakeOllama.AllRequests.Count;
     await Page.Locator("#story-repetitions").ClickAsync();
     var dragon = Page.Locator("#story-repetition-results button").Filter(new() { HasText = "dragão · 2" });
@@ -1060,6 +1237,12 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
     Assert.AreEqual("dragão", await SelectedPassageAsync());
     await dragon.ClickAsync();
     Assert.AreEqual("DRAGÃO", await SelectedPassageAsync());
+    var coffee = Page.GetByRole(AriaRole.Button, new() { Name = "café · 2", Exact = true });
+    await coffee.ClickAsync();
+    Assert.AreEqual("Café", await SelectedPassageAsync());
+    await coffee.ClickAsync();
+    Assert.AreEqual("cafe\u0301", await SelectedPassageAsync());
+    Assert.AreEqual(source, await Page.Locator("#story-document").InputValueAsync());
     await Page.Locator("#story-ignore-common").UncheckAsync();
     await Expect(Page.Locator("#story-repetition-results").GetByRole(AriaRole.Button, new() { Name = "o · 2", Exact = true })).ToBeVisibleAsync();
     Assert.HasCount(requests, _environment.FakeOllama.AllRequests);
@@ -1144,6 +1327,71 @@ public sealed class StoryEditorEndToEndTests : ChatEndToEndTestBase<StoryEditorE
     await Page.Locator("#story-revise").ClickAsync();
     await Expect(Page.Locator("#story-apply")).ToBeEnabledAsync();
     Assert.DoesNotContain("System.NotSupportedException", _environment.ApiOutput);
+  }
+
+  [TestMethod]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task EditorProposalSeedCanBeOmittedOverriddenAndReused()
+  {
+    var settings = await GetSettingsJsonAsync();
+    settings["inferenceProfiles"]!["rpg-storytelling"]!["seed"] = 7482;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    await OpenEditorAsync("O mago antigo entrou.");
+    await SelectPassageAsync("antigo");
+    await Page.Locator("#story-revise").ClickAsync();
+    await Expect(Page.Locator("#story-apply")).ToBeEnabledAsync();
+    Assert.AreEqual(7482, _environment.FakeOllama.Requests.Last(IsEditorRequest).Seed);
+    Assert.AreEqual(7482, await Page.EvaluateAsync<int>("storyEditor.proposal.seed"));
+
+    var body = new JsonObject
+    {
+      ["workspaceId"] = await ActiveWorkspaceIdAsync(),
+      ["model"] = "alpha:latest",
+      ["operation"] = "synonyms",
+      ["document"] = "O mago antigo entrou.",
+      ["selectionStart"] = 7,
+      ["selectionEnd"] = 13,
+      ["seed"] = 0
+    };
+    async Task<int> ProposeAsync(int expected)
+    {
+      using var response = await _environment.HttpClient.PostAsJsonAsync("api/story-editor/proposals", body);
+      response.EnsureSuccessStatusCode();
+      var proposal = await response.Content.ReadFromJsonAsync<JsonObject>();
+      var seed = proposal!["seed"]!.GetValue<int>();
+      Assert.AreEqual(expected, seed);
+      Assert.AreEqual(seed, _environment.FakeOllama.Requests.Last(IsEditorRequest).Seed);
+      return seed;
+    }
+    body["seed"] = await ProposeAsync(0);
+    body["operation"] = "revise";
+    await ProposeAsync(0);
+    body["seed"] = null;
+    await ProposeAsync(7482);
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task EditorProposalCompletesWithoutSeedWhenAdapterDoesNotSupportIt()
+  {
+    await ConnectFakeCloudAsync("openai", "sk-openai-editor-test");
+    using var response = await _environment.HttpClient.PostAsJsonAsync("api/story-editor/proposals", new
+    {
+      workspaceId = await ActiveWorkspaceIdAsync(),
+      model = "openai::gpt-6-sol",
+      operation = "revise",
+      document = "O mago antigo entrou.",
+      selectionStart = 7,
+      selectionEnd = 13,
+      seed = 517
+    });
+    response.EnsureSuccessStatusCode();
+    var proposal = await response.Content.ReadFromJsonAsync<JsonObject>();
+    Assert.IsNotNull(proposal!["alternatives"]![0]!["text"]);
+    Assert.IsNull(proposal["seed"]);
+    var request = _environment.FakeCloud.Requests.Last(item => item.Path == "/openai/v1/responses");
+    using var payload = JsonDocument.Parse(request.Body);
+    Assert.IsFalse(payload.RootElement.TryGetProperty("seed", out _));
   }
 
   [TestMethod]

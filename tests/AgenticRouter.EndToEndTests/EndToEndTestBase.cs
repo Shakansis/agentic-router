@@ -1064,3 +1064,16 @@ public abstract class ChatEndToEndTestBase<TBatch> : PageTest
   }
 
 }
+
+internal static class ComposerOptionsTestExtensions
+{
+  internal static async Task SelectComposerOptionAsync(this IPage page, string selector, string value)
+  {
+    var control = page.Locator(selector);
+    var toggle = page.Locator("#composer-options-toggle");
+    var openForSelection = !await control.IsVisibleAsync();
+    if (openForSelection) await toggle.ClickAsync();
+    await control.SelectOptionAsync(value);
+    if (openForSelection) await toggle.ClickAsync();
+  }
+}

@@ -28,6 +28,18 @@ function formatPercent(value) {
     : `${Math.round(value)}%`;
 }
 
+const requestTooLargeMessage = "This request is too large. Reduce the attachments or text included in the request and try again.";
+
+function toModelHistory(history) {
+  return history.filter((item, index, messages) => {
+    const failedAssistant = item.role === "assistant" && item.diagnostic?.terminalState === "failed";
+    const failedUserTurn = item.role === "user"
+      && messages[index + 1]?.role === "assistant"
+      && messages[index + 1]?.diagnostic?.terminalState === "failed";
+    return !failedAssistant && !failedUserTurn;
+  }).map(({ role, content, createdAt }) => ({ role, content, createdAt }));
+}
+
 async function fetchJson(url, options) {
   const response = await fetch(url, options);
   let payload = null;
@@ -40,6 +52,7 @@ async function fetchJson(url, options) {
       const error = new Error(
         response.ok
           ? "The application returned an unreadable response. Please try again."
+          : response.status === 413 ? requestTooLargeMessage
           : `The application could not complete the request (HTTP ${response.status}). Please try again.`
       );
       error.status = response.status;
@@ -52,7 +65,7 @@ async function fetchJson(url, options) {
       payload?.message
       ?? payload?.detail
       ?? payload?.diagnostic
-      ?? `HTTP ${response.status}`
+      ?? (response.status === 413 ? requestTooLargeMessage : `HTTP ${response.status}`)
     );
     error.payload = payload;
     error.status = response.status;

@@ -7,9 +7,43 @@ namespace AgenticRouter.Api.Controllers;
 [ApiController]
 [TypeFilter<WorkspaceRequestExceptionFilter>]
 [Route("api/story-editor")]
-public sealed class StoryEditorController(StoryEditorService editor, StoryWorkspaceFiles files,
+public sealed class StoryEditorController(StoryEditorService editor, StoryWorkspaceFiles files, StoryRecoveryStore recovery,
   IWorkspaceProfileService profiles, IWorkspaceExecutionContextAccessor context, ILogger<StoryEditorController> logger) : ControllerBase
 {
+  [HttpGet("recovery/{id:guid}")]
+  public async Task<ActionResult<StoryRecoveryCopy>> Recovery(Guid id, CancellationToken token)
+  {
+    try
+    {
+      var copy = await recovery.ReadAsync(id, token);
+      return copy is null ? NoContent() : Ok(copy);
+    }
+    catch (StoryEditorException exception) { return Failure(exception); }
+  }
+
+  [HttpPut("recovery/{id:guid}")]
+  [RequestSizeLimit(16 * 1024 * 1024)]
+  public async Task<IActionResult> SaveRecovery(Guid id, StoryRecoverySave request, CancellationToken token)
+  {
+    try { await recovery.SaveAsync(id, request, token); return NoContent(); }
+    catch (StoryEditorException exception) { return Failure(exception); }
+  }
+
+  [HttpPost("prose")]
+  public IActionResult Prose(StoryEditorPreviewRequest request)
+  {
+    try { return Ok(editor.Prose(request.Document)); }
+    catch (StoryEditorException exception) { return Failure(exception); }
+  }
+
+  [HttpPost("review")]
+  public async Task<ActionResult<StoryReviewResult>> Review(StoryReviewRequest request, CancellationToken token)
+  {
+    using var workspace = context.Push(await profiles.ResolveTargetAsync(request.WorkspaceId, token));
+    try { return Ok(await editor.ReviewAsync(request, token)); }
+    catch (StoryEditorException exception) { return Failure(exception); }
+  }
+
   [HttpGet("files")]
   public async Task<ActionResult<StoryFileList>> Files(string workspaceId, string? directory, CancellationToken token)
   {

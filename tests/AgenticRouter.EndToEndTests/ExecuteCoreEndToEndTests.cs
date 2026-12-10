@@ -329,6 +329,40 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
   }
 
   [TestMethod]
+  [DataRow(false)]
+  [DataRow(true)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task NativeCreateConflictRecoversAfterReadingExistingContents(bool batch)
+  {
+    var target = Path.Combine(_environment.WorkspaceDirectory, "existing.txt");
+    await File.WriteAllTextAsync(target, "preserve this\nbefore\n");
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync($"NATIVE_EXISTING_FILE_RECOVERY edit existing.txt safely {(batch ? "batch" : "single")}");
+
+    var assistant = Page.Locator(".message.assistant").Last;
+    await Expect(assistant.Locator(".assistant-answer")).ToContainTextAsync("NATIVE_EXISTING_FILE_RECOVERY_OK");
+    Assert.AreEqual("preserve this\nafter\n", await File.ReadAllTextAsync(target));
+    Assert.IsFalse(File.Exists(Path.Combine(_environment.WorkspaceDirectory, "unapplied-sibling.txt")));
+    var messages = _environment.FakeOllama.Requests.SelectMany(request => request.Messages).ToArray();
+    JsonDocument Result(string id)
+    {
+      var message = messages.Last(item => item.Role == "tool" && item.ToolCallId == id);
+      using var envelope = JsonDocument.Parse(message.Content);
+      return JsonDocument.Parse(envelope.RootElement.GetProperty("output").GetString()!);
+    }
+
+    using var conflict = Result("create");
+    Assert.AreEqual("TARGET_CONFLICT", conflict.RootElement.GetProperty("code").GetString());
+    Assert.AreEqual("recoverable", conflict.RootElement.GetProperty("outcome").GetString());
+    StringAssert.Contains(conflict.RootElement.GetProperty("facts")[0].GetProperty("value").GetString(),
+      "Read the existing contents");
+    using var deniedWrite = Result("blind-write");
+    Assert.AreEqual("FILE_NOT_INSPECTED", deniedWrite.RootElement.GetProperty("code").GetString());
+  }
+
+  [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
   public async Task NativeDownloadRequiresExplicitApprovalEvenInAutoMode()
   {
@@ -471,7 +505,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       }
       _environment.FakeOllama.Reset();
       await Page.Locator("#model-selector").SelectOptionAsync(model);
-      await Page.Locator("#harness-selector").SelectOptionAsync("native");
+      await Page.SelectComposerOptionAsync("#harness-selector", "native");
       await SetExecuteModeAsync("auto");
       await StartMessageAsync("file token budget create files");
       await WaitUntilAsync(
@@ -536,7 +570,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await SendMessageAsync("create host batch files");
 
@@ -867,7 +901,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await StartMessageAsync("long codex turn");
     await Expect(
@@ -900,7 +934,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await SendMessageAsync("delete codex file");
     await Expect(Page.GetByRole(AriaRole.Region, new() { Name = "Host completion summary", Exact = true }))
@@ -921,7 +955,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("ask");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await StartMessageAsync("delete codex file");
     var approval = Page.Locator(".action-approval").Last;
@@ -944,7 +978,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("ask");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
 
     await StartMessageAsync("delete host batch files");
     var approval = Page.Locator(".action-approval").Last;
@@ -1121,7 +1155,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("alpha:latest");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync(HarnessIds.Codex);
+    await Page.SelectComposerOptionAsync("#harness-selector", HarnessIds.Codex);
     await StartMessageAsync("codex host idle timeout");
 
     var warning = Page.Locator(
@@ -1770,7 +1804,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
 
     var sectionTargets = new[]
     {
-      ("general", new[] {"settings-general", "settings-ollama"}),
+      ("general", new[] {"settings-general", "settings-ollama", "settings-strata", "settings-seppia", "settings-model-test"}),
       ("models-routing", new[] {"settings-models", "settings-coordinator"}),
       ("inference", new[] {"settings-inference"}),
       ("providers", new[] {"settings-cloud-providers"}),
@@ -1822,6 +1856,11 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       );
 
       var activeSections = await GetActiveSectionIds();
+      if (target == "general")
+      {
+        CollectionAssert.AreEqual(expectedSections, activeSections);
+        await Expect(Page.Locator("#settings-model-test #model-test-selector")).ToBeVisibleAsync();
+      }
       Array.Sort(activeSections);
       Array.Sort(expectedSections);
       CollectionAssert.AreEqual(
@@ -2916,12 +2955,28 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await SendMessageAsync(
       "Conversation saved only after consent."
     );
+    var composer = Page.Locator("#message-input");
+    var dialog = Page.Locator("#new-conversation-dialog");
+    await Page.Locator("#new-conversation").ClickAsync();
+    await Expect(dialog).ToBeVisibleAsync();
+    await Expect(composer).ToHaveAttributeAsync("contenteditable", "false");
+    var lockReason = Page.Locator("#composer-lock-reason");
+    await Expect(lockReason).ToBeVisibleAsync();
+    await Expect(lockReason).ToContainTextAsync("Choose what to do with the unsaved conversation");
+    await Expect(composer).ToHaveAttributeAsync("aria-describedby", "composer-lock-reason");
+    await Page.Keyboard.PressAsync("Escape");
+    await Expect(dialog).ToBeHiddenAsync();
+    await Expect(composer).ToHaveAttributeAsync("contenteditable", "true", new() { Timeout = 3_000 });
+    await Expect(lockReason).ToBeHiddenAsync();
+    await composer.FillAsync("Draft preserved after cancellation.");
+
     await Page.Locator(
       "#new-conversation"
     ).ClickAsync();
     await Page.Locator(
       "#new-conversation-cancel"
     ).ClickAsync();
+    await Expect(composer).ToHaveJSPropertyAsync("value", "Draft preserved after cancellation.");
     await Expect(
       Page.Locator(
         ".message.user"
@@ -3565,6 +3620,19 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     Assert.IsTrue(second.Seed is > 0);
     Assert.AreNotEqual(first.Seed, second.Seed);
 
+    using var replay = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
+    {
+      workspaceId = await ActiveWorkspaceIdAsync(),
+      model = "gpt-oss:20b",
+      message = "Hello",
+      browserSessionId = "seed-reuse",
+      seed = first.Seed
+    });
+    replay.EnsureSuccessStatusCode();
+    var replayEvents = ParseSseEvents(await replay.Content.ReadAsStringAsync());
+    Assert.IsTrue(replayEvents.Any(item => (string?)item["type"] == "response.completed"));
+    Assert.AreEqual(first.Seed, _environment.FakeOllama.Requests.Last(item => item.Model == "gpt-oss:20b").Seed);
+
     await Page.Locator("#open-settings").ClickAsync();
     await Page.Locator("[data-settings-target=\"inference\"]").ClickAsync();
     await Page.Locator("#inference-thinking").SelectOptionAsync("max");
@@ -3584,7 +3652,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
     await Page.GotoAsync("/");
     await Page.Locator("#open-settings").ClickAsync();
     await Page.Locator("[data-settings-target=\"models-routing\"]").ClickAsync();
-    await Page.Locator(".model-organization-panel").First.Locator("summary").ClickAsync();
+    await Page.Locator("#settings-models details:has(#model-organization-list) > summary").ClickAsync();
     await Expect(Page.Locator(
       "#model-organization-list [data-model-organization-action=\"favorite\"]"
     ).First).ToHaveTextAsync(new Regex("^(Favorite|Remove favorite)$"));
@@ -4081,6 +4149,48 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task TechnicalDetailsDefaultToHiddenAndCanBeEnabledFromGeneral()
+  {
+    using var current = await _environment.HttpClient.GetAsync("api/settings");
+    current.EnsureSuccessStatusCode();
+    var oldSettings = JsonNode.Parse(await current.Content.ReadAsStringAsync())!.AsObject();
+    oldSettings.Remove("showTechnicalDetails");
+    using var loaded = await _environment.HttpClient.PutAsJsonAsync("api/settings", oldSettings);
+    loaded.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    await SetExecuteModeAsync("auto");
+    await SendMessageAsync("execute run process");
+
+    var technical = Page.Locator(".message.assistant > .activity").Last;
+    await Expect(technical).ToBeHiddenAsync();
+    await Expect(Page.Locator(".assistant-work .work-action", new() { HasText = "dotnet --version" })).ToBeVisibleAsync();
+
+    await Page.Locator("#open-settings").ClickAsync();
+    await Page.Locator("[data-settings-target=general]").ClickAsync();
+    var preference = Page.GetByRole(AriaRole.Checkbox, new() { Name = "Show technical details in chat" });
+    await Expect(preference).Not.ToBeCheckedAsync();
+    await preference.CheckAsync();
+    await Page.Locator("#save-settings").ClickAsync();
+    await Expect(Page.Locator("#save-status")).ToHaveTextAsync("Saved");
+    await Page.Locator("#close-settings").ClickAsync();
+    await Expect(technical).ToBeVisibleAsync();
+    await technical.Locator(":scope > summary").ClickAsync();
+    await Expect(technical.Locator(".activity-group").First).ToBeVisibleAsync();
+
+    await Page.ReloadAsync();
+    await Page.Locator("#open-settings").ClickAsync();
+    await Page.Locator("[data-settings-target=general]").ClickAsync();
+    await Expect(preference).ToBeCheckedAsync();
+    await preference.UncheckAsync();
+    await Page.Locator("#save-settings").ClickAsync();
+    await Expect(Page.Locator("#save-status")).ToHaveTextAsync("Saved");
+    await Page.Locator("#close-settings").ClickAsync();
+    await SendMessageAsync("execute run process");
+    await Expect(technical).ToBeHiddenAsync();
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
   public async Task RendersMarkdownAndBlocksExecutableHtmlAndUnsafeUrls()
   {
     await Page.GotoAsync(
@@ -4182,6 +4292,23 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         "element => getComputedStyle(element).overflowX"
       )
     );
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task PlainAndHighlightedMarkdownBlocksKeepTheirOwnHeaders()
+  {
+    await Page.GotoAsync("/");
+    await SendMessageAsync("plain code block layout");
+    var answer = Page.Locator(".assistant-answer").Last;
+    await Expect(answer.Locator(":scope > .code-block-header")).ToHaveCountAsync(0);
+    await Expect(answer.Locator(":scope > .code-block")).ToHaveCountAsync(3);
+    await Expect(answer.Locator(".code-block > .code-block-header .code-language"))
+      .ToHaveTextAsync(new[] { "CODE", "TOOL-LOG", "C#" });
+    await Expect(answer.Locator(".code-block > pre").Nth(0)).ToHaveTextAsync("first log line");
+    await Expect(answer.Locator(".code-block > pre").Nth(1)).ToHaveTextAsync("second log line");
+    await Expect(answer.Locator(".code-block > pre").Nth(2)).ToContainTextAsync("recognized language");
+    await Expect(answer.Locator("p + .code-block").Nth(1)).ToContainTextAsync("second log line");
   }
 
   [TestMethod]
@@ -5398,7 +5525,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
       ).GetProperty(
         "residentCoordinator"
       ).GetProperty(
-        "targetContextTokens"
+        "contextTokens"
       ).GetInt32()
     );
     Assert.IsFalse(
@@ -5584,13 +5711,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         StringComparer.Ordinal
       )
       {
-        ["residentCoordinator"] = new(
-          4_096,
-          12_288,
-          16_384,
-          -1,
-          1_024
-        )
+        ["residentCoordinator"] = new(12_288, -1, 1_024)
       }
     );
     using var saveResponse = await _environment.PutSettingsAsync(
@@ -5688,13 +5809,7 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
         StringComparer.Ordinal
       )
       {
-        ["residentCoordinator"] = new(
-          4_096,
-          16_384,
-          16_384,
-          -1,
-          1_024
-        )
+        ["residentCoordinator"] = new(16_384, -1, 1_024)
       }
     };
     using var reloadResponse = await _environment.PutSettingsAsync(
@@ -5812,66 +5927,31 @@ public sealed class ExecuteCoreEndToEndTests : ChatEndToEndTestBase<ExecuteCoreE
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task RequestFitUsesDiscreteEscalationAndRejectsImpossibleContext()
+  public async Task RequestFitUsesFixedProfileWindow()
   {
+    var request = new
+    {
+      workspaceId = await ActiveWorkspaceIdAsync(),
+      message = new string('a', 88_000),
+      model = "alpha:latest",
+      history = Array.Empty<object>(),
+      interactionMode = "chat",
+      approvalPolicy = "ask"
+    };
     _environment.FakeOllama.Reset();
-    using var escalatedResponse = await _environment.HttpClient.PostAsJsonAsync(
-      "api/chat/stream",
-      new
-      {
-        workspaceId = await ActiveWorkspaceIdAsync(),
-        message = new string(
-          'a',
-          88_000
-        ),
-        model = "alpha:latest",
-        history = Array.Empty<object>(),
-        interactionMode = "chat",
-        approvalPolicy = "ask"
-      }
-    );
-    escalatedResponse.EnsureSuccessStatusCode();
-    var escalatedEvents = await escalatedResponse.Content.ReadAsStringAsync();
-    StringAssert.Contains(
-      escalatedEvents,
-      "request-context-escalated"
-    );
-    Assert.IsTrue(
-      _environment.FakeOllama.Requests.Any(
-        request => request.Model == "alpha:latest"
-          && request.Stream
-          && request.ContextTokens == 40_960
-      )
-    );
+    using var rejected = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", request);
+    rejected.EnsureSuccessStatusCode();
+    Assert.Contains("request-context-does-not-fit", await rejected.Content.ReadAsStringAsync());
+    Assert.IsFalse(_environment.FakeOllama.Requests.Any(call => call.Model == request.model && call.Stream));
 
-    _environment.FakeOllama.Reset();
-    using var rejectedResponse = await _environment.HttpClient.PostAsJsonAsync(
-      "api/chat/stream",
-      new
-      {
-        workspaceId = await ActiveWorkspaceIdAsync(),
-        message = new string(
-          'b',
-          132_000
-        ),
-        model = "alpha:latest",
-        history = Array.Empty<object>(),
-        interactionMode = "chat",
-        approvalPolicy = "ask"
-      }
-    );
-    rejectedResponse.EnsureSuccessStatusCode();
-    var rejectedEvents = await rejectedResponse.Content.ReadAsStringAsync();
-    StringAssert.Contains(
-      rejectedEvents,
-      "request-context-does-not-fit"
-    );
-    Assert.IsFalse(
-      _environment.FakeOllama.Requests.Any(
-        request => request.Model == "alpha:latest"
-          && request.Stream
-      )
-    );
+    var settings = await GetSettingsJsonAsync();
+    settings["ollamaRuntime"]!["roleDefaults"]!["primary"]!["contextTokens"] = 40_960;
+    using var saved = await _environment.HttpClient.PutAsJsonAsync("api/settings", settings);
+    saved.EnsureSuccessStatusCode();
+    using var accepted = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", request);
+    accepted.EnsureSuccessStatusCode();
+    Assert.Contains("response.completed", await accepted.Content.ReadAsStringAsync());
+    Assert.AreEqual(40_960, _environment.FakeOllama.Requests.Last(call => call.Model == request.model && call.Stream).ContextTokens);
   }
 
   [TestMethod]

@@ -38,9 +38,7 @@ public sealed class RealToolWorkspaceEndToEndTests : PageTest
       ["roleDefaults"] = new JsonObject(new[] { "router", "residentCoordinator", "specialist", "primary", "fallback", "benchmark", "modelTest", "webSearchSynthesis", "visionRequest" }
         .Select(role => KeyValuePair.Create<string, JsonNode?>(role, new JsonObject
         {
-          ["minimumContextTokens"] = 4096,
-          ["targetContextTokens"] = 32768,
-          ["maximumContextTokens"] = 32768,
+          ["contextTokens"] = 32768,
           ["outputTokenLimit"] = 2048,
           ["keepAlive"] = 300
         })))
@@ -51,7 +49,7 @@ public sealed class RealToolWorkspaceEndToEndTests : PageTest
     await Page.GotoAsync(environment.BaseUri.ToString());
     await Page.Locator("#model-selector").SelectOptionAsync(model);
     await Page.Locator("#specialist-selector").SelectOptionAsync("rpg-storytelling");
-    await Page.Locator("#thinking-selector").SelectOptionAsync("none");
+    await Page.SelectComposerOptionAsync("#thinking-selector", "none");
     await Page.Locator("#open-story-editor").ClickAsync();
     const string draft = "Clara abriu a porta antiga. A porta antiga rangeu.";
     await Page.Locator("#story-document").FillAsync(draft);

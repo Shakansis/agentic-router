@@ -64,7 +64,7 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
   private readonly ConcurrentDictionary<string, AutoModelHarnessRoutingResult> _sessionRoutes = new(
     StringComparer.Ordinal
   );
-  private readonly ConcurrentQueue<string> _routeRetentionOrder = new();
+  private readonly Queue<string> _routeRetentionOrder = new();
 
   public AutoModelHarnessRoutingService(
     IBenchmarkRecommendationService recommendations,
@@ -86,6 +86,7 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
     if (
       !string.IsNullOrWhiteSpace(routeSessionId)
       && _sessionRoutes.TryGetValue(routeSessionId, out var retained)
+      && string.Equals(retained.SelectedCandidate?.Model, selectedModel, StringComparison.OrdinalIgnoreCase)
     )
     {
       return retained with
@@ -131,6 +132,7 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
       .FirstOrDefault();
 
     BenchmarkRecommendationCandidate? selected = exact;
+    var selectionBasis = "exact-model";
     var reason = exact is null
       ? string.Empty
       : $"Best ranked available harness for selected model {selectedModel}.";
@@ -147,6 +149,7 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
       if (selected is not null)
       {
         fallback = true;
+        selectionBasis = "other-models";
         reason = $"Selected model {selectedModel} has no usable exact harness ranking; using the best aggregate harness score across ranked models.";
         fallbackReason = "Exact model x harness benchmark evidence was unavailable.";
       }
@@ -172,6 +175,7 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
         0
       );
       fallback = true;
+      selectionBasis = "native-default";
       reason = $"No usable harness ranking exists for selected model {selectedModel}; using deterministic Native fallback.";
       fallbackReason = "Local benchmark evidence was unavailable.";
     }
@@ -201,7 +205,8 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
         reason,
         fallback,
         fallbackReason,
-        unavailable
+        unavailable,
+        selectionBasis
       );
 
     Retain(routeSessionId, result);
@@ -270,17 +275,19 @@ public sealed class AutoModelHarnessRoutingService : IAutoModelHarnessRoutingSer
     AutoModelHarnessRoutingResult result
   )
   {
-    if (string.IsNullOrWhiteSpace(routeSessionId) || !_sessionRoutes.TryAdd(routeSessionId, result))
+    if (string.IsNullOrWhiteSpace(routeSessionId))
     {
       return;
     }
-    _routeRetentionOrder.Enqueue(routeSessionId);
-    while (
-      _sessionRoutes.Count > MaximumRetainedSessionRoutes
-      && _routeRetentionOrder.TryDequeue(out var expired)
-    )
+    lock (_routeRetentionOrder)
     {
-      _sessionRoutes.TryRemove(expired, out _);
+      if (!_sessionRoutes.ContainsKey(routeSessionId))
+      {
+        _routeRetentionOrder.Enqueue(routeSessionId);
+        if (_routeRetentionOrder.Count > MaximumRetainedSessionRoutes)
+          _sessionRoutes.TryRemove(_routeRetentionOrder.Dequeue(), out _);
+      }
+      _sessionRoutes[routeSessionId] = result;
     }
   }
 

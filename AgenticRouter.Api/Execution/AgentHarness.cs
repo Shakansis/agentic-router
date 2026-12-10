@@ -52,7 +52,7 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       SupportsUserInput: true,
       SupportsImages: true
     ),
-    [ModelProviderIds.OllamaLocal, ModelProviderIds.OpenAi]
+    [ModelProviderIds.OllamaLocal, ModelProviderIds.OpenAi, ModelProviderIds.Seppia]
   );
 
   private readonly CodexHarnessOptions _options;
@@ -1681,13 +1681,14 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
       + "web_search = true\n\n"
       + "[windows]\n"
       + "sandbox = \"unelevated\"\n";
-    if (request.Provider == ModelProviderIds.OpenAi)
+    if (request.Provider is ModelProviderIds.OpenAi or ModelProviderIds.Seppia)
     {
       var endpoint = request.InferenceEndpoint ?? throw new HarnessException(
-        "codex-cloud-transport-required", "Codex cloud inference requires the Host-owned transport.",
-        "The cloud route has no Host inference endpoint.", false);
-      content += "\n[model_providers.agentic-router-openai]\n"
-        + "name = \"AR OpenAI\"\nwire_api = \"responses\"\n"
+        "codex-provider-transport-required", "The selected Codex provider requires the Host-owned transport.",
+        "The route has no Host inference endpoint.", false);
+      var name = ModelProviderIds.DisplayName(request.Provider);
+      content += $"\n[model_providers.{CodexProvider(request)}]\n"
+        + $"name = \"AR {name}\"\nwire_api = \"responses\"\n"
         + $"base_url = \"{HarnessInferenceObserver.V1Endpoint(endpoint)}\"\n"
         + "env_key = \"AGENTIC_ROUTER_PROVIDER_TOKEN\"\nrequires_openai_auth = false\n";
     }
@@ -1897,8 +1898,12 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
     }
   }
 
-  private static string CodexProvider(HarnessTurnRequest request) => request.Provider == ModelProviderIds.OpenAi
-    ? "agentic-router-openai" : "ollama";
+  private static string CodexProvider(HarnessTurnRequest request) => request.Provider switch
+  {
+    ModelProviderIds.OpenAi => "agentic-router-openai",
+    ModelProviderIds.Seppia => "agentic-router-seppia",
+    _ => "ollama"
+  };
 
   private static void ValidateTurn(HarnessTurnRequest request)
   {
@@ -1906,11 +1911,11 @@ public sealed class CodexHarnessAdapter : IAgentHarness, IAgentHarnessTransport,
     {
       throw new HarnessException("codex-request-invalid", "Codex requires a session and exact model.", "SessionId or Model was empty.", false);
     }
-    if (request.Provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.OpenAi))
+    if (request.Provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.OpenAi or ModelProviderIds.Seppia))
     {
       throw new HarnessException(
         "codex-provider-unsupported",
-        "The AR Codex adapter supports Ollama Local and OpenAI API models.",
+        "The AR Codex adapter supports Ollama Local, Seppia, and OpenAI API models.",
         $"Requested provider '{request.Provider}'.",
         false
       );

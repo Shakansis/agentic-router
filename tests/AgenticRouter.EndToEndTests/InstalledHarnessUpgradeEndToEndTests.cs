@@ -225,9 +225,9 @@ public sealed class InstalledHarnessUpgradeEndToEndTests : PageTest
       await Page.Locator("#send-strategy-toggle").ClickAsync();
       await Page.Locator("#send-strategy-menu [data-send-strategy=direct]").ClickAsync();
       await Page.Locator("#approval-policy").SelectOptionAsync(ask ? "ask" : "auto");
-      await Page.Locator("#harness-selector").SelectOptionAsync(harness);
-      if (disableThinking) await Page.Locator("#thinking-selector").SelectOptionAsync("none");
-      else if (contextOnly) await Page.Locator("#thinking-selector").SelectOptionAsync("low");
+      await Page.SelectComposerOptionAsync("#harness-selector", harness);
+      if (disableThinking) await Page.SelectComposerOptionAsync("#thinking-selector", "none");
+      else if (contextOnly) await Page.SelectComposerOptionAsync("#thinking-selector", "low");
       await Page.Locator("#message-input").FillAsync(patch
         ? "Replace OLD_VALUE with NEW_VALUE in crlf-probe.txt using apply_patch, preserve other bytes, then respond INSTALLED_HARNESS_OK."
         : webSearch ? "Search the web for the fixture using the Host tool, then respond INSTALLED_HARNESS_OK."

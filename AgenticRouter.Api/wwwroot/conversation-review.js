@@ -1,9 +1,28 @@
+function routingBasisLabel(route) {
+  switch (route.selectionBasis) {
+    case "exact-model": return "Measured on this model";
+    case "other-models": return "Estimated from other models";
+    case "native-default": return "Native default without benchmark evidence";
+    default: return "Selection basis not recorded";
+  }
+}
+
+let reviewGeneration = 0;
+
+function isCurrentReview(generation) {
+  return generation === reviewGeneration && elements.changeReviewDialog.open;
+}
+
 async function openChangeReview(executionSessionId, focusRelativePath = null,
   savedReview = null, focusSection = null) {
   if (!executionSessionId) {
     return;
   }
 
+  const generation = ++reviewGeneration;
+  state.activeReview = null;
+  state.activeDelivery = null;
+  state.pendingDeliveryAction = null;
   savedReview ??= state.savedExecutionReviews?.find(
     review => review.summary.id === executionSessionId) ?? null;
   elements.changeReviewBody.textContent = "Loading review…";
@@ -26,12 +45,14 @@ async function openChangeReview(executionSessionId, focusRelativePath = null,
     const review = await fetchJson(
       `/api/execution-sessions/${encodeURIComponent(executionSessionId)}/review${query}`
     );
+    if (!isCurrentReview(generation)) return;
     state.activeReview = review;
     renderChangeReview(review, focusRelativePath, focusSection);
     if (!review.historical) {
-      await loadGitDelivery(review);
+      await loadGitDelivery(review, generation);
     }
   } catch (error) {
+    if (!isCurrentReview(generation)) return;
     if (error.status === 404 && savedReview?.summary.id === executionSessionId) {
       // Older persisted reviews may have no live execution session after restart.
       state.activeReview = savedReview;
@@ -43,6 +64,7 @@ async function openChangeReview(executionSessionId, focusRelativePath = null,
       elements.changeReviewBody.textContent = error.message;
     }
   }
+  return isCurrentReview(generation);
 }
 
 async function refreshAssistantReviewAfterCancellation(assistant) {
@@ -80,6 +102,7 @@ async function refreshAssistantReviewAfterCancellation(assistant) {
 }
 
 function closeChangeReview() {
+  reviewGeneration++;
   state.activeReview = null;
   state.activeDelivery = null;
   state.pendingDeliveryAction = null;
@@ -114,8 +137,7 @@ function renderChangeReview(review, focusRelativePath = null, focusSection = nul
     const selection = document.createElement("p");
     selection.textContent =
       `${route.selectedModel} × ${benchmarkHarnessLabel(route.selectedHarness)} · `
-      + `${route.confidence} · ${route.taskCategory}`
-      + (route.fallback ? " · availability fallback" : "");
+      + `${routingBasisLabel(route)} · ${route.confidence} · ${route.taskCategory}`;
     const reason = document.createElement("p");
     reason.textContent = route.reason;
     const trace = document.createElement("p");
@@ -377,7 +399,7 @@ async function openRoutingEvidence(runId) {
   await openPersistedBenchmark();
 }
 
-async function loadGitDelivery(review) {
+async function loadGitDelivery(review, generation) {
   const existing = elements.changeReviewBody.querySelector(
     ".git-delivery-panel"
   );
@@ -396,11 +418,14 @@ async function loadGitDelivery(review) {
   elements.changeReviewBody.append(loading);
 
   try {
-    state.activeDelivery = await fetchJson(
+    const delivery = await fetchJson(
       `/api/execution-sessions/${encodeURIComponent(review.summary.id)}/delivery`
     );
-    renderGitDelivery(state.activeDelivery);
+    if (!isCurrentReview(generation)) return;
+    state.activeDelivery = delivery;
+    renderGitDelivery(delivery);
   } catch (error) {
+    if (!isCurrentReview(generation)) return;
     state.activeDelivery = null;
     renderGitDeliveryUnavailable(error.message);
   }
@@ -636,6 +661,7 @@ async function handleDeliveryPanelClick(event) {
 }
 
 async function saveDeliverySelection() {
+  const generation = reviewGeneration;
   const panel = elements.changeReviewBody.querySelector(".git-delivery-panel");
   const selected = [...panel.querySelectorAll(".delivery-file-selection:checked")]
     .map(input => input.value);
@@ -652,7 +678,7 @@ async function saveDeliverySelection() {
   ).checked;
 
   try {
-    state.activeDelivery = await fetchJson(
+    const delivery = await fetchJson(
       deliveryUrl("selection"),
       {
         method: "POST",
@@ -670,15 +696,18 @@ async function saveDeliverySelection() {
         })
       }
     );
+    if (!isCurrentReview(generation)) return;
+    state.activeDelivery = delivery;
     state.pendingDeliveryAction = null;
-    renderGitDelivery(state.activeDelivery);
+    renderGitDelivery(delivery);
     elements.undoStatus.textContent = "Delivery selection saved. No Git write occurred.";
   } catch (error) {
-    elements.undoStatus.textContent = error.message;
+    if (isCurrentReview(generation)) elements.undoStatus.textContent = error.message;
   }
 }
 
 async function showDeliveryDiff() {
+  const generation = reviewGeneration;
   const selected = state.activeDelivery.selectedFiles;
 
   if (selected.length === 0) {
@@ -700,6 +729,7 @@ async function showDeliveryDiff() {
         })
       }
     );
+    if (!isCurrentReview(generation)) return;
     const panel = elements.changeReviewBody.querySelector(".git-delivery-panel");
     panel.querySelector(".delivery-diff-results")?.remove();
     const results = document.createElement("div");
@@ -718,7 +748,7 @@ async function showDeliveryDiff() {
     }
     panel.append(results);
   } catch (error) {
-    elements.undoStatus.textContent = error.message;
+    if (isCurrentReview(generation)) elements.undoStatus.textContent = error.message;
   }
 }
 
@@ -811,6 +841,7 @@ async function approveDeliveryAction() {
 }
 
 async function executePendingDeliveryAction(confirmed) {
+  const generation = reviewGeneration;
   const pending = state.pendingDeliveryAction;
   if (!pending) {
     return;
@@ -837,7 +868,7 @@ async function executePendingDeliveryAction(confirmed) {
   }
 
   try {
-    state.activeDelivery = await fetchJson(
+    const delivery = await fetchJson(
       deliveryUrl(endpoint),
       {
         method: "POST",
@@ -847,12 +878,15 @@ async function executePendingDeliveryAction(confirmed) {
         body: JSON.stringify(payload)
       }
     );
+    if (!isCurrentReview(generation)) return;
+    state.activeDelivery = delivery;
     state.pendingDeliveryAction = null;
     const review = await fetchJson(
       `/api/execution-sessions/${encodeURIComponent(
         state.activeReview.summary.id
       )}/review`
     );
+    if (!isCurrentReview(generation)) return;
     state.activeReview = review;
     renderChangeReview(review);
     renderGitDelivery(state.activeDelivery);
@@ -860,7 +894,7 @@ async function executePendingDeliveryAction(confirmed) {
       `Git ${pending.operation} completed and repository status refreshed.`;
     await refreshGit();
   } catch (error) {
-    elements.undoStatus.textContent = error.message;
+    if (isCurrentReview(generation)) elements.undoStatus.textContent = error.message;
   }
 }
 
@@ -878,6 +912,7 @@ function shortHash(hash) {
 }
 
 async function undoExecution() {
+  const generation = reviewGeneration;
   const review = state.activeReview;
 
   if (!review?.summary.undoAvailable) {
@@ -891,6 +926,7 @@ async function undoExecution() {
     return;
   }
 
+  if (!isCurrentReview(generation)) return;
   elements.undoExecution.disabled = true;
   elements.undoStatus.textContent = "Validating and undoing…";
 
@@ -908,20 +944,22 @@ async function undoExecution() {
         })
       }
     );
-    await openChangeReview(
-      review.summary.id
-    );
-    elements.undoStatus.textContent = response.message;
+    if (isCurrentReview(generation) && await openChangeReview(review.summary.id)) {
+      elements.undoStatus.textContent = response.message;
+    }
   } catch (error) {
+    if (!isCurrentReview(generation)) return;
     elements.undoStatus.textContent = error.message;
 
     try {
       const refreshed = await fetchJson(
         `/api/execution-sessions/${encodeURIComponent(review.summary.id)}/review`
       );
+      if (!isCurrentReview(generation)) return;
       state.activeReview = refreshed;
       renderChangeReview(refreshed);
     } catch {
+      if (!isCurrentReview(generation)) return;
       elements.undoExecution.hidden = true;
       elements.undoExecution.disabled = true;
     }
@@ -969,6 +1007,7 @@ function clearActiveUserInput() {
   elements.messageInput.value = "";
   elements.messageInput.placeholder = "Send a message…";
   elements.messageInput.readOnly = false;
+  updateComposerLock();
   elements.messageInput.removeAttribute("aria-invalid");
   elements.sendButtonLabel.textContent = "Send";
   resizeComposer();
@@ -1091,6 +1130,7 @@ function renderActiveUserInput() {
     ? "This harness request can no longer resume"
     : "Type a custom answer…";
   elements.messageInput.readOnly = request.resumable === false;
+  updateComposerLock();
   elements.sendButtonLabel.textContent = index === request.questions.length - 1
     ? "Submit"
     : "Next";
@@ -1817,7 +1857,7 @@ function addRecoveryDecisionActivity(assistant, streamEvent, historical = false)
   const summaryContent = document.createElement("span");
   summaryContent.className = "action-approval-summary-content";
   const title = document.createElement("strong");
-  title.textContent = "Automatic recovery exhausted";
+  title.textContent = streamEvent.supervisionProgress ? "Supervisor needs your decision" : "Automatic recovery exhausted";
   const status = document.createElement("span");
   status.className = "approval-status";
   status.textContent = historical
@@ -1829,7 +1869,8 @@ function addRecoveryDecisionActivity(assistant, streamEvent, historical = false)
   content.className = "action-approval-content";
   const message = document.createElement("span");
   message.className = "activity-message";
-  message.textContent = streamEvent.message;
+  message.textContent = streamEvent.message === recovery.reason ? "" : streamEvent.message;
+  message.hidden = !message.textContent;
   const reason = document.createElement("pre");
   reason.className = "action-preview recovery-reason";
   reason.textContent = recovery.reason;
@@ -2007,21 +2048,22 @@ async function startMessageEdit(element, message, historyIndex, attachments = []
   const button = element.querySelector(".edit-message");
   button.disabled = true;
   state.historyOperationActive = true;
-  elements.sendButton.disabled = true;
-  elements.messageInput.disabled = true;
+  updateInteractionControls();
   try {
     const result = await runHistoryFileOperation("/api/history-files/rewind/{operationId}", {
       sessionId: state.conversationSessionId, turnId: original.turnId,
-      messageIndex: historyIndex, browserSessionId: state.browserSessionId
+      messageIndex: historyIndex, browserSessionId: state.browserSessionId, includeSession: false
     });
     removeConversationFrom(element);
     state.history = result.session?.messages ?? state.history.slice(0, historyIndex);
-    state.persistedMessageCount = result.session ? state.history.length : 0;
+    state.persistedMessageCount = result.persistedMessageCount ?? (result.session ? state.history.length : 0);
     state.persistedContext = null;
     state.contextUsage = null;
     state.contextUsageRestored = false;
     state.latestExecutionSessionId = null;
-    state.savedExecutionReviews = result.session?.executionReviews ?? [];
+    const retainedReviews = new Set(result.retainedExecutionReviewIds ?? []);
+    state.savedExecutionReviews = result.session?.executionReviews
+      ?? (state.savedExecutionReviews ?? []).filter(review => retainedReviews.has(review.summary?.id));
     state.latestSavedExecutionReview = state.savedExecutionReviews.at(-1) ?? null;
     state.pendingDiagnosticInvestigation = null;
     state.activeAgentModel = null;
@@ -2040,8 +2082,8 @@ async function startMessageEdit(element, message, historyIndex, attachments = []
     setInteractionMode(result.mode);
     renderContextUsage();
     resizeComposer();
-    await refreshSessions();
-    await refreshGit();
+    void refreshSessions();
+    void refreshGit();
   } catch (error) {
     showToast(error.message, "error");
     button.disabled = false;

@@ -33,7 +33,7 @@ public sealed class CloudFallbackPolicy : ICloudFallbackPolicy
         pair => !ResolvePrimary(
           pair.Value,
           settings.DefaultModel
-        ).IsLocal
+        ).IsLocalInference
       )
       .ToArray();
 

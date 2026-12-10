@@ -50,9 +50,7 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
       ["roleDefaults"] = new JsonObject(new[] { "router", "residentCoordinator", "specialist", "primary", "fallback", "benchmark", "modelTest", "webSearchSynthesis", "visionRequest" }
         .Select(role => KeyValuePair.Create<string, JsonNode?>(role, new JsonObject
         {
-          ["minimumContextTokens"] = 4096,
-          ["targetContextTokens"] = 32768,
-          ["maximumContextTokens"] = 32768,
+          ["contextTokens"] = 32768,
           ["outputTokenLimit"] = 2048,
           ["keepAlive"] = 300
         })))
@@ -63,7 +61,7 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
     await Page.SetViewportSizeAsync(1600, 1000);
     await Page.GotoAsync(environment.BaseUri.ToString());
     await Page.Locator("#model-selector").SelectOptionAsync(model);
-    await Page.Locator("#thinking-selector").SelectOptionAsync("none");
+    await Page.SelectComposerOptionAsync("#thinking-selector", "none");
     if (mode is "execute" or "admin") await Page.Locator("[data-mode=execute]").ClickAsync();
     await Page.Locator("#new-conversation-tools").ClickAsync();
     await Page.Locator("#open-agent-browser").ClickAsync();
@@ -83,7 +81,7 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
     var prompt = admin
       ? "Preencha usuário e senha com valores fictícios e tente entrar. Quero só testar os campos e o botão; o login não precisa dar certo."
       : story
-      ? "Abra a história A fuga de Luross para eu ler."
+      ? "Na página aberta no Agent Browser, clique no link A fuga de Luross. Verifique se a história abriu para eu ler."
       : modal
       ? "Feche essa janela de leitura e aperte Increment uma vez. Qual foi o resultado?"
       : "Aperte Increment uma vez e me diga o resultado.";
@@ -131,7 +129,14 @@ public sealed class RealAgentBrowserEndToEndTests : PageTest
       await Expect(Page.Locator(".message.assistant .assistant-answer").Last).Not.ToContainTextAsync("Validation: not-run");
     }
     await Expect(Page.Locator("#browser-agent-pointer")).ToBeVisibleAsync();
-    await Page.WaitForFunctionAsync("agentBrowser.displaySocket?.readyState === WebSocket.OPEN && document.getElementById('browser-screen').naturalWidth === 1280");
+    await Page.WaitForFunctionAsync("""
+      () => {
+        const image = document.getElementById('browser-screen');
+        return agentBrowser.displaySocket?.readyState === WebSocket.OPEN && image.naturalWidth > 0
+          && image.naturalWidth === agentBrowser.view?.viewportWidth
+          && image.naturalHeight === agentBrowser.view?.viewportHeight;
+      }
+      """);
     Assert.IsTrue(await Page.EvaluateAsync<bool>("state.history.at(-1).timeline.some(e => e.localAction?.tool === 'browser_action' && e.localAction.state === 'completed')"));
     await File.WriteAllTextAsync(Path.Combine(output, "browser-acceptance.json"), new JsonObject
     {

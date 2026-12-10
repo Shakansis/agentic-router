@@ -26,7 +26,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     var logOffset = _environment.ApiOutput.Length;
     await SendMessageAsync(streaming
       ? "cloud transport fixture streaming: inspect the page without making changes."
@@ -72,7 +72,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await StartMessageAsync("cloud transport fixture streaming: cancel before completion");
     await Expect(Page.Locator(".message.assistant .assistant-answer").Last)
       .ToContainTextAsync("Partial cloud response; waiting for cancellation.");
@@ -105,7 +105,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     await Page.GotoAsync("/");
     await SetExecuteModeAsync("auto");
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await SendMessageAsync(scenario);
     await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("Cloud transport rejected");
     Assert.HasCount(0, _environment.FakeCloud.Requests);
@@ -124,7 +124,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     await Page.GotoAsync("/");
     await SetExecuteModeAsync(policy);
     await Page.Locator("#model-selector").SelectOptionAsync("openai::gpt-6-sol");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await StartMessageAsync("delete codex file");
     if (policy == "ask")
     {
@@ -168,8 +168,185 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
   }
 
   [TestMethod]
+  [DoNotParallelize]
+  [Timeout(90_000, CooperativeCancellation = true)]
+  public async Task CloudSupervisorUsesNativeWithQwenWorkerAfterRestart()
+  {
+    const string model = "openai::gpt-6-sol";
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-harness-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = model;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    var directory = _environment.CreateWorkspaceDirectory("mixed-harness");
+    using var created = await _environment.HttpClient.PostAsJsonAsync("api/workspaces", new { name = "Mixed harness", path = directory });
+    created.EnsureSuccessStatusCode();
+    var workspace = (await created.Content.ReadFromJsonAsync<JsonObject>())!["id"]!.GetValue<string>();
+    using (var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true }))
+      history.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
+
+    var prepared = await PrepareAsync("qwen3-coder:30b", "qwen-code", resumePolicy: "auto-safe", workspaceId: workspace);
+    var runId = (string)prepared["runId"]!;
+    var run = await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/supervision/runs/{runId}");
+    var route = run!["route"]!;
+    Assert.AreEqual("qwen-code", (string?)route["harness"]);
+    Assert.AreEqual("native", (string?)route["supervisorHarness"]);
+    Assert.AreEqual("built-in", (string?)route["supervisorHarnessVersion"]);
+    Assert.AreEqual(model, (string?)route["supervisorModel"]);
+
+    await _environment.RestartApplicationAsync();
+
+    var completed = await WaitForTerminalAsync(runId);
+    Assert.AreEqual("completed", (string?)completed["state"], completed.ToJsonString());
+    Assert.AreEqual("native", (string?)completed["route"]?["supervisorHarness"]);
+    Assert.AreEqual("qwen-code", (string?)completed["route"]?["harness"]);
+    Assert.AreEqual("hello world today", await File.ReadAllTextAsync(Path.Combine(directory, "hello.txt")));
+    Assert.IsTrue(_environment.FakeCloud.Requests.Any(request => request.Method == "POST"
+      && request.Body.Contains("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal)));
+    Assert.IsFalse(_environment.FakeCloud.Requests.Any(request =>
+      request.Body.Contains("SUPERVISION_WORKER_V1", StringComparison.Ordinal)));
+    var qwenPrompt = await File.ReadAllTextAsync(Path.Combine(_environment.DataDirectory, "qwen-code-runtime", "fake-qwen-prompt.json"));
+    StringAssert.Contains(qwenPrompt, "SUPERVISION_WORKER_V1");
+  }
+
+  [TestMethod]
+  [DataRow("O launcher chegou a ser criado?")]
+  [DataRow("Was the launcher created?")]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task HybridSupervisionRejectsIncompatibleHarnessWithoutInference()
+  public async Task SupervisedLauncherConsultationAnswersInChatWithoutStartingQwenWorker(string prompt)
+  {
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-consultation-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = "openai::gpt-6-sol";
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    var workspace = await ActiveWorkspaceIdAsync();
+    using (var history = await _environment.HttpClient.PutAsJsonAsync($"api/workspaces/{workspace}/history", new { enabled = true }))
+      history.EnsureSuccessStatusCode();
+    const string launcher = "@echo off\r\npython -m http.server 8000\r\n";
+    var path = Path.Combine(_environment.WorkspaceDirectory, "iniciar-jogo.bat");
+    await File.WriteAllTextAsync(path, launcher);
+    _environment.FakeCloud.Reset();
+
+    await Page.GotoAsync("/");
+    await SetExecuteModeAsync("auto");
+    await Page.Locator("#model-selector").SelectOptionAsync("qwen3-coder:30b");
+    await Page.SelectComposerOptionAsync("#harness-selector", "qwen-code");
+    await Page.Locator("#send-strategy-toggle").ClickAsync();
+    await Page.Locator("#send-strategy-menu [data-send-strategy='supervised']").ClickAsync();
+    var streamResponse = Page.WaitForResponseAsync(response => response.Request.Method == "POST"
+      && response.Url.EndsWith("/api/chat/stream", StringComparison.Ordinal));
+    await SendMessageAsync(prompt);
+    var events = ParseSseEvents(await (await streamResponse).TextAsync());
+    var saving = events.Where(item => (string?)item["hostFileProgress"]?["action"] == "Saving conversation").ToArray();
+    CollectionAssert.AreEqual(new[] { "running", "completed" }, saving.Select(item => (string?)item["hostFileProgress"]?["state"]).ToArray());
+    var terminal = events.Single(item => (string?)item["type"] == "response.completed");
+    Assert.IsTrue(Array.IndexOf(events, events.Last(item => (string?)item["type"] == "response.delta")) < Array.IndexOf(events, saving[0]));
+    Assert.IsTrue(Array.IndexOf(events, saving[1]) < Array.IndexOf(events, terminal));
+    var results = _environment.FakeCloud.Requests.Where(request => request.Body.Contains("function_call_output", StringComparison.Ordinal))
+      .SelectMany(request => JsonNode.Parse(request.Body)!["input"]!.AsArray())
+      .Where(item => (string?)item?["type"] == "function_call_output").ToArray();
+    Assert.IsTrue(results.Any(item => ((string?)item?["output"])?.Contains("python -m http.server", StringComparison.Ordinal) == true),
+      string.Join("\n", results.Select(item => item!.ToJsonString())));
+    var answer = Page.Locator(".message.assistant .assistant-answer").Last;
+    await Expect(answer).ToContainTextAsync("Sim, encontrei iniciar-jogo.bat.");
+    await Expect(answer).ToContainTextAsync("A abertura do jogo ficou sem teste.");
+    await Expect(Page.Locator("#cancel-request")).ToBeHiddenAsync();
+    await Expect(Page.Locator("#message-input")).ToBeEnabledAsync();
+
+    var runs = (await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/supervision/runs"))!["runs"]!.AsArray();
+    var run = runs.Single(item => (string?)item?["objective"] == prompt)!;
+    Assert.AreEqual("completed", (string?)run["state"]);
+    var details = await _environment.HttpClient.GetFromJsonAsync<JsonObject>($"api/supervision/runs/{(string)run["runId"]!}");
+    Assert.AreEqual("qwen-code", (string?)details!["route"]?["harness"]);
+    Assert.AreEqual("supervisor", (string?)details["runtime"]?["finalAnswerRole"]);
+    Assert.HasCount(0, details["runtime"]!["workItems"]!.AsArray());
+    using var opened = await _environment.HttpClient.PostAsJsonAsync($"api/sessions/{(string)run["conversationSessionId"]!}/open",
+      new { browserSessionId = Guid.NewGuid().ToString("N") });
+    opened.EnsureSuccessStatusCode();
+    var session = (await opened.Content.ReadFromJsonAsync<JsonObject>())!;
+    var savedAnswer = session["messages"]!.AsArray().Single(item => (string?)item?["role"] == "assistant")!;
+    StringAssert.Contains((string)savedAnswer["content"]!, "Sim, encontrei iniciar-jogo.bat.");
+    var savedTerminal = savedAnswer["timeline"]!.AsArray().Single(item => (string?)item?["type"] == "response.completed")!;
+    Assert.AreEqual((bool?)terminal["diagnostic"]?["persisted"], (bool?)savedTerminal["diagnostic"]?["persisted"]);
+    Assert.AreEqual(launcher, await File.ReadAllTextAsync(path));
+    Assert.IsFalse(File.Exists(Path.Combine(_environment.WorkspaceDirectory, "README.md")));
+    Assert.IsFalse(File.Exists(Path.Combine(_environment.DataDirectory, "qwen-code-runtime", "fake-qwen-prompt.json")));
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ReadOnlySupervisorDecisionCannotClaimARequestedFileChange()
+  {
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-consultation-guard-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = "openai::gpt-6-sol";
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
+
+    const string objective = "Create hello.txt for read-only decision guard";
+    var prepared = await PrepareAsync("qwen3-coder:30b", "qwen-code", objective: objective);
+    var id = (string)prepared["runId"]!;
+    using var started = await _environment.HttpClient.PostAsync($"api/supervision/runs/{id}/start", null);
+    started.EnsureSuccessStatusCode();
+    var run = await WaitForTerminalAsync(id);
+    Assert.AreEqual("blocked", (string?)run["state"]);
+    Assert.AreEqual("supervision-decision-invalid", (string?)run["waitCode"]);
+    Assert.IsFalse(File.Exists(Path.Combine(_environment.WorkspaceDirectory, "hello.txt")));
+    Assert.IsTrue(_environment.FakeCloud.Requests.Any(request => request.Body.Contains(
+      "A read-only answer cannot complete requested workspace changes", StringComparison.Ordinal)));
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task BlockedExternalWorkerReportsTheExactWorkspaceEntryToTheSupervisor()
+  {
+    await ConnectFakeCloudAsync("openai", "sk-hybrid-reparse-test");
+    var settings = await GetSettingsJsonAsync();
+    settings["supervisorModel"] = "openai::gpt-6-sol";
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    _environment.FakeCloud.Reset();
+
+    const string entry = "Project Space Test Junction";
+    var root = _environment.WorkspaceDirectory;
+    var link = Path.Combine(root, entry);
+    if (OperatingSystem.IsWindows())
+    {
+      using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("cmd.exe")
+      {
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardError = true,
+        ArgumentList = { "/c", "mklink", "/J", link, root }
+      })!;
+      await process.WaitForExitAsync();
+      Assert.AreEqual(0, process.ExitCode, await process.StandardError.ReadToEndAsync());
+    }
+    else Directory.CreateSymbolicLink(link, root);
+    try
+    {
+      var prepared = await PrepareAsync("qwen3-coder:30b", "qwen-code");
+      var id = (string)prepared["runId"]!;
+      using var started = await _environment.HttpClient.PostAsync($"api/supervision/runs/{id}/start", null);
+      started.EnsureSuccessStatusCode();
+      var run = await WaitForTerminalAsync(id);
+      Assert.AreEqual("blocked", (string?)run["state"]);
+      Assert.AreEqual("codex-workspace-reparse-point", (string?)run["waitCode"]);
+      var report = (string)run["runtime"]!["finalAnswer"]!;
+      StringAssert.Contains(report, entry);
+      Assert.IsFalse(report.Contains(link, StringComparison.Ordinal));
+      var review = _environment.FakeCloud.Requests.Single(item =>
+        item.Body.Contains("SUPERVISION_PARTIAL_REVIEW_V1", StringComparison.Ordinal));
+      StringAssert.Contains(review.Body, entry);
+    }
+    finally
+    {
+      Directory.Delete(link);
+    }
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task HybridSupervisionRejectsIncompatibleWorkerHarnessWithoutInference()
   {
     await ConnectFakeCloudAsync("openai", "sk-hybrid-incompatible-test");
     var settings = await GetSettingsJsonAsync();
@@ -180,7 +357,7 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
     {
       workspaceId = await ActiveWorkspaceIdAsync(),
       objective = "Create the requested file.",
-      model = "qwen3-coder:30b",
+      model = "openai::gpt-6-sol",
       harness = "qwen-code",
       browserSessionId = "incompatible-hybrid",
       approvalPolicy = "auto",
@@ -283,17 +460,18 @@ public sealed class CloudHarnessEndToEndTests : ChatEndToEndTestBase<CloudHarnes
   }
 
   private static async Task<JsonObject> PrepareAsync(string model, string harness,
-    string objective = "supervision first pass success create hello.txt with content hello world today")
+    string objective = "supervision first pass success create hello.txt with content hello world today",
+    string resumePolicy = "manual", string? workspaceId = null)
   {
     using var response = await _environment.HttpClient.PostAsJsonAsync("api/supervision/runs/prepare", new
     {
-      workspaceId = await ActiveWorkspaceIdAsync(),
+      workspaceId = workspaceId ?? await ActiveWorkspaceIdAsync(),
       objective,
       model,
       harness,
       browserSessionId = Guid.NewGuid().ToString("N"),
       approvalPolicy = "auto",
-      resumePolicy = "manual"
+      resumePolicy
     });
     Assert.AreEqual(HttpStatusCode.Accepted, response.StatusCode, await response.Content.ReadAsStringAsync());
     return JsonNode.Parse(await response.Content.ReadAsStringAsync())!.AsObject();

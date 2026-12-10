@@ -277,12 +277,7 @@ public sealed class HarnessWorkspaceObserver
         var info = new DirectoryInfo(child);
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
         {
-          throw new HarnessException(
-            "codex-workspace-reparse-point",
-            "The selected external harness cannot use a workspace containing directory reparse points.",
-            info.FullName,
-            false
-          );
+          throw WorkspaceReparsePoint(root, info, "directory");
         }
         if (!includeGit && string.Equals(info.Name, ".git", FileSystemPathSemantics.Comparison))
         {
@@ -304,7 +299,7 @@ public sealed class HarnessWorkspaceObserver
         var info = new FileInfo(file);
         if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
         {
-          throw new HarnessException("codex-workspace-reparse-point", "The selected external harness cannot use file reparse points.", info.FullName, false);
+          throw WorkspaceReparsePoint(root, info, "file");
         }
         var relative = Path.GetRelativePath(root, info.FullName).Replace('\\', '/');
         byte[]? bytes = info.Length <= maximumSnapshotBytes
@@ -456,6 +451,17 @@ public sealed class HarnessWorkspaceObserver
         yield return file;
       }
     }
+  }
+
+  private static HarnessException WorkspaceReparsePoint(string root, FileSystemInfo entry, string kind)
+  {
+    var relativePath = Path.GetRelativePath(root, entry.FullName).Replace('\\', '/').Replace('\r', ' ').Replace('\n', ' ');
+    return new HarnessException(
+      "codex-workspace-reparse-point",
+      $"The Host stopped the external harness at the {kind} reparse point '{relativePath}' in the trusted workspace. "
+        + "Inspect that entry before retrying, or choose a trusted workspace without the link.",
+      relativePath,
+      false);
   }
 
   private static void EnsureNotReparsePoint(string path)

@@ -1,3 +1,4 @@
+using AgenticRouter.Api.Providers.Cloud;
 using AgenticRouter.Api.Providers.Ollama;
 using AgenticRouter.Api.Runtime;
 
@@ -32,17 +33,18 @@ public sealed class PlanningFailureClassifier : IPlanningFailureClassifier
       return CoordinatorFailureCategory.CorrectablePlanning;
     }
 
-    if (exception is OllamaProviderException)
-    {
-      return CoordinatorFailureCategory.Provider;
-    }
-
     if (
-      exception is OllamaRuntimeProfileException runtime
-      && runtime.Error.Code is "request-context-does-not-fit" or "context-item-too-large"
+      exception is RoutedProviderException { Code: CloudProviderException.ContextWindowExceeded }
+      || (exception is OllamaRuntimeProfileException runtime
+        && runtime.Error.Code is "request-context-does-not-fit" or "context-item-too-large")
     )
     {
       return CoordinatorFailureCategory.ContextFit;
+    }
+
+    if (exception is OllamaProviderException)
+    {
+      return CoordinatorFailureCategory.Provider;
     }
 
     if (exception is not LocalActionException localAction)
@@ -67,6 +69,8 @@ public sealed class PlanningFailureClassifier : IPlanningFailureClassifier
       "trusted-workspace" => CoordinatorFailureCategory.SecurityDenied,
       "action-execution" => CoordinatorFailureCategory.ToolExecution,
       "process-execution" => CoordinatorFailureCategory.ToolExecution,
+      "process-executable-unavailable" => CoordinatorFailureCategory.ToolExecution,
+      "target-conflict" => CoordinatorFailureCategory.ToolExecution,
       "file-conflict" => CoordinatorFailureCategory.ToolExecution,
       "post-write-verification" => CoordinatorFailureCategory.ToolExecution,
       _ => CoordinatorFailureCategory.Other

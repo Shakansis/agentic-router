@@ -9,10 +9,12 @@ namespace AgenticRouter.Api.Controllers;
 public sealed class HarnessesController : ControllerBase
 {
   private readonly IHarnessRegistry _harnesses;
+  private readonly ActiveTurnSteering _steering;
 
-  public HarnessesController(IHarnessRegistry harnesses)
+  public HarnessesController(IHarnessRegistry harnesses, ActiveTurnSteering steering)
   {
     _harnesses = harnesses;
+    _steering = steering;
   }
 
   [HttpGet]
@@ -52,41 +54,34 @@ public sealed class HarnessesController : ControllerBase
         Status = StatusCodes.Status400BadRequest
       });
     }
-    if (
-      !_harnesses.TryGetDefinition(harnessId, out var definition)
-      || !_harnesses.TryGetAdapter(harnessId, out var adapter)
-    )
-    {
-      return NotFound(new ProblemDetails
-      {
-        Title = "Harness not found",
-        Detail = $"Harness '{harnessId}' is not registered.",
-        Status = StatusCodes.Status404NotFound
-      });
-    }
-    if (
-      !definition.Capabilities.SupportsSteering
-      || adapter is not IAgentHarnessSteeringTransport steering
-    )
-    {
-      return Conflict(new ProblemDetails
-      {
-        Title = "Steering is unavailable",
-        Detail = $"{definition.DisplayName} does not support same-turn steering.",
-        Status = StatusCodes.Status409Conflict
-      });
-    }
-
+    var active = _steering.FindBrowserTurn(input.SessionId, harnessId == "active" ? null : harnessId);
+    var request = new HarnessSteerRequest(input.SessionId, input.Message.Trim(), input.MessageId);
     try
     {
-      return Ok(await steering.SteerTurnAsync(
-        new HarnessSteerRequest(
-          input.SessionId,
-          input.Message.Trim(),
-          input.MessageId
-        ),
-        cancellationToken
-      ));
+      if (active is not null) return Ok(await active.Send(request, cancellationToken));
+      if (harnessId == "active") throw NativeSteeringTurn.Stale();
+
+      if (!_harnesses.TryGetDefinition(harnessId, out var definition)
+        || !_harnesses.TryGetAdapter(harnessId, out var adapter))
+      {
+        return NotFound(new ProblemDetails
+        {
+          Title = "Harness not found",
+          Detail = $"Harness '{harnessId}' is not registered.",
+          Status = StatusCodes.Status404NotFound
+        });
+      }
+      if (!definition.Capabilities.SupportsSteering || adapter is not IAgentHarnessSteeringTransport steering)
+      {
+        return Conflict(new ProblemDetails
+        {
+          Title = "Steering is unavailable",
+          Detail = $"{definition.DisplayName} has no steerable turn in this session.",
+          Status = StatusCodes.Status409Conflict
+        });
+      }
+
+      return Ok(await steering.SteerTurnAsync(request, cancellationToken));
     }
     catch (HarnessException exception)
     {

@@ -102,6 +102,8 @@ public interface IOllamaClient
 
   Task UnloadModelAtEndpointAsync(Uri endpoint, string model, CancellationToken cancellationToken);
 
+  Task<IAsyncDisposable> ReserveInferenceAsync(Uri endpoint, string model, CancellationToken cancellationToken);
+
   Task SetModelResidencyAsync(
     Uri baseUri,
     string model,
@@ -299,6 +301,7 @@ public sealed class RoutedProviderException : OllamaProviderException
     Model = exception.Model;
     RateLimit = exception.RateLimit;
     TraceId = exception.TraceId;
+    ContextWindowTokens = exception.ContextWindowTokens;
   }
 
   public string Code { get; }
@@ -310,4 +313,5 @@ public sealed class RoutedProviderException : OllamaProviderException
   public ProviderRateLimitSnapshot? RateLimit { get; }
 
   public string TraceId { get; }
+  public int? ContextWindowTokens { get; }
 }

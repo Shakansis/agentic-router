@@ -253,7 +253,9 @@ async function consumeEventStream(stream, assistant, options = {}) {
       appendAssistantReasoning(
         assistant,
         streamEvent.reasoningDelta ?? "",
-        streamEvent.contentBlockId ?? null
+        streamEvent.contentBlockId ?? null,
+        streamEvent.authorRole ?? streamEvent.supervisionProgress?.role ?? null,
+        streamEvent.timestamp
       );
     } else if (streamEvent.type === "response.delta") {
       const delta = streamEvent.delta ?? "";
@@ -265,11 +267,15 @@ async function consumeEventStream(stream, assistant, options = {}) {
           ?? streamEvent.renderedHtml
           ?? "",
         streamEvent.contentBlockId ?? null,
-        null
+        null,
+        true,
+        streamEvent.authorRole ?? null,
+        streamEvent.timestamp
       );
     } else if (streamEvent.type === "response.completed") {
       completed = true;
-      terminalState = streamEvent.executionSession?.state === "blocked" ? "blocked"
+      terminalState = assistant.supervisionProgress?.state === "partial" ? "partial"
+        : streamEvent.executionSession?.state === "blocked" ? "blocked"
         : streamEvent.diagnostic?.terminalState ?? "completed";
       diagnostic = streamEvent.diagnostic ?? null;
       closeAssistantReasoning(assistant);
@@ -292,7 +298,9 @@ async function consumeEventStream(stream, assistant, options = {}) {
             ?? "",
           `terminal:${streamEvent.requestId}`,
           aggregateAnswer,
-          !(specialistCompletion && answer.includes(specialistCompletion))
+          !(specialistCompletion && answer.includes(specialistCompletion)),
+          streamEvent.authorRole ?? null,
+          streamEvent.timestamp
         );
         answerChunks = [aggregateAnswer];
         closeAssistantResponse(assistant);
@@ -312,7 +320,10 @@ async function consumeEventStream(stream, assistant, options = {}) {
           answer || " ",
           streamEvent.renderedHtml,
           `terminal:${streamEvent.requestId}`,
-          answer
+          answer,
+          true,
+          streamEvent.authorRole ?? null,
+          streamEvent.timestamp
         );
         closeAssistantResponse(assistant);
       } else {
@@ -617,9 +628,10 @@ function captureConversationContentBlock(blocks, streamEvent) {
   const id = streamEvent.type === "response.completed"
     ? `terminal:${streamEvent.requestId}`
     : streamEvent.contentBlockId ?? null;
+  const authorRole = streamEvent.authorRole ?? null;
   const last = blocks.at(-1);
 
-  if (last?.kind === kind && last.id === id) {
+  if (last?.kind === kind && last.id === id && last.authorRole === authorRole) {
     last.chunks.push(content);
     return;
   }
@@ -628,7 +640,8 @@ function captureConversationContentBlock(blocks, streamEvent) {
     kind,
     content,
     chunks: [content],
-    id
+    id,
+    authorRole
   });
 }
 
@@ -1201,7 +1214,7 @@ function updateExecutionSession(assistant, session, updateVisibleState = true) {
     + session.executionPath;
   coordinator.title = [
     session.routingEvidence
-      ? `Auto Model × Harness: ${session.routingEvidence.selectedModel} × ${benchmarkHarnessLabel(session.routingEvidence.selectedHarness)} · ${session.routingEvidence.confidence} · recommendation ${session.routingEvidence.recommendationId.slice(0, 12)}`
+      ? `Auto Model × Harness: ${session.routingEvidence.selectedModel} × ${benchmarkHarnessLabel(session.routingEvidence.selectedHarness)} · ${routingBasisLabel(session.routingEvidence)} · ${session.routingEvidence.confidence} · recommendation ${session.routingEvidence.recommendationId.slice(0, 12)}`
       : null,
     session.conformanceIdentity
       ? `Conformance: ${session.conformanceIdentity}`
@@ -1267,20 +1280,48 @@ function updateExecutionStatusPlacement(assistant) {
 }
 
 function renderInferenceMetrics(assistant) {
-  const metrics = assistant.supervisionProgress
-    ? assistant.supervisionProgress.inferenceMetrics
-    : assistant.executionSession?.inferenceMetrics ?? assistant.chatSummary?.inferenceMetrics;
   const badges = document.createElement("div");
   badges.className = "execution-footer-metrics";
-  const estimatedThroughput = ["stream", "mixed", "request-estimate", "mixed-estimate"].includes(metrics?.generationTimingSource);
-  const addMetric = (key, value, label, icon, title, unavailableReason) => {
+  const supervision = assistant.supervisionProgress;
+  if (!supervision) {
+    appendInferenceMetricBadges(badges, assistant.executionSession?.inferenceMetrics ?? assistant.chatSummary?.inferenceMetrics);
+    return badges;
+  }
+
+  for (const [role, metrics] of [
+    ["supervisor", supervision.supervisorInferenceMetrics],
+    ["worker", supervision.workerInferenceMetrics]
+  ]) {
+    const group = document.createElement("div");
+    group.className = "execution-role-metrics";
+    group.dataset.metricRole = role;
+    const label = document.createElement("strong");
+    label.className = "execution-metric-role-label";
+    label.textContent = supervisionRoleLabel(role);
+    group.append(label);
+    appendInferenceMetricBadges(group, metrics, "reported by this role");
+    badges.append(group);
+  }
+  return badges;
+}
+
+function appendInferenceMetricBadges(badges, metrics, tokenScope = "reported by the models across this turn") {
+  const outputTokens = metrics?.outputTokens ?? metrics?.partial?.outputTokens;
+  const throughput = metrics?.tokensPerSecond ?? metrics?.partial?.tokensPerSecond;
+  const partialTokens = metrics?.outputTokens == null && outputTokens != null;
+  const partialThroughput = metrics?.tokensPerSecond == null && throughput != null;
+  const timingSource = partialThroughput ? metrics.partial.generationTimingSource : metrics?.generationTimingSource;
+  const estimatedThroughput = ["stream", "mixed", "request-estimate", "mixed-estimate"].includes(timingSource);
+  const addMetric = (key, value, label, icon, title, unavailableReason, partial = false) => {
     const available = Number.isFinite(value) && value >= 0;
     if (!available && !unavailableReason) return;
     const invalid = !available && (value != null || metrics?.telemetryError);
     const badge = document.createElement("span");
     badge.className = "execution-footer-metric";
     badge.dataset.metric = key;
-    badge.dataset.metricState = available ? key === "throughput" && estimatedThroughput ? "estimated" : "available" : invalid ? "error" : "unavailable";
+    const estimated = key === "throughput" && estimatedThroughput;
+    badge.dataset.metricState = available ? partial ? "partial" : estimated ? "estimated" : "available" : invalid ? "error" : "unavailable";
+    if (partial) title += ` ${metrics.telemetryError ?? "Some inferences lack the required measurements."}`;
     badge.title = available ? title : invalid ? metrics?.telemetryError
       ?? `Invalid ${label === "tokens" ? "token count" : "generation timing"}.` : unavailableReason;
     const glyph = document.createElement("span");
@@ -1290,33 +1331,32 @@ function renderInferenceMetrics(assistant) {
     const number = document.createElement("strong");
     number.textContent = !available ? (invalid ? "error" : "unavailable") : key === "tokens"
       ? new Intl.NumberFormat().format(value)
-      : key === "ttft" ? `${(value / 1000).toFixed(2)}s` : `${key === "throughput" && estimatedThroughput ? "≈" : ""}${value.toFixed(2)}`;
+      : key === "ttft" ? `${(value / 1000).toFixed(2)}s` : `${estimated ? "≈" : ""}${value.toFixed(2)}`;
     const unit = document.createElement("span");
-    unit.textContent = label;
-    if (available && key === "throughput" && estimatedThroughput)
+    unit.textContent = partial ? `${label} · partial` : label;
+    if (available && estimated)
       badge.setAttribute("aria-label", `Estimated ${value.toFixed(2)} tokens per second. ${title}`);
     badge.append(glyph, number, unit);
     badges.append(badge);
   };
-  addMetric("throughput", metrics?.tokensPerSecond, "tok/s", "↯",
-    metrics?.generationTimingSource === "request-estimate"
+  const throughputTitle = timingSource === "request-estimate"
       ? "Estimated average: provider-reported output tokens divided by the request time measured by AR. Includes network, prompt processing, reasoning and hosted tools; excludes Host tool execution. Not the model's decode speed."
-    : metrics?.generationTimingSource === "mixed-estimate"
+    : timingSource === "mixed-estimate"
       ? "Estimated aggregate: combines measured request durations with other generation timings. Request durations include network, prompt processing, reasoning and hosted tools; Host tool execution is excluded."
-    : ["stream", "mixed"].includes(metrics?.generationTimingSource)
+    : ["stream", "mixed"].includes(timingSource)
       ? "Output tokens divided by provider generation durations where reported, otherwise measured first-to-last token intervals. Excludes prefill, tools and waiting."
-      : "Output tokens divided by measured model generation time across the turn. Excludes tools and waiting.",
-    metrics?.outputTokens == null ? "Provider token count unavailable."
-      : metrics.outputTokens === 0 ? "No output tokens reported." : "Generation time unavailable.");
-  addMetric("tokens", metrics?.outputTokens, "tokens", "◫",
-    "Total output tokens reported by the models across this turn, including reasoning where reported.",
-    "Provider token count unavailable.");
+      : "Output tokens divided by measured model generation time. Excludes tools and waiting.";
+  addMetric("throughput", throughput, "tok/s", "↯",
+    throughputTitle + (partialThroughput ? " Only inferences with both measurements contribute." : ""),
+    outputTokens == null ? "Provider token count unavailable."
+      : outputTokens === 0 ? "No output tokens reported." : "Generation time unavailable.", partialThroughput);
+  addMetric("tokens", outputTokens, "tokens", "◫",
+    `${partialTokens ? "Measured subtotal of" : "Total"} output tokens ${tokenScope}, including reasoning where reported.`,
+    "Provider token count unavailable.", partialTokens);
   addMetric("ttft", metrics?.timeToFirstTokenMilliseconds, "TTFT", "◷",
     metrics?.firstTokenTimingSource === "after-model-load"
       ? "Time to the first output token after subtracting provider-reported model loading. Includes prompt processing and reasoning's first token."
       : "From inference dispatch to the first output token. Model loading duration is unavailable; it has not been subtracted.");
-
-  return badges;
 }
 
 function renderExecutionFooter(assistant) {
@@ -1404,6 +1444,9 @@ function renderExecutionPlan(assistant, session) {
   assistant.planPanel.hidden = false;
   assistant.planPanel.dataset.state = session.state;
   const totalSteps = plan.steps.length;
+  const supervised = session.planSource === "supervisor";
+  const countLabel = supervised ? "items" : "steps";
+  const planLabel = supervised && !plan.steps.some(step => step.planSteps?.length) ? "Work queue" : "Plan";
   const completedSteps = Math.min(plan.completedStepCount, totalSteps);
   const complete = totalSteps > 0 && completedSteps === totalSteps;
   const failed = plan.steps.some(
@@ -1417,15 +1460,15 @@ function renderExecutionPlan(assistant, session) {
   icon.textContent = complete ? "✓" : failed ? "!" : "●";
   const title = document.createElement("span");
   title.className = "execution-plan-title";
-  title.textContent = `Plan · ${compactPlanText(plan.objective, 84)}`;
-  title.title = plan.objective;
+  title.textContent = supervised ? planLabel : `Plan · ${compactPlanText(plan.objective, 84)}`;
+  if (!supervised) title.title = plan.objective;
   titleArea.append(icon, title);
 
   const meta = document.createElement("span");
   meta.className = "execution-plan-meta";
   const stepCount = document.createElement("span");
   stepCount.className = "execution-plan-step-count";
-  stepCount.textContent = `${completedSteps}/${totalSteps} steps`;
+  stepCount.textContent = `${completedSteps}/${totalSteps} ${countLabel}`;
   const chevron = document.createElement("span");
   chevron.className = "execution-plan-chevron";
   chevron.setAttribute("aria-hidden", "true");
@@ -1435,7 +1478,7 @@ function renderExecutionPlan(assistant, session) {
   const progressTrack = document.createElement("span");
   progressTrack.className = "execution-plan-progress-track";
   progressTrack.setAttribute("role", "progressbar");
-  progressTrack.setAttribute("aria-label", "Plan progress");
+  progressTrack.setAttribute("aria-label", `${planLabel} progress`);
   progressTrack.setAttribute("aria-valuemin", "0");
   progressTrack.setAttribute("aria-valuemax", String(totalSteps));
   progressTrack.setAttribute("aria-valuenow", String(completedSteps));
@@ -1448,7 +1491,9 @@ function renderExecutionPlan(assistant, session) {
   assistant.planSummary.replaceChildren(titleArea, meta, progressTrack);
   assistant.planSummary.setAttribute(
     "aria-label",
-    `Plan: ${plan.objective}. ${completedSteps} of ${totalSteps} steps complete.`
+    supervised
+      ? `${planLabel}. ${completedSteps} of ${totalSteps} items complete.`
+      : `Plan: ${plan.objective}. ${completedSteps} of ${totalSteps} steps complete.`
   );
   assistant.planBody.replaceChildren();
   const list = document.createElement("ol");
@@ -1463,6 +1508,7 @@ function renderExecutionPlan(assistant, session) {
       completed: "✓",
       failed: "×",
       blocked: "!",
+      deferred: "↷",
       skipped: "–",
       "in-progress": "●"
     }[step.status] ?? "○";
@@ -1472,11 +1518,29 @@ function renderExecutionPlan(assistant, session) {
       title.title = step.title;
     }
     const status = document.createElement("small");
-    status.textContent = step.status;
+    status.textContent = step.attemptCount > 0
+      ? `${step.status} · ${step.attemptCount} ${step.attemptCount === 1 ? "attempt" : "attempts"}`
+      : step.status;
     if (step.dependencies?.length) {
       status.title = `Depends on: ${step.dependencies.join(", ")}`;
     }
     item.append(marker, title, status);
+    if (step.planSteps?.length) {
+      const outline = document.createElement("ol");
+      outline.className = "plan-item-steps";
+      for (const action of step.planSteps) {
+        const line = document.createElement("li");
+        line.textContent = action;
+        outline.append(line);
+      }
+      item.append(outline);
+    }
+    if (step.lastDiscrepancy) {
+      const detail = document.createElement("small");
+      detail.className = "plan-step-detail";
+      detail.textContent = step.lastDiscrepancy;
+      item.append(detail);
+    }
     list.append(item);
   }
 
@@ -1491,9 +1555,7 @@ function renderExecutionPlan(assistant, session) {
   footer.textContent = session.planSource === "supervisor"
     ? `Supervisor-managed queue · ${supervisionPhaseLabel(session.supervisionPhase)}`
     : `${session.changedFileCount} changed files`;
-  footer.title = plan.completedStepCount === plan.steps.length
-    ? `Steps ${plan.steps.length}/${plan.steps.length}`
-    : `Step ${displayedStep}/${plan.steps.length}`;
+  footer.title = `${supervised ? "Item" : "Step"} ${displayedStep}/${totalSteps}`;
   assistant.planBody.append(list, footer);
 }
 

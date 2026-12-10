@@ -48,7 +48,8 @@ public interface IPersistentSessionService
     bool hidden,
     int? replaceFromMessageIndex,
     CancellationToken cancellationToken,
-    string? specialist = null
+    string? specialist = null,
+    int? contextWindowOverrideTokens = null
   );
 
   Task<ConversationSessionRecord?> CompleteTurnAsync(
@@ -79,6 +80,12 @@ public interface IPersistentSessionService
     IReadOnlyList<ChatStreamEvent> timeline,
     CancellationToken cancellationToken
   );
+
+  Task<bool> AppendTurnEventsAsync(string workspaceId, string sessionId, string turnId,
+    IReadOnlyList<ChatStreamEvent> events, CancellationToken cancellationToken);
+
+  Task WriteTurnCheckpointAsync(string workspaceId, string sessionId, string turnId,
+    ExecutionSessionReview review, CancellationToken cancellationToken);
 
   Task<ConversationSessionRecord> ResumeAsync(
     string sessionId,
@@ -187,10 +194,11 @@ public sealed class PersistentSessionService : IPersistentSessionService
       foreach (var session in sessions)
       {
         var interrupted = session.State == "running";
-        if (
-          !interrupted
-          && session.RecordBytes < limits.SessionCompactionThresholdBytes
-        )
+        var hasDraft = _store.HasTurnJournal(workspace.Id, session.Id);
+        // Keep small split transcripts lazy. They join the canonical format on their next save.
+        var needsUpgrade = session.HistoryFormat < StoredTimelineJsonConverter.FormatVersion
+          && (session.TranscriptId is null || session.RecordBytes >= limits.SessionCompactionThresholdBytes);
+        if (!interrupted && !needsUpgrade && !hasDraft)
         {
           continue;
         }
@@ -201,7 +209,8 @@ public sealed class PersistentSessionService : IPersistentSessionService
           fullSession = await _store.ReadAsync(
             workspace.Id,
             session.Id,
-            cancellationToken
+            cancellationToken,
+            includeContextProjection: false
           );
         }
         catch (WorkspaceProfileException exception) when (exception.Code == "session-file-invalid")
@@ -212,19 +221,30 @@ public sealed class PersistentSessionService : IPersistentSessionService
           continue;
         }
         if (fullSession is null) continue;
-        await _store.WriteAsync(
-          interrupted
-            ? fullSession with
-            {
-              State = "interrupted",
-              Interrupted = true,
-              UpdatedAt = DateTimeOffset.UtcNow
-            }
-            : fullSession,
-          limits.SessionCompactionThresholdBytes,
-          limits.SessionCompactionTargetBytes,
-          cancellationToken
-        );
+        try
+        {
+          await _store.WriteAsync(
+            interrupted
+              ? fullSession with
+              {
+                State = "interrupted",
+                Interrupted = true,
+                UpdatedAt = DateTimeOffset.UtcNow
+              }
+              : fullSession,
+            limits.SessionCompactionThresholdBytes,
+            limits.SessionCompactionTargetBytes,
+            cancellationToken,
+            includeContextProjection: false,
+            preserveContextProjection: !interrupted && session.RecordBytes < limits.SessionCompactionThresholdBytes
+          );
+          if (hasDraft) await DeleteCommittedTurnJournalAsync(workspace.Id, session.Id, null);
+        }
+        catch (WorkspaceProfileException exception) when (!interrupted && exception.Code == "session-persistence-failed")
+        {
+          _logger.LogWarning(exception, "Could not upgrade session {SessionId} in workspace {WorkspaceId}; it remains readable.",
+            session.Id, workspace.Id);
+        }
       }
     }
   }
@@ -508,7 +528,8 @@ public sealed class PersistentSessionService : IPersistentSessionService
     bool hidden,
     int? replaceFromMessageIndex,
     CancellationToken cancellationToken,
-    string? specialist = null
+    string? specialist = null,
+    int? contextWindowOverrideTokens = null
   )
   {
     if (sessionId is not null && _chatRuns.IsRewinding(sessionId))
@@ -643,15 +664,17 @@ public sealed class PersistentSessionService : IPersistentSessionService
       }
 
       var updatedAt = DateTimeOffset.UtcNow;
+      var selectedModel = NormalizeModel(model);
       session = session with
       {
         State = "running",
         Interrupted = false,
         UpdatedAt = updatedAt,
         LastInteractionMode = interactionMode,
-        SelectedModel = NormalizeModel(
-          model
-        ) ?? session.SelectedModel,
+        SelectedModel = selectedModel ?? session.SelectedModel,
+        ComposerContextWindow = !hidden && selectedModel is not null
+          ? new ConversationContextWindow(selectedModel, contextWindowOverrideTokens is > 0 ? contextWindowOverrideTokens : null)
+          : session.ComposerContextWindow,
         LastApprovalPolicy = approvalPolicy,
         SelectedHarness = harness,
         LastExecutionStrategy = executionStrategy,
@@ -689,7 +712,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
     {
       if (_chatRuns.FindConversation(sessionId) is not null)
         throw new WorkspaceProfileException("session-edit-conflict", "session-edit", "The conversation is still running.", true);
-      var stored = await _store.ReadAsync(active.Id, sessionId, cancellationToken)
+      var stored = await _store.ReadAsync(active.Id, sessionId, cancellationToken, includeContextProjection: false)
         ?? throw new WorkspaceProfileException("session-not-found", "session-edit", "The conversation is unavailable.", false);
       if (index < 0 || index >= stored.Messages.Count || stored.Messages[index].TurnId != turnId)
         throw new WorkspaceProfileException("session-edit-conflict", "session-edit", "The conversation changed before rollback.", true);
@@ -893,7 +916,8 @@ public sealed class PersistentSessionService : IPersistentSessionService
       var session = await RequireSessionAsync(
         active,
         sessionId,
-        cancellationToken
+        cancellationToken,
+        includeContextProjection: false
       );
       var turnIndex = FindTurnIndex(
         session.Messages,
@@ -952,7 +976,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
         updatedAt,
         diagnostic,
         ContentBlocks: contentBlocks,
-        Timeline: CoalesceTimeline(timeline),
+        Timeline: timeline,
         TurnId: turnId
       );
       var messages = session.Messages.ToList();
@@ -1013,12 +1037,15 @@ public sealed class PersistentSessionService : IPersistentSessionService
           snapshot
         )
       };
-      return await _store.WriteAsync(
+      var saved = await _store.WriteAsync(
         completed,
         limits.SessionCompactionThresholdBytes,
         limits.SessionCompactionTargetBytes,
-        cancellationToken
+        cancellationToken,
+        includeContextProjection: false
       );
+      if (turnId is not null) await DeleteCommittedTurnJournalAsync(active.Id, session.Id, turnId);
+      return saved;
     }
     finally
     {
@@ -1231,7 +1258,7 @@ public sealed class PersistentSessionService : IPersistentSessionService
 
       messages[targetIndex] = messages[targetIndex] with
       {
-        Timeline = CoalesceTimeline(timeline)
+        Timeline = timeline.ToArray()
       };
       var limits = (
         await _settings.GetAsync(
@@ -1248,10 +1275,43 @@ public sealed class PersistentSessionService : IPersistentSessionService
         limits.SessionCompactionTargetBytes,
         cancellationToken
       );
+      if (turnId is not null) await DeleteCommittedTurnJournalAsync(active.Id, session.Id, turnId);
     }
     finally
     {
       _gate.Release();
+    }
+  }
+
+  public async Task<bool> AppendTurnEventsAsync(string workspaceId, string sessionId, string turnId,
+    IReadOnlyList<ChatStreamEvent> events, CancellationToken cancellationToken)
+  {
+    if (!(await _profiles.ResolveTargetAsync(workspaceId, cancellationToken)).HistoryEnabled) return false;
+    await _store.AppendTurnEventsAsync(workspaceId, sessionId, turnId, events, cancellationToken);
+    return true;
+  }
+
+  public async Task WriteTurnCheckpointAsync(string workspaceId, string sessionId, string turnId,
+    ExecutionSessionReview review, CancellationToken cancellationToken)
+  {
+    if (!(await _profiles.ResolveTargetAsync(workspaceId, cancellationToken)).HistoryEnabled) return;
+    var limits = (await _settings.GetAsync(cancellationToken)).SessionHistory;
+    var bounded = BoundReview(review, limits, out _);
+    var snapshot = _executionSessions.CapturePersistenceSnapshot(review.Summary.Id);
+    if (snapshot is not null && snapshot.Files.Sum(file => file.RollbackBytes) > limits.SessionCompactionTargetBytes / 2)
+    {
+      snapshot = null;
+      bounded = DisableUndo(bounded, "Undo metadata is unavailable because retained rollback content exceeded the session limit.");
+    }
+    await _store.WriteTurnCheckpointAsync(workspaceId, sessionId, turnId, bounded, snapshot, cancellationToken);
+  }
+
+  private async Task DeleteCommittedTurnJournalAsync(string workspaceId, string sessionId, string? turnId)
+  {
+    try { await _store.DeleteTurnJournalAsync(workspaceId, sessionId, turnId, CancellationToken.None); }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or WorkspaceProfileException)
+    {
+      _logger.LogWarning(exception, "Committed session {SessionId} retains a recoverable journal for turn {TurnId}.", sessionId, turnId);
     }
   }
 
@@ -1275,89 +1335,6 @@ public sealed class PersistentSessionService : IPersistentSessionService
         limits.SessionCompactionThresholdBytes, limits.SessionCompactionTargetBytes, cancellationToken);
     }
     finally { _gate.Release(); }
-  }
-
-  internal static IReadOnlyList<ChatStreamEvent>? CoalesceTimeline(
-    IReadOnlyList<ChatStreamEvent>? timeline
-  )
-  {
-    if (timeline is null || timeline.Count == 0)
-    {
-      return timeline;
-    }
-    var result = new List<ChatStreamEvent>(Math.Min(timeline.Count, 256));
-    var replaceableIndexes = new Dictionary<string, int>(StringComparer.Ordinal);
-    var lastContextBucket = -1;
-    var warningCrossed = false;
-    ChatStreamEvent? pending = null;
-    var text = new System.Text.StringBuilder();
-    DateTimeOffset firstTimestamp = default;
-    void FlushText()
-    {
-      if (pending is null) return;
-      result.Add(pending with { Timestamp = firstTimestamp, ReasoningDelta = text.ToString() });
-      pending = null;
-      text.Clear();
-    }
-    foreach (var item in timeline)
-    {
-      if (item.Type == "reasoning.delta")
-      {
-        if (pending is not null && (pending.Type != item.Type || pending.RequestId != item.RequestId
-          || pending.ContentBlockId != item.ContentBlockId || pending.SelectedModel != item.SelectedModel))
-          FlushText();
-        if (pending is null) firstTimestamp = item.Timestamp;
-        pending = item;
-        text.Append(item.ReasoningDelta);
-        continue;
-      }
-      FlushText();
-      if (item.Type == "context.usage" && item.ContextUsage is { } usage)
-      {
-        var limit = usage.EffectiveLimitTokens > 0
-          ? usage.EffectiveLimitTokens
-          : usage.ApplicationLimit;
-        var percent = limit <= 0
-          ? 0
-          : (int)Math.Clamp(usage.InputTokens * 100 / limit, 0, 100);
-        var bucket = percent / 10;
-        var crossed = percent >= usage.WarningThreshold;
-        if (bucket != lastContextBucket || crossed != warningCrossed)
-        {
-          result.Add(item);
-          replaceableIndexes[item.Type] = result.Count - 1;
-          lastContextBucket = bucket;
-          warningCrossed = crossed;
-        }
-        else if (replaceableIndexes.TryGetValue(item.Type, out var contextIndex))
-        {
-          result[contextIndex] = item;
-        }
-        continue;
-      }
-
-      if (item.Type is "request.heartbeat" or "usage.updated" or "harness.progress")
-      {
-        if (replaceableIndexes.TryGetValue(item.Type, out var index))
-        {
-          result.RemoveAt(index);
-          foreach (var key in replaceableIndexes.Keys.ToArray())
-          {
-            if (replaceableIndexes[key] > index)
-            {
-              replaceableIndexes[key]--;
-            }
-          }
-        }
-        result.Add(item);
-        replaceableIndexes[item.Type] = result.Count - 1;
-        continue;
-      }
-
-      result.Add(item);
-    }
-    FlushText();
-    return result.ToArray();
   }
 
   public Task<ConversationSessionRecord> ResumeAsync(
@@ -1726,13 +1703,15 @@ public sealed class PersistentSessionService : IPersistentSessionService
   private async Task<ConversationSessionRecord> RequireSessionAsync(
     WorkspaceProfileData active,
     string sessionId,
-    CancellationToken cancellationToken
+    CancellationToken cancellationToken,
+    bool includeContextProjection = true
   )
   {
     var session = await _store.ReadAsync(
       active.Id,
       sessionId,
-      cancellationToken
+      cancellationToken,
+      includeContextProjection
     );
 
     if (session is not null)

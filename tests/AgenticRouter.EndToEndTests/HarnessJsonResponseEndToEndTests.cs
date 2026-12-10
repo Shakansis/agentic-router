@@ -16,7 +16,7 @@ public sealed class HarnessJsonResponseEndToEndTests : ChatEndToEndTestBase<Harn
     await Page.GotoAsync("/");
     await Page.Locator("#model-selector").SelectOptionAsync("qwen3.8:27b-gpu0");
     await SetExecuteModeAsync("auto");
-    await Page.Locator("#harness-selector").SelectOptionAsync("codex");
+    await Page.SelectComposerOptionAsync("#harness-selector", "codex");
     await SendMessageAsync("codex nonstream JSON fixture");
     await Expect(Page.Locator(".message.assistant .assistant-answer").Last).ToContainTextAsync("JSON_NONSTREAM_OK");
     Assert.HasCount(1, _environment.FakeOllama.InstalledHarnessRequests);

@@ -8,6 +8,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using AgenticRouter.Api.Platform;
+using AgenticRouter.Api.Providers;
 
 namespace AgenticRouter.Api.Execution;
 
@@ -72,7 +73,7 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
       SupportsUserInput: true,
       SupportsImages: true
     ),
-    ["ollama-local"]
+    [ModelProviderIds.OllamaLocal, ModelProviderIds.Seppia]
   );
 
   private readonly QwenCodeHarnessOptions _options;
@@ -909,7 +910,8 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
             state: String(updateData, "status") ?? "running",
             output: Json(updateData, "rawInput"),
             native: payload
-          );
+          ) with
+          { Arguments = updateData.TryGetProperty("rawInput", out var toolInput) ? toolInput.Clone() : null };
         }
       case "tool_call_update":
         {
@@ -2389,9 +2391,9 @@ public sealed class QwenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
     {
       throw Failure("qwen-code-request-invalid", "The Qwen Code adapter received another harness id.");
     }
-    if (!string.Equals(request.Provider, "ollama-local", StringComparison.OrdinalIgnoreCase))
+    if (request.Provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.Seppia))
     {
-      throw Failure("qwen-code-provider-unsupported", "Qwen Code supports Ollama Local models only.");
+      throw Failure("qwen-code-provider-unsupported", "Qwen Code requires an integrated local provider (Ollama or Seppia).");
     }
     if (request.ProviderEndpoint is null || string.IsNullOrWhiteSpace(request.Model))
     {

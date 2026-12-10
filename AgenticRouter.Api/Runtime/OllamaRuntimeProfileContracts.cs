@@ -133,6 +133,8 @@ public sealed record OllamaRuntimeProfilesView(
 )
 {
   public IReadOnlyList<OllamaRuntimeProfileDiagnostic> Diagnostics { get; init; } = [];
+  public IReadOnlyDictionary<string, string[]> ConfiguredModelsByRole { get; init; } =
+    new Dictionary<string, string[]>(StringComparer.Ordinal);
 }
 
 public sealed record OllamaRuntimeProfileDiagnostic(

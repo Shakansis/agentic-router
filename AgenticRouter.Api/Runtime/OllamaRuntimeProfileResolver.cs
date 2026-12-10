@@ -16,7 +16,9 @@ public static class OllamaRuntimeProfileResolver
     int requestedOutputTokens,
     int? generationMaximumContextTokens = null,
     int? outputTokenLimitOverride = null,
-    bool execution = false
+    bool execution = false,
+    int? benchmarkContextOverride = null,
+    int? executionRecoveryOutputLimit = null
   )
   {
     var role = NormalizeRole(
@@ -49,80 +51,43 @@ public static class OllamaRuntimeProfileResolver
       )
     ).ToArray();
     var shared = configuredRoles.Length > 1;
-    var target = profile.TargetContextTokens;
     var local = ProviderModelReference.Parse(model).ProviderId == ModelProviderIds.OllamaLocal;
-    if (!local && execution) target = settings.Context.DefaultContextTokens;
-    var requestedContext = target;
+    var requestedContext = benchmarkContextOverride
+      ?? (!local && execution ? settings.Context.DefaultContextTokens : profile.ContextTokens);
     var maximum = Math.Min(
-      profile.MaximumContextTokens,
+      requestedContext,
       generationMaximumContextTokens is > 0 ? generationMaximumContextTokens.Value : int.MaxValue
     );
-    if (!local) maximum = Math.Min(maximum, settings.Context.ProviderContextTokens);
-    var cappedByModel = declaredModelMaximum is > 0
-      && maximum > declaredModelMaximum.Value;
+    if (!local || benchmarkContextOverride is not null)
+      maximum = Math.Min(maximum, settings.Context.ProviderContextTokens);
 
-    if (declaredModelMaximum is > 0)
-    {
-      maximum = Math.Min(
-        maximum,
-        declaredModelMaximum.Value
-      );
-    }
-
-    var minimum = Math.Min(
-      profile.MinimumContextTokens,
-      maximum
-    );
-    target = Math.Clamp(
-      target,
-      minimum,
-      maximum
-    );
+    var cappedByModel = declaredModelMaximum is > 0 && maximum > declaredModelMaximum.Value;
+    var effective = cappedByModel ? declaredModelMaximum!.Value : maximum;
     var outputTokens = execution
-      ? Execution.ExecutionProgressPolicy.OutputTokenLimit(target, requiredInputTokens)
+      ? Math.Min(Execution.ExecutionProgressPolicy.OutputTokenLimit(effective, requiredInputTokens),
+        executionRecoveryOutputLimit ?? int.MaxValue)
       : outputTokenLimitOverride ?? Math.Min(requestedOutputTokens, profile.OutputTokenLimit);
-    var required = checked(
-      (int)Math.Min(
-        int.MaxValue,
-        requiredInputTokens + outputTokens
-      )
-    );
-    var effective = target;
-    var escalated = false;
+    var required = checked((int)Math.Min(int.MaxValue, requiredInputTokens + outputTokens));
 
     if (required > effective)
     {
-      var candidate = settings.OllamaRuntime.ContextEscalationLadder.FirstOrDefault(
-        value => value >= required
-          && value >= target
-          && value <= maximum
+      throw new OllamaRuntimeProfileException(
+        "request-context-does-not-fit",
+        "The request does not fit the configured Ollama runtime context.",
+        "request-context-fit",
+        model,
+        digest,
+        role,
+        required,
+        null,
+        false,
+        $"Required {required} tokens but the configured maximum is {effective}.",
+        estimatedInputTokens: checked((int)Math.Min(int.MaxValue, requiredInputTokens)),
+        reservedOutputTokens: outputTokens,
+        requiredContextTokens: required,
+        maximumContextTokens: effective,
+        effectiveContextTokens: effective
       );
-      // A declared model cap can fall between ladder entries. It remains usable.
-      if (candidate == 0 && required <= maximum) candidate = maximum;
-
-      if (candidate == 0)
-      {
-        throw new OllamaRuntimeProfileException(
-          "request-context-does-not-fit",
-          "The request does not fit the configured Ollama runtime context.",
-          "request-context-fit",
-          model,
-          digest,
-          role,
-          required,
-          null,
-          false,
-          $"Required {required} tokens but the configured maximum is {maximum}.",
-          estimatedInputTokens: checked((int)Math.Min(int.MaxValue, requiredInputTokens)),
-          reservedOutputTokens: outputTokens,
-          requiredContextTokens: required,
-          maximumContextTokens: maximum,
-          effectiveContextTokens: effective
-        );
-      }
-
-      effective = candidate;
-      escalated = effective > target;
     }
 
     var sharedWarning = shared
@@ -130,37 +95,29 @@ public static class OllamaRuntimeProfileResolver
         + $"This request uses the {role} profile; another role may request a different context window."
       : null;
 
-    if (execution)
-    {
-      outputTokens = Execution.ExecutionProgressPolicy.OutputTokenLimit(effective, requiredInputTokens);
-      required = checked((int)Math.Min(int.MaxValue, requiredInputTokens + outputTokens));
-    }
-
     return new OllamaContextResolution(
       ModelProviderIds.OllamaLocal,
       model,
       digest,
       role,
-      minimum,
-      target,
-      maximum,
+      Math.Min(1_024, effective),
+      effective,
+      effective,
       effective,
       required,
       outputTokens,
       profile.KeepAlive,
       declaredModelMaximum,
       overridden,
-      escalated,
+      false,
       cappedByModel,
       shared,
       sharedWarning,
       requestedContext > effective && effective == declaredModelMaximum
         ? $"Requested {requestedContext} tokens; effective {effective} tokens (model maximum)."
-        : escalated
-        ? $"The request required {required} tokens, so context escalated from {target} to {effective}."
-        : generationMaximumContextTokens is > 0
-          && maximum <= generationMaximumContextTokens.Value
-          ? $"Generation profile capped context at {maximum} tokens."
+        : generationMaximumContextTokens is > 0 && effective < requestedContext
+          && effective == generationMaximumContextTokens.Value
+          ? $"Generation profile capped context at {effective} tokens."
         : overridden
           ? "The exact model and digest override was applied."
           : "The role default was inherited.",

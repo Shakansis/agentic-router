@@ -49,7 +49,9 @@ public static class IncidentEventFactory
       TimestampUtc = source.Timestamp,
       Category = CategoryFor(source.Type),
       Stage = error?.Stage ?? source.Type,
-      Code = Detail(details, "code") ?? source.Type,
+      Code = Detail(details, "code")
+        ?? (source.Type == "response.completed" ? source.SupervisionProgress?.WaitCode : null)
+        ?? source.Type,
       Status = ExecutionTerminalState.From(source),
       Summary = summary,
       RequestId = source.RequestId,

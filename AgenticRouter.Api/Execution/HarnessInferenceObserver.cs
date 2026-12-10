@@ -6,8 +6,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Configuration;
+using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Providers;
 using AgenticRouter.Api.Providers.Cloud;
 using AgenticRouter.Api.Providers.Ollama;
@@ -24,7 +24,8 @@ public sealed class HarnessInferenceObserver(
   HostFileReadPolicy fileReads,
   ICloudProviderRegistry cloudProviders,
   IUsageRecorder usageRecorder,
-  ISettingsStore settingsStore
+  ISettingsStore settingsStore,
+  SeppiaRuntime seppia
 ) : IAsyncDisposable
 {
   public const string HttpClientName = nameof(HarnessInferenceObserver);
@@ -38,11 +39,12 @@ public sealed class HarnessInferenceObserver(
   public async Task<Turn> BeginAsync(string harness, Uri upstream, ExecutionSession session,
     string turnKey, CancellationToken cancellationToken, int? outputTokenLimit = null,
     Action<InferenceProgressView>? progressObserver = null, OllamaContextResolution? runtime = null, bool disableThinking = false,
-    string provider = ModelProviderIds.OllamaLocal, string? model = null, Func<ProviderCallContext>? usageContext = null)
+    string provider = ModelProviderIds.OllamaLocal, string? model = null, Func<ProviderCallContext>? usageContext = null,
+    bool disableTools = false)
   {
     CloudProviderSession? cloud = null;
     OpenAiRequestSettings? cloudOptions = null;
-    if (provider != ModelProviderIds.OllamaLocal)
+    if (provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.Seppia))
     {
       if (provider != ModelProviderIds.OpenAi || harness != HarnessIds.Codex)
         throw new HarnessException("harness-provider-unsupported", "This harness/provider route is not integrated.", "Unsupported cloud inference transport.", false);
@@ -73,9 +75,12 @@ public sealed class HarnessInferenceObserver(
       CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _lifetime.Token),
       () => { client.Active = null; client.Gate.Release(); }, outputTokenLimit, progressObserver)
     {
+      Harness = harness,
+      Provider = provider,
       IsCodex = harness == HarnessIds.Codex,
       Runtime = runtime,
       DisableThinking = disableThinking,
+      DisableTools = disableTools,
       Cloud = cloud,
       CloudOptions = cloudOptions,
       Model = model,
@@ -121,6 +126,11 @@ public sealed class HarnessInferenceObserver(
       var relative = context.Request.Url.PathAndQuery[(path[0].Length + 1)..];
       var cancellationToken = turn.Cancellation;
       inferencePath = relative.Split('?')[0];
+      if (turn.Provider == ModelProviderIds.Seppia)
+      {
+        await ForwardSeppiaAsync(context, turn, inferencePath, cancellationToken);
+        return;
+      }
       if (turn.Cloud is not null && (context.Request.HttpMethod != "POST" || relative != "/v1/responses"))
       {
         context.Response.StatusCode = 403;
@@ -138,12 +148,13 @@ public sealed class HarnessInferenceObserver(
       OllamaHarnessWireAdapter? nativeWire = null;
       if (context.Request.HasEntityBody)
       {
-        if (inference && (turn.Runtime is not null || turn.OutputTokenLimit is not null || turn.IsCodex && inferencePath == "/v1/responses"))
+        if (inference && (turn.DisableTools || turn.Runtime is not null || turn.OutputTokenLimit is not null || turn.IsCodex && inferencePath == "/v1/responses"))
         {
           if (await JsonNode.ParseAsync(context.Request.InputStream, cancellationToken: cancellationToken) is not JsonObject body)
             throw new JsonException("The harness inference request must be a JSON object.");
           if (turn.Cloud is not null && body["model"]?.GetValue<string>() != turn.Model)
             throw new JsonException("The harness did not request the exact selected cloud model.");
+          if (turn.DisableTools) RemoveToolDeclarations(body);
           if (turn.Cloud is null && inferencePath is "/api/chat" or "/api/generate")
           {
             var options = body["options"] as JsonObject ?? new JsonObject();
@@ -333,8 +344,8 @@ public sealed class HarnessInferenceObserver(
       if (observation is not null && !observation.Complete)
         observation.Failure = exception is OperationCanceledException ? "Inference cancelled before final usage."
           : "Inference transport ended before final usage.";
-      if (observation?.Complete == true && exception is OperationCanceledException && turn?.Cancellation.IsCancellationRequested == true)
-        logger.LogDebug("Harness inference transport closed after final provider usage.");
+      if (exception is OperationCanceledException && turn?.Cancellation.IsCancellationRequested == true)
+        logger.LogDebug("Harness inference transport closed after turn cancellation.");
       else
         logger.LogWarning(exception, "Harness inference transport ended with {ErrorType}; response Content-Type {ResponseContentType}.",
           exception.GetType().Name, responseContentType is { Length: > 128 } ? responseContentType[..128] : responseContentType ?? "missing");
@@ -386,6 +397,128 @@ public sealed class HarnessInferenceObserver(
     }
   }
 
+  private async Task ForwardSeppiaAsync(HttpListenerContext context, Turn turn, string path, CancellationToken token)
+  {
+    if (context.Request.HttpMethod == "GET" && path == "/v1/models")
+    {
+      context.Response.ContentType = "application/json";
+      await context.Response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new
+      {
+        @object = "list",
+        data = new[] { new { id = turn.Model, @object = "model", owned_by = ModelProviderIds.Seppia } }
+      }), token);
+      return;
+    }
+
+    var supportedPath = turn.Harness switch
+    {
+      HarnessIds.Codex => "/v1/responses",
+      HarnessIds.ClaudeCode => "/v1/messages",
+      HarnessIds.QwenCode or HarnessIds.OpenCode => "/v1/chat/completions",
+      _ => null
+    };
+    var countTokens = turn.Harness == HarnessIds.ClaudeCode && path == "/v1/messages/count_tokens";
+    if (context.Request.HttpMethod != "POST" || (path != supportedPath && !countTokens))
+    {
+      await WriteSeppiaErrorAsync(context.Response, 403, "Only the selected Seppia inference protocol is available.", token);
+      return;
+    }
+
+    try
+    {
+      if (await JsonNode.ParseAsync(context.Request.InputStream, cancellationToken: token) is not JsonObject body
+        || body["model"]?.GetValue<string>() != turn.Model)
+      {
+        throw new JsonException("The request must name the exact selected Seppia model.");
+      }
+      if (countTokens)
+      {
+        context.Response.ContentType = "application/json";
+        await context.Response.OutputStream.WriteAsync(
+          JsonSerializer.SerializeToUtf8Bytes(new { input_tokens = fileReads.MeasureRequest(body) }), token);
+        return;
+      }
+
+      var runtime = turn.Runtime ?? throw new InvalidOperationException("The Seppia window was not resolved.");
+      body["stream"] ??= false;
+      if (turn.DisableTools) RemoveToolDeclarations(body);
+      var patch = turn.IsCodex ? CodexApplyPatchWireAdapter.AdaptRequest(body) : null;
+      var adapter = new SeppiaHarnessWireAdapter(path, body, patch);
+      var payload = adapter.Request(runtime, turn.Model!, turn.DisableThinking);
+      var estimatedInput = fileReads.MeasureRequest(payload);
+      if (estimatedInput >= runtime.EffectiveContextTokens)
+      {
+        await WriteSeppiaErrorAsync(context.Response, 413,
+          $"Prompt is too long for the selected Seppia context window of {runtime.EffectiveContextTokens} tokens.", token);
+        return;
+      }
+
+      payload["max_tokens"] = ExecutionProgressPolicy.OutputTokenLimit(runtime.EffectiveContextTokens, estimatedInput);
+      var observation = turn.Dispatch();
+      if (observation is null)
+      {
+        context.Response.StatusCode = 410;
+        return;
+      }
+
+      using var progress = new InferenceObservation(turn.ProgressObserver);
+      await using var lease = await seppia.AcquireAsync(
+        new ProviderModelReference(ModelProviderIds.Seppia, turn.Model!), runtime.EffectiveContextTokens, token);
+      payload["model"] = lease.WireModel;
+      using var http = clients.CreateClient(SeppiaRuntime.InferenceHttpClientName);
+      using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(seppia.Endpoint, "v1/chat/completions"))
+      {
+        Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
+      };
+
+      lease.BeginInference(token);
+      progress.Dispatch();
+      using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+      if (!response.IsSuccessStatusCode)
+      {
+        lease.CompleteInference();
+        observation.ResponseFailed((int)response.StatusCode);
+        await WriteSeppiaErrorAsync(context.Response, (int)response.StatusCode,
+          $"Seppia rejected the inference request (HTTP {(int)response.StatusCode}).", token);
+        return;
+      }
+      context.Response.ContentType = adapter.Streaming ? "text/event-stream" : "application/json";
+      context.Response.SendChunked = true;
+      await using var input = await response.Content.ReadAsStreamAsync(token);
+      await adapter.ForwardAsync(input, context.Response.OutputStream, (frame, receivedAt) =>
+      {
+        observation.ReadFrame(frame, receivedAt, adapter.Streaming);
+        if (observation.HasStartedGenerating) progress.ObserveToken();
+        turn.Publish();
+      }, () => observation.ElapsedMilliseconds, lease.CompleteInference, token);
+      progress.CompleteRequest();
+    }
+    catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException or OllamaProviderException)
+    {
+      logger.LogWarning("Seppia harness inference rejected a request or ended with {FailureType}.", exception.GetType().Name);
+      await WriteSeppiaErrorAsync(context.Response, 400,
+        "The Seppia request or response did not match the supported harness protocol.", token);
+    }
+  }
+
+  private static async Task WriteSeppiaErrorAsync(HttpListenerResponse response, int status, string message, CancellationToken token)
+  {
+    try
+    {
+      response.StatusCode = status;
+      response.ContentType = "application/json";
+      await response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new
+      {
+        type = "error",
+        error = new { type = "invalid_request_error", code = "harness-seppia-inference-error", message }
+      }), token);
+    }
+    catch (Exception failure) when (failure is InvalidOperationException or IOException or HttpListenerException)
+    {
+      response.Abort();
+    }
+  }
+
   public async ValueTask DisposeAsync()
   {
     _lifetime.Cancel();
@@ -400,6 +533,15 @@ public sealed class HarnessInferenceObserver(
     public string Key { get; } = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
     public SemaphoreSlim Gate { get; } = new(1, 1);
     public Turn? Active { get; set; }
+  }
+
+  private static void RemoveToolDeclarations(JsonObject body)
+  {
+    body.Remove("tools");
+    body.Remove("tool_choice");
+    body.Remove("parallel_tool_calls");
+    body.Remove("functions");
+    body.Remove("function_call");
   }
 
   public sealed class Turn(Uri endpoint, Uri upstream, ExecutionSession session, string key,
@@ -417,6 +559,8 @@ public sealed class HarnessInferenceObserver(
     }
     public Uri Endpoint { get; } = endpoint;
     internal int? OutputTokenLimit { get; } = outputTokenLimit;
+    internal string? Harness { get; init; }
+    internal string? Provider { get; init; }
     internal bool IsCodex { get; init; }
     internal CloudProviderSession? Cloud { get; init; }
     internal OpenAiRequestSettings? CloudOptions { get; init; }
@@ -425,6 +569,7 @@ public sealed class HarnessInferenceObserver(
     internal long EstimatedInputTokens { get; set; }
     internal OllamaContextResolution? Runtime { get; init; }
     internal bool DisableThinking { get; init; }
+    internal bool DisableTools { get; init; }
     internal Action<InferenceProgressView>? ProgressObserver { get; } = progressObserver;
     internal Uri Upstream { get; } = upstream;
     internal CancellationToken Cancellation { get; } = lifetime.Token;
@@ -484,6 +629,7 @@ public sealed class HarnessInferenceObserver(
     private string? _failure;
     private string? _finishReason;
     public string? FinishReason { get { lock (_gate) return _finishReason; } }
+    internal bool HasStartedGenerating { get { lock (_gate) return _first.HasValue; } }
     public bool Complete { get { lock (_gate) return _complete; } }
     public bool Rejected { get { lock (_gate) return _rejected && _tokens is null && _first is null; } }
     public string? Failure { get { lock (_gate) return _failure; } set { lock (_gate) _failure ??= value; } }
@@ -564,7 +710,8 @@ public sealed class HarnessInferenceObserver(
         if (response.TryGetProperty("usage", out var usage) && usage.ValueKind == JsonValueKind.Object)
         {
           reported = Number(usage, "output_tokens") ?? Number(usage, "completion_tokens");
-          if (Number(usage, "input_tokens") is long inputTokens && reported is long outputTokens)
+          if ((Number(usage, "input_tokens") ?? Number(usage, "prompt_tokens")) is long inputTokens
+            && reported is long outputTokens)
             _providerUsage = new ProviderTokenUsage(inputTokens, outputTokens,
               usage.TryGetProperty("input_tokens_details", out var inputDetails) ? Number(inputDetails, "cached_tokens") : null,
               usage.TryGetProperty("output_tokens_details", out var outputDetails) ? Number(outputDetails, "reasoning_tokens") : null);

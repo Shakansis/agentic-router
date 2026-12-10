@@ -80,6 +80,8 @@ const state = {
   summarySession: null,
   summaryEstimate: null,
   contextUsage: null,
+  composerContextWindow: null,
+  supervisionResume: null,
   recovery: null,
   supervisionRuns: [],
   inspectedBackup: null,
@@ -121,7 +123,7 @@ const elements = {};
 let resizeObserver;
 
 const settingsSectionGroups = {
-  general: ["settings-general", "settings-ollama"],
+  general: ["settings-general", "settings-ollama", "settings-strata", "settings-seppia", "settings-model-test"],
   "models-routing": ["settings-models", "settings-coordinator"],
   inference: ["settings-inference"],
   providers: ["settings-cloud-providers"],
@@ -135,6 +137,7 @@ const settingsSectionGroups = {
 
 const settingsSectionAliases = {
   ollama: "general",
+  strata: "general",
   cloud: "providers",
   "cloud-providers": "providers",
   models: "models-routing",
@@ -229,6 +232,16 @@ function bindElements() {
     "active-provider-model",
     "capability-tags",
     "fallback-indicator",
+    "composer-options",
+    "composer-options-toggle",
+    "composer-harness-tag",
+    "composer-thinking-tag",
+    "context-window-badge",
+    "context-window-slider",
+    "context-window-label",
+    "context-window-value",
+    "context-window-default",
+    "context-window-reset",
     "context-usage",
     "context-usage-summary",
     "context-usage-summary-text",
@@ -254,6 +267,7 @@ function bindElements() {
     "message-buffer-list",
     "message-buffer-run",
     "composer-status",
+    "composer-lock-reason",
     "user-input-panel",
     "provider-badge",
     "conversation-view",
@@ -360,6 +374,9 @@ function bindElements() {
     "inference-support-summary",
     "inference-support",
     "ollama-url",
+    "strata-url",
+    "strata-cli-path",
+    "strata-install-directory",
     "router-model",
     "router-gpu",
     "action-model",
@@ -391,6 +408,7 @@ function bindElements() {
     "default-context-tokens",
     "provider-context-tokens",
     "reserved-response-tokens",
+    "show-technical-details",
     "parallel-tool-execution",
     "max-concurrent-tool-calls",
     "max-direct-plan-steps",
@@ -432,9 +450,7 @@ function bindElements() {
     "runtime-performance-status",
     "runtime-override-model",
     "runtime-override-role",
-    "runtime-override-minimum",
-    "runtime-override-target",
-    "runtime-override-maximum",
+    "runtime-override-context",
     "runtime-override-output",
     "runtime-override-keep-alive",
     "save-runtime-override",
@@ -486,6 +502,11 @@ function bindElements() {
     "model-chain-preview",
     "model-diagnostics-list",
     "model-context-diagnostic",
+    "strata-model-list",
+    "strata-model-status",
+    "refresh-strata-models",
+    "seppia-model-list",
+    "seppia-model-status",
     "model-test-selector",
     "test-model",
     "model-test-result",
@@ -799,6 +820,21 @@ function bindEvents() {
   elements.messageInput.addEventListener("input", updateStreamingComposerActions);
   elements.messageInput.addEventListener("input", renderPendingContextUsage);
   elements.compactContext.addEventListener("click", requestManualContextCompaction);
+  elements.contextWindowSlider.addEventListener("input", updateComposerContextWindow);
+  elements.contextWindowSlider.addEventListener("change", saveComposerContextWindowDraft);
+  elements.contextWindowReset.addEventListener("click", resetComposerContextWindow);
+  elements.thinkingSelector.addEventListener("change", renderComposerOptions);
+  elements.composerOptions.addEventListener("toggle", fitComposerOptionsPopover);
+  window.addEventListener("resize", fitComposerOptionsPopover);
+  elements.composerOptions.addEventListener("keydown", event => {
+    if (event.key !== "Escape" || !elements.composerOptions.open) return;
+    event.preventDefault();
+    elements.composerOptions.open = false;
+    elements.composerOptionsToggle.focus();
+  });
+  document.addEventListener("click", event => {
+    if (!elements.composerOptions.contains(event.target)) elements.composerOptions.open = false;
+  });
   elements.contextUsage.addEventListener("toggle", fitContextUsagePopover);
   window.addEventListener("resize", fitContextUsagePopover);
   elements.contextUsageAdvanced.addEventListener(
@@ -926,11 +962,13 @@ function bindEvents() {
     "click",
     reconcileUsage
   );
+  elements.runtimeOverrideContext.addEventListener("input", runtimeContextInputChanged);
   elements.runtimeOverrideModel.addEventListener(
     "change",
     () => {
       loadRuntimeOverrideEditor();
       elements.runtimePerformanceModel.value = elements.runtimeOverrideModel.value;
+      void refreshRuntimeContextLimits();
       loadRuntimePerformanceEditor();
     }
   );
@@ -941,6 +979,7 @@ function bindEvents() {
   elements.runtimePerformanceModel.addEventListener("change", () => {
     elements.runtimeOverrideModel.value = elements.runtimePerformanceModel.value;
     loadRuntimeOverrideEditor();
+    void refreshRuntimeContextLimits();
     loadRuntimePerformanceEditor();
   });
   elements.runtimeDraftMode.addEventListener("change", updateRuntimePerformanceInputs);
@@ -1118,6 +1157,10 @@ function bindEvents() {
     "click",
     cancelConversationTransition
   );
+  elements.newConversationDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    cancelConversationTransition();
+  });
   elements.closeTraceDiagnostic.addEventListener("click", closeTraceDiagnostic);
   elements.dismissTraceDiagnostic.addEventListener("click", closeTraceDiagnostic);
   elements.copyTraceDiagnostic.addEventListener(
@@ -1145,6 +1188,7 @@ function bindEvents() {
     "change",
     event => setSettingsSection(event.target.value, true)
   );
+  elements.refreshStrataModels.addEventListener("click", refreshStrataModels);
   elements.inferenceProfileSelector.addEventListener("change", renderSelectedInferenceProfile);
   elements.inferencePhaseEffortLink.addEventListener("click", openSupervisorPhaseEffort);
   elements.settingsForm.addEventListener("input", handleSettingsInput);

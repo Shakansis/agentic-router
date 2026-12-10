@@ -30,6 +30,7 @@ public sealed class OllamaClient : IOllamaClient
   private readonly IUsageRecorder _usageRecorder;
   private readonly IOllamaManagedServerManager _managedServers;
   private readonly IModelGpuAffinityResolver _modelGpuAffinities;
+  private readonly DirectModelResidency _residency;
   private readonly ILogger<OllamaClient> _logger;
 
   public OllamaClient(
@@ -39,6 +40,7 @@ public sealed class OllamaClient : IOllamaClient
     IUsageRecorder usageRecorder,
     IOllamaManagedServerManager managedServers,
     IModelGpuAffinityResolver modelGpuAffinities,
+    DirectModelResidency residency,
     ILogger<OllamaClient> logger
   )
   {
@@ -48,6 +50,7 @@ public sealed class OllamaClient : IOllamaClient
     _usageRecorder = usageRecorder;
     _managedServers = managedServers;
     _modelGpuAffinities = modelGpuAffinities;
+    _residency = residency;
     _logger = logger;
   }
 
@@ -312,7 +315,7 @@ public sealed class OllamaClient : IOllamaClient
   {
     generationProfile ??= ProviderGenerationProfiles.Deterministic;
     var stopwatch = Stopwatch.StartNew();
-    using var inference = new InferenceObservation(usageContext.ProgressObserver);
+    using var inference = new InferenceObservation(usageContext.ProgressObserver, usageContext.FirstInferenceTokenObserver);
     var estimatedInput = _tokenEstimator.EstimateToolMessages(
       messages
     ) + _tokenEstimator.EstimateText(
@@ -373,6 +376,7 @@ public sealed class OllamaClient : IOllamaClient
         requestedEffort: ResolveThinking(generationProfile, requestedEffort,
           policy.SupportsThinking, model, policy.ThinkingValues, policy.ThinkingDefault)
       );
+      await using var reservation = await ReserveInferenceAsync(policy.Endpoint, model, cancellationToken);
       using var response = await SendChatAsync(
         policy.Endpoint,
         payload,
@@ -655,7 +659,7 @@ public sealed class OllamaClient : IOllamaClient
   {
     options ??= ProviderChatOptions.Empty;
     var stopwatch = Stopwatch.StartNew();
-    using var inference = new InferenceObservation(usageContext.ProgressObserver);
+    using var inference = new InferenceObservation(usageContext.ProgressObserver, usageContext.FirstInferenceTokenObserver);
     var estimatedInput = _tokenEstimator.EstimateMessages(
       messages
     ) + options.Images.Sum(
@@ -703,6 +707,7 @@ public sealed class OllamaClient : IOllamaClient
           options.RequestedEffort, policy.SupportsThinking, model,
           policy.ThinkingValues, policy.ThinkingDefault)
       );
+      await using var reservation = await ReserveInferenceAsync(policy.Endpoint, model, cancellationToken);
       using var response = await SendChatAsync(
         policy.Endpoint,
         payload,
@@ -895,42 +900,19 @@ public sealed class OllamaClient : IOllamaClient
     IReadOnlyDictionary<string, JsonElement>? modelInfo
   )
   {
-    int? declaredContext = null;
-    if (modelInfo is null)
-    {
-      return declaredContext;
-    }
+    if (modelInfo is null) return null;
+    var architecture = modelInfo.TryGetValue("general.architecture", out var value) && value.ValueKind == JsonValueKind.String
+      ? value.GetString() : null;
+    if (!string.IsNullOrWhiteSpace(architecture))
+      return ReadContext(architecture + ".context_length") ?? ReadContext("context_length") ?? ReadContext("general.context_length");
 
-    foreach (var pair in modelInfo)
-    {
-      if (
-        !pair.Key.EndsWith(
-          ".context_length",
-          StringComparison.OrdinalIgnoreCase
-        )
-        && !string.Equals(
-          pair.Key,
-          "context_length",
-          StringComparison.OrdinalIgnoreCase
-        )
-      )
-      {
-        continue;
-      }
+    if ((ReadContext("context_length") ?? ReadContext("general.context_length")) is int reported) return reported;
+    var lengths = modelInfo.Where(pair => pair.Key.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase))
+      .Select(pair => ReadContext(pair.Key)).OfType<int>().Distinct().Take(2).ToArray();
+    return lengths.Length == 1 ? lengths[0] : null;
 
-      if (
-        pair.Value.ValueKind == JsonValueKind.Number
-        && pair.Value.TryGetInt32(out var context)
-        && context > 0
-      )
-      {
-        declaredContext = declaredContext is null
-          ? context
-          : Math.Max(declaredContext.Value, context);
-      }
-    }
-
-    return declaredContext;
+    int? ReadContext(string key) => modelInfo.TryGetValue(key, out var item) && item.ValueKind == JsonValueKind.Number
+      && item.TryGetInt32(out var length) && length > 0 ? length : null;
   }
 
   private async Task<OllamaShowResponse> GetShowResponseAsync(
@@ -1046,6 +1028,7 @@ public sealed class OllamaClient : IOllamaClient
       ToolProtocolConfirmed: false,
       AdapterGenerationParameters: generationParameters,
       ThinkingModes: SupportedThinkingModes(model, reasoning, inspected.ThinkingValues),
+      ContextLimit: inspected.DeclaredContextTokens is int tokens ? new(tokens, ProviderContextLimit.ModelWindow, "ollama-api-show") : null,
       RuntimeOptions:
       [
         new ProviderRuntimeOptionCapability(
@@ -1279,6 +1262,8 @@ public sealed class OllamaClient : IOllamaClient
         ),
       keepAlive
     );
+    await using var reservation = keepAlive == 0 ? null
+      : await ReserveInferenceAsync(endpoint.Endpoint, model, cancellationToken);
     using var response = await SendChatAsync(
       endpoint.Endpoint,
       payload,
@@ -1303,7 +1288,7 @@ public sealed class OllamaClient : IOllamaClient
   {
     options ??= ProviderChatOptions.Empty;
     var stopwatch = Stopwatch.StartNew();
-    using var inference = new InferenceObservation(usageContext.ProgressObserver);
+    using var inference = new InferenceObservation(usageContext.ProgressObserver, usageContext.FirstInferenceTokenObserver);
     var estimatedInput = _tokenEstimator.EstimateMessages(
       messages
     ) + options.Images.Sum(
@@ -1458,6 +1443,7 @@ public sealed class OllamaClient : IOllamaClient
         options.RequestedEffort, policy.SupportsThinking, model,
         policy.ThinkingValues, policy.ThinkingDefault)
     );
+    await using var reservation = await ReserveInferenceAsync(baseUri, model, cancellationToken);
     using var response = await SendChatAsync(
       baseUri,
       payload,
@@ -1585,28 +1571,34 @@ public sealed class OllamaClient : IOllamaClient
       payload,
       JsonOptions
     );
-    using var request = new HttpRequestMessage(
-      HttpMethod.Post,
-      new Uri(
-        baseUri,
-        "/api/chat"
-      )
-    )
-    {
-      Content = new StringContent(
-        json,
-        Encoding.UTF8,
-        "application/json"
-      )
-    };
-
     try
     {
       if (inference is not null)
         inference.Progress ??= _managedServers.ObserveInference(baseUri, inference.ProgressObserver);
-      if (inference is not null)
-        inference.Progress ??= _managedServers.ObserveInference(baseUri, inference.ProgressObserver);
-      return await SendAsync(request, stage, cancellationToken, completionOption, requestTimeout, inference);
+      var attempted = new HashSet<(Uri, string)>();
+      while (true)
+      {
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/api/chat"))
+        {
+          Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+        try
+        {
+          return await SendAsync(request, stage, cancellationToken, completionOption, requestTimeout, inference);
+        }
+        catch (OllamaProviderException failure) when (stage != "model-unload" && IsGpuAllocationFailure(failure))
+        {
+          var target = GetOwnedEndpoint(baseUri);
+          if (target is null || !await _residency.ReleaseIdleModelAsync(target, payload.Model, null,
+            attempted, cancellationToken))
+          {
+            throw new OllamaProviderException("runtime-vram-unavailable",
+              "Ollama could not load the model with the available GPU memory.", failure.TechnicalMessage,
+              failure.HttpStatus, true, failure, isMemoryPressure: true);
+          }
+          inference?.ProgressObserver?.Invoke(new("gpu-memory-released", null, "host"));
+        }
+      }
     }
     catch (OllamaProviderException exception) when (
       (payload.Options?.DraftNumPredict is not null || payload.Options?.NumBatch is not null)
@@ -1622,6 +1614,29 @@ public sealed class OllamaClient : IOllamaClient
       );
     }
   }
+
+  public Task<IAsyncDisposable> ReserveInferenceAsync(Uri endpoint, string model, CancellationToken cancellationToken) =>
+    _residency.ReserveAsync(endpoint, model, GetOwnedEndpoint(endpoint), cancellationToken);
+
+  private DirectModelResidency.ResidentEndpoint? GetOwnedEndpoint(Uri endpoint)
+  {
+    var managed = _managedServers.GetActiveServers().FirstOrDefault(server => server.Endpoint == endpoint);
+    return managed is null ? null : new(endpoint, managed.Backend, managed.BackendIndex, async token =>
+    {
+      if (!_managedServers.GetActiveServers().Any(server => server.Endpoint == endpoint && server.ProcessId == managed.ProcessId))
+        return [];
+      return (await GetRunningModelsAsync(endpoint, token)).Select(model => model.Name).ToArray();
+    }, UnloadModelAtEndpointAsyncForRuntime);
+
+    Task UnloadModelAtEndpointAsyncForRuntime(string model, CancellationToken token) =>
+      UnloadModelAtEndpointAsync(endpoint, model, token);
+  }
+
+  private static bool IsGpuAllocationFailure(OllamaProviderException failure) => failure.HttpStatus is >= 500
+    && (failure.TechnicalMessage.Contains("requires more GPU memory", StringComparison.OrdinalIgnoreCase)
+      || failure.TechnicalMessage.Contains("CUDA out of memory", StringComparison.OrdinalIgnoreCase)
+      || failure.TechnicalMessage.Contains("HIP out of memory", StringComparison.OrdinalIgnoreCase)
+      || failure.TechnicalMessage.Contains("VK_ERROR_OUT_OF_DEVICE_MEMORY", StringComparison.OrdinalIgnoreCase));
 
   private async Task<HttpResponseMessage> SendAsync(
     HttpRequestMessage request,
@@ -1791,6 +1806,8 @@ public sealed class OllamaClient : IOllamaClient
       );
     }
 
+    var benchmarkOverride = usageContext.RuntimeContextTokens is not null
+      && string.Equals(usageContext.ModelRole, UsageModelRoles.Benchmark, StringComparison.Ordinal);
     var resolution = OllamaRuntimeProfileResolver.Resolve(
       settings,
       model,
@@ -1803,17 +1820,14 @@ public sealed class OllamaClient : IOllamaClient
         ? Math.Min(generationMaximumContextTokens ?? int.MaxValue, executionContext)
         : generationMaximumContextTokens,
       generationMaximumOutputTokens,
-      execution: usageContext.ExecutionSessionId is not null
+      execution: usageContext.ExecutionSessionId is not null,
+      benchmarkContextOverride: benchmarkOverride ? usageContext.RuntimeContextTokens : null,
+      executionRecoveryOutputLimit: usageContext.ContextRecoveryOutputLimit
     );
 
     if (usageContext.RuntimeContextTokens is not null)
     {
       var explicitContext = usageContext.RuntimeContextTokens.Value;
-      var benchmarkOverride = string.Equals(
-        usageContext.ModelRole,
-        UsageModelRoles.Benchmark,
-        StringComparison.Ordinal
-      );
       var explicitMaximum = benchmarkOverride
         ? Math.Min(
           settings.Context.ProviderContextTokens,
@@ -1849,7 +1863,6 @@ public sealed class OllamaClient : IOllamaClient
         TargetContextTokens = explicitContext,
         MaximumContextTokens = explicitContext,
         EffectiveContextTokens = explicitContext,
-        Escalated = explicitContext > resolution.TargetContextTokens,
         Reason = benchmarkOverride
           ? $"The Benchmark Lab selected an explicit runtime context of {explicitContext} tokens."
           : $"An explicit bounded runtime context of {explicitContext} tokens was requested."

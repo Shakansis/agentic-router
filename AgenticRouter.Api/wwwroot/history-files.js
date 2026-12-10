@@ -54,7 +54,7 @@ async function runHistoryFileOperation(path, payload) {
   const poll = async () => {
     try {
       const progress = await fetchJson(`/api/history-files/operations/${encodeURIComponent(operationId)}`);
-      if (progress) renderHostFilesProgress(indicator, progress);
+      if (!stopped && progress) renderHostFilesProgress(indicator, progress);
     } catch { /* The operation's own response reports its authoritative failure. */ }
     if (!stopped) timer = setTimeout(poll, 250);
   };
@@ -64,6 +64,7 @@ async function runHistoryFileOperation(path, payload) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, operationId, windowId: historyWindowId })
     });
+    stopped = true;
     const progress = result.progress ?? await fetchJson(`/api/history-files/operations/${encodeURIComponent(operationId)}`);
     if (progress) renderHostFilesProgress(indicator, progress);
     return result;

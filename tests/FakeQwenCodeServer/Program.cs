@@ -557,6 +557,16 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
     return Results.Empty;
   }
 
+  if (text.Contains(InferenceFixture.SeppiaContextPrompt, StringComparison.Ordinal))
+  {
+    using var providerSettings = JsonDocument.Parse(await File.ReadAllTextAsync(settingsPath));
+    var endpoint = providerSettings.RootElement.GetProperty("modelProviders").GetProperty("openai")[0]!
+      .GetProperty("baseUrl").GetString()!;
+    await InferenceFixture.VerifySeppiaContextAsync(endpoint, session.Model, text, "chat/completions");
+    await CompleteAsync(session, promptId, "Seppia inference reached Qwen Code.", includeReadTool: false);
+    return Results.Empty;
+  }
+
   if (text.Contains("global output fixture", StringComparison.Ordinal))
   {
     var recovering = text.Contains("HOST_OUTPUT_LIMIT_RECOVERY_V1", StringComparison.Ordinal);
@@ -654,6 +664,32 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
       await CompleteAsync(session, promptId, "Recovered the existing objective.", includeReadTool: false);
     else
     {
+      if (!recovering && text.Contains("large evidence", StringComparison.Ordinal))
+      {
+        // The adapter bounds each activity result, so send several substantial results.
+        for (var index = 0; index < 8; index++)
+        {
+          var toolCallId = $"large-context-read-{index}";
+          await EmitSessionUpdateAsync(session, new
+          {
+            sessionUpdate = "tool_call",
+            toolCallId,
+            title = "Read context-effect.txt",
+            kind = "read",
+            status = "in_progress",
+            rawInput = new { path = "context-effect.txt" },
+            _meta = new { toolName = "read_file" }
+          });
+          await EmitSessionUpdateAsync(session, new
+          {
+            sessionUpdate = "tool_call_update",
+            toolCallId,
+            status = "completed",
+            rawOutput = "LARGE_TRANSCRIPT_FIXTURE:" + new string('x', 8_192),
+            _meta = new { toolName = "read_file" }
+          });
+        }
+      }
       if (text.Contains("unresolved tool", StringComparison.Ordinal))
         await EmitSessionUpdateAsync(session, new
         {
@@ -726,6 +762,60 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
   if (text.Contains("SUPERVISION_", StringComparison.Ordinal))
   {
     const string criterion = "qwen-supervised.txt contains the exact text visible Qwen activity";
+    if (text.Contains("supervised continuity overflow", StringComparison.Ordinal)
+      && text.Contains("SUPERVISION_PARTIAL_REVIEW_V1", StringComparison.Ordinal))
+    {
+      await File.AppendAllTextAsync(Path.Combine(runtime, "fake-supervision-delivery-review.jsonl"),
+        JsonSerializer.Serialize(new { sessionId, text }) + "\n");
+      using var providerSettings = JsonDocument.Parse(await File.ReadAllTextAsync(settingsPath));
+      var inferenceUrl = providerSettings.RootElement.GetProperty("modelProviders").GetProperty("openai")[0]
+        .GetProperty("baseUrl").GetString();
+      using var inference = new HttpClient();
+      using var response = await inference.PostAsJsonAsync(inferenceUrl + "/chat/completions", new
+      {
+        model = session.Model,
+        messages = new[] { new { role = "user", content = "Supervision delivery review tool inventory probe." } },
+        tools = new[] { new { type = "function", function = new { name = "web_search", parameters = new { type = "object" } } } },
+        tool_choice = "auto"
+      });
+      response.EnsureSuccessStatusCode();
+      await CompleteAsync(session, promptId, text.Contains("malformed assessment", StringComparison.Ordinal)
+        ? "Invalid assessment output."
+        : """{"decision":"stop_blocked","summary":"Verify the unfinished result against its acceptance check in a focused run."}""",
+        includeReadTool: false);
+      return Results.Empty;
+    }
+    if (text.Contains("SUPERVISION_DECOMPOSE_V1", StringComparison.Ordinal)
+      && text.Contains("supervised continuity overflow", StringComparison.Ordinal))
+    {
+      var accepted = new
+      {
+        objective = "Create qwen-supervised.txt through Qwen Code.",
+        acceptanceCriteria = new[] { criterion },
+        evidencePaths = new[] { "qwen-supervised.txt" }
+      };
+      var unfinished = new
+      {
+        objective = "Verify the unfinished continuity fixture against its acceptance check.",
+        acceptanceCriteria = new[] { "The unfinished result passes its acceptance check." },
+        evidencePaths = Array.Empty<string>()
+      };
+      var items = text.Contains("without accepted work", StringComparison.Ordinal) ? new[] { unfinished } : [accepted, unfinished];
+      await CompleteAsync(session, promptId, JsonSerializer.Serialize(new { decision = "dispatch_work", items }),
+        includeReadTool: false);
+      return Results.Empty;
+    }
+    if (text.Contains("SUPERVISION_WORKER_V1", StringComparison.Ordinal)
+      && text.Contains("Verify the unfinished continuity fixture", StringComparison.Ordinal))
+    {
+      await EmitAsync(session, "turn_error", new
+      {
+        sessionId,
+        promptId,
+        message = "Context is too large to send safely after automatic compression. Estimated prompt tokens: 171119; hard limit: 512; compression status: COMPRESSION_FAILED_EMPTY_SUMMARY."
+      });
+      return Results.Empty;
+    }
     if (
       (text.Contains("qwen supervision tool loop recovery", StringComparison.OrdinalIgnoreCase)
         || text.Contains("qwen supervision empty response recovery", StringComparison.OrdinalIgnoreCase))
@@ -838,10 +928,13 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
       {
         throw new InvalidOperationException(inspected.Output);
       }
+      var cloudSupervisorFixture = text.Contains("supervision first pass success", StringComparison.OrdinalIgnoreCase);
+      var file = cloudSupervisorFixture ? "hello.txt" : "qwen-supervised.txt";
+      var fileContent = cloudSupervisorFixture ? "hello world today" : "visible Qwen activity";
       await EmitSessionUpdateAsync(session, new
       {
         sessionUpdate = "agent_message_chunk",
-        content = new { type = "text", text = "I will now create qwen-supervised.txt with the required content." }
+        content = new { type = "text", text = $"I will now create {file} with the required content." }
       });
       var created = await InvokeHostToolAsync(
         "create_files",
@@ -849,7 +942,7 @@ app.MapPost("/session/{sessionId}/prompt", async (string sessionId, HttpContext 
         {
           files = new[]
           {
-            new { path = "qwen-supervised.txt", content = "visible Qwen activity" }
+            new { path = file, content = fileContent }
           }
         }
       );

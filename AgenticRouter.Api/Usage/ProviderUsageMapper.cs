@@ -194,7 +194,8 @@ public static class ProviderUsageMapper
   {
     value = 0;
 
-    return parent.TryGetProperty(
+    return parent.ValueKind == JsonValueKind.Object
+      && parent.TryGetProperty(
         propertyName,
         out var property
       )

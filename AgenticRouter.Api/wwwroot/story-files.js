@@ -131,5 +131,5 @@ async function saveStoryWorkspaceFile() {
     status.textContent = storyEditor.elements["story-document"].value === text
       ? `Saved ${source.path} in its workspace.` : `Saved ${source.path}. Newer draft edits still need saving.`;
   } catch (error) { status.textContent = error.message; }
-  finally { storyEditor.fileSaving = false; updateStoryFileState(); }
+  finally { storyEditor.fileSaving = false; updateStoryFileState(); scheduleStoryRecovery(); }
 }

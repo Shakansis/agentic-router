@@ -356,18 +356,9 @@ public sealed class UsageRecorder : IUsageRecorder
         settings.Usage.ComparisonProvider,
         settings.Usage.ComparisonModel
       );
-      var actualPrice = string.Equals(
-        request.ProviderId,
-        "ollama-local",
-        StringComparison.Ordinal
-      )
-        ? null
-        : _pricing.Find(
-          request.ProviderId,
-          request.ModelId
-        );
-      var actual = actualPrice is null
-        ? 0m
+      var actualPrice = _pricing.Find(request.ProviderId, request.ModelId);
+      decimal? actual = actualPrice is null
+        ? (request.ProviderId is ModelProviderIds.OllamaLocal or ModelProviderIds.Strata or ModelProviderIds.Seppia ? 0m : null)
         : _pricing.Calculate(
           actualPrice,
           input,

@@ -12,7 +12,8 @@ public sealed record ExecutionTurnToolScope(
   bool GitToolsAvailable,
   bool DirectoryCreationAvailable,
   bool DeletionAvailable,
-  bool HasExecutionPlan = false
+  bool HasExecutionPlan = false,
+  bool DisableInferenceTools = false
 )
 {
   public bool Allows(string canonicalTool)
@@ -228,6 +229,20 @@ public static class ExecutionTurnToolPolicy
     return Regex.IsMatch(normalized,
       @"\b(?:run|execute|rode|rodar|executar|faca)\s+(?:(?:the|os|um|uma|o|a)\s+)?(?:tests?|testes|build|compilacao|validation\s+profile|perfil\s+de\s+validacao|validacao\s+(?:do|de)\s+(?:workspace|projeto|repositorio))\b|\b(?:validate|validar|valide|test|teste|compile|compilar)\s+(?:(?:the|o|a|este|esse|this)\s+)?(?:workspace|project|projeto|repositorio|repository)\b",
       RegexOptions.CultureInvariant);
+  }
+
+  internal static bool RequestsWorkspaceMutation(string objective, bool ignoreRetrospectiveQuestions = false)
+  {
+    var affirmative = Regex.Replace(objective, @"\b(?:do\s+not|don't|never|without|n[aã]o)\b[^.!?;\r\n]*",
+      string.Empty, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    if (ignoreRetrospectiveQuestions)
+      // A question about a past change can use the same verbs as a new work request.
+      affirmative = Regex.Replace(affirmative,
+        @"(?<prefix>(?:^|(?<=[.!?;\r\n]))\s*(?:was|were|has|have|what|which|when|who)\b[^,;.!?\r\n]*?)\b(?:created|edited|updated|changed|fixed|deleted|removed|modified|implemented|altered)\b(?=[^,;.!?\r\n]*\?)",
+        "${prefix}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    return Regex.IsMatch(affirmative,
+      @"\b(?:implement(?:s|ed|ing|ation)?|chang(?:e|es|ed|ing)|edit(?:s|ed|ing)?|updat(?:e|es|ed|ing)|fix(?:es|ed|ing)?|creat(?:e|es|ed|ing)|delet(?:e|es|ed|ing)|remov(?:e|es|ed|ing)|modif(?:y|ies|ied|ying|ication)|alter(?:s|ed|ing)?|corrig\w*|criar|cri(?:e|a|em|ando)|exclu\w*|apag\w*|adicion\w*)\b",
+      RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
   }
 
   private static bool IsControlMessage(string? content)

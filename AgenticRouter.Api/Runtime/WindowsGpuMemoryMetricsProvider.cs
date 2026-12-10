@@ -73,7 +73,7 @@ public sealed class WindowsGpuMemoryMetricsProvider : IGpuMemoryMetricsProvider
       {
         StartInfo = new ProcessStartInfo
         {
-          FileName = "nvidia-smi.exe",
+          FileName = Environment.GetEnvironmentVariable("AGENTIC_ROUTER_NVIDIA_SMI_PATH") ?? "nvidia-smi.exe",
           UseShellExecute = false,
           CreateNoWindow = true,
           RedirectStandardOutput = true,

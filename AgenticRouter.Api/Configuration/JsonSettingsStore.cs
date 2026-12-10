@@ -84,7 +84,7 @@ public sealed class JsonSettingsStore : ISettingsStore
           InferenceProfiles = InferenceProfileDefaults.Create()
         };
       }
-      var runtimeProfileUpgraded = settings.OllamaRuntime.ProfileSchemaVersion == 1;
+      var runtimeProfileUpgraded = settings.OllamaRuntime.ProfileSchemaVersion is 1 or 2;
       if (runtimeProfileUpgraded)
       {
         settings = settings with
@@ -378,6 +378,11 @@ public sealed class JsonSettingsStore : ISettingsStore
     CancellationToken cancellationToken
   )
   {
+    if (settings.OllamaRuntime.ProfileSchemaVersion is 1 or 2)
+    {
+      settings = settings with { OllamaRuntime = OllamaRuntimeDefaults.Upgrade(settings.OllamaRuntime) };
+    }
+
     var errors = _validator.Validate(
       settings
     );

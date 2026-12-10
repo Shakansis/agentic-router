@@ -149,6 +149,9 @@ public sealed record ProviderCallContext(
 )
 {
   internal Func<bool, CancellationToken, Task<bool>>? RequestProviderRetry { get; init; }
+  internal Action? FirstInferenceTokenObserver { get; init; }
+  internal int? ContextWindowOverrideTokens { get; init; }
+  internal int? ContextRecoveryOutputLimit { get; init; }
 }
 
 public sealed record ProviderTokenUsage(
@@ -161,7 +164,10 @@ public sealed record ProviderTokenUsage(
   long? LoadDurationNanoseconds = null,
   long? PromptEvalDurationNanoseconds = null,
   long? EvalDurationNanoseconds = null,
-  long? GeneratedOutputTokens = null
+  long? GeneratedOutputTokens = null,
+  long? PrefillTokens = null,
+  long? DraftTokens = null,
+  long? AcceptedDraftTokens = null
 );
 
 public sealed record UsageRecordRequest(
@@ -253,7 +259,7 @@ public sealed record UsageEvent
 
   public string Accuracy { get; init; } = UsageAccuracy.Estimated;
 
-  public decimal EstimatedActualCost { get; init; }
+  public decimal? EstimatedActualCost { get; init; }
 
   public decimal EquivalentCloudCost { get; init; }
 
@@ -319,15 +325,21 @@ public sealed record UsageWindow(
   DateTimeOffset EndUtc
 );
 
+public abstract record UsageCostEstimate(decimal KnownCostSubtotal, long UnpricedRequests)
+{
+  public decimal? EstimatedActualCost => UnpricedRequests == 0 ? KnownCostSubtotal : null;
+}
+
 public sealed record UsageBreakdown(
   string Key,
   long InputTokens,
   long OutputTokens,
   long TotalTokens,
   long Requests,
-  decimal EstimatedActualCost,
+  decimal KnownCostSubtotal,
+  long UnpricedRequests,
   decimal EquivalentCloudCost
-);
+) : UsageCostEstimate(KnownCostSubtotal, UnpricedRequests);
 
 public sealed record UsageAggregate(
   UsageWindow Window,
@@ -340,7 +352,8 @@ public sealed record UsageAggregate(
   long Failures,
   long Cancellations,
   string Accuracy,
-  decimal EstimatedActualCost,
+  decimal KnownCostSubtotal,
+  long UnpricedRequests,
   decimal EquivalentCloudCost,
   string Currency,
   IReadOnlyList<UsageBreakdown> TopModels,
@@ -348,7 +361,7 @@ public sealed record UsageAggregate(
   IReadOnlyList<UsageBreakdown> ProviderBreakdown,
   DateTimeOffset? LastUpdatedAt,
   bool RecalculatedWithCurrentPrices
-);
+) : UsageCostEstimate(KnownCostSubtotal, UnpricedRequests);
 
 public sealed record UsageOverview(
   string SelectedWindow,
@@ -367,9 +380,17 @@ public sealed record CloudUsageModelView(
   long OutputTokens,
   long TotalTokens,
   long Requests,
-  decimal EstimatedActualCost,
+  decimal KnownCostSubtotal,
+  long UnpricedRequests,
   IReadOnlyList<string> Roles,
   IReadOnlyList<string> Capabilities
+) : UsageCostEstimate(KnownCostSubtotal, UnpricedRequests);
+
+public sealed record CloudUsageWindow(
+  IReadOnlyDictionary<string, CloudUsageModelView> Models,
+  ProviderRateLimitSnapshot? LastRateLimit,
+  bool HasRateLimitWarning,
+  DateTimeOffset? LastUpdatedAt
 );
 
 public sealed record CloudUsageProviderView(
@@ -386,12 +407,13 @@ public sealed record CloudUsageProviderView(
   long InputTokens,
   long OutputTokens,
   long TotalTokens,
-  decimal EstimatedActualCost,
+  decimal KnownCostSubtotal,
+  long UnpricedRequests,
   DateTimeOffset? LatestRequestAt,
   bool HasRateLimitWarning,
   int? AlertThreshold,
   IReadOnlyList<CloudUsageModelView> Models
-);
+) : UsageCostEstimate(KnownCostSubtotal, UnpricedRequests);
 
 public sealed record CloudUsageDashboard(
   string SelectedWindow,

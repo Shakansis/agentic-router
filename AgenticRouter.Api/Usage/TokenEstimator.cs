@@ -24,7 +24,7 @@ public interface ITokenEstimator
 
 public sealed class ConservativeTokenEstimator : ITokenEstimator
 {
-  private const int CharactersPerToken = 3;
+  internal const int CharactersPerToken = 3;
   private const int MessageOverheadTokens = 6;
 
   public long EstimateMessages(

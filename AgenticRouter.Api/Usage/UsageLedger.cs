@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using AgenticRouter.Api.Configuration;
+using AgenticRouter.Api.Providers;
 
 namespace AgenticRouter.Api.Usage;
 
@@ -29,10 +30,9 @@ public interface IUsageLedger
     CancellationToken cancellationToken
   );
 
-  Task<IReadOnlyList<UsageEvent>> QueryAsync(
+  Task<CloudUsageWindow> ReadCloudWindowAsync(
     UsageWindow window,
-    UsageFilter filter,
-    int maximumEvents,
+    string providerId,
     CancellationToken cancellationToken
   );
 
@@ -219,137 +219,101 @@ public sealed class JsonlUsageLedger : IUsageLedger
     long failures = 0;
     long cancellations = 0;
     decimal actualCost = 0;
+    long unpricedRequests = 0;
     decimal equivalentCost = 0;
     var exact = false;
     var estimated = false;
     DateTimeOffset? lastUpdated = null;
 
-    if (Directory.Exists(
-      _usageDirectory
-    ))
+    await foreach (var usageEvent in ReadWindowAsync(window, filter, cancellationToken))
     {
-      foreach (var path in EnumerateWindowFiles(
-        window
-      ))
+      var eventActual = usageEvent.EstimatedActualCost;
+      var eventEquivalent = usageEvent.EquivalentCloudCost;
+
+      if (recalculateWithCurrentPrices)
       {
-        await foreach (var usageEvent in ReadEventsAsync(
-          path,
-          cancellationToken
-        ))
-        {
-          var validation = UsageEventValidator.Validate(
-            usageEvent,
-            _pricing.Get().Version,
-            DateTimeOffset.UtcNow
+        var actualPrice = _pricing.Find(usageEvent.ProviderId, usageEvent.ModelId);
+        var comparison = usageEvent.EquivalentPriceSnapshot is null
+          ? null
+          : _pricing.Find(
+            usageEvent.EquivalentPriceSnapshot.ProviderId,
+            usageEvent.EquivalentPriceSnapshot.ModelId
           );
-
-          if (
-            !validation.Accepted
-            ||
-            usageEvent.TimestampUtc < window.StartUtc
-            || usageEvent.TimestampUtc >= window.EndUtc
-            || !Matches(
-              usageEvent,
-              filter
-            )
-          )
-          {
-            continue;
-          }
-
-          var eventActual = usageEvent.EstimatedActualCost;
-          var eventEquivalent = usageEvent.EquivalentCloudCost;
-
-          if (recalculateWithCurrentPrices)
-          {
-            var actualPrice = usageEvent.ActualPriceSnapshot is null
-              ? null
-              : _pricing.Find(
-                usageEvent.ActualPriceSnapshot.ProviderId,
-                usageEvent.ActualPriceSnapshot.ModelId
-              );
-            var comparison = usageEvent.EquivalentPriceSnapshot is null
-              ? null
-              : _pricing.Find(
-                usageEvent.EquivalentPriceSnapshot.ProviderId,
-                usageEvent.EquivalentPriceSnapshot.ModelId
-              );
-            eventActual = actualPrice is null
-              ? 0m
-              : _pricing.Calculate(
-                actualPrice,
-                usageEvent.InputTokens,
-                usageEvent.OutputTokens,
-                usageEvent.CachedInputTokens,
-                usageEvent.ReasoningTokens
-              );
-            eventEquivalent = comparison is null
-              ? 0m
-              : _pricing.Calculate(
-                comparison,
-                usageEvent.InputTokens,
-                usageEvent.OutputTokens,
-                usageEvent.CachedInputTokens,
-                usageEvent.ReasoningTokens
-              );
-          }
-
-          input += usageEvent.InputTokens;
-          output += usageEvent.OutputTokens;
-          requests++;
-          actualCost += eventActual;
-          equivalentCost += eventEquivalent;
-          lastUpdated = lastUpdated is null
-            || usageEvent.TimestampUtc > lastUpdated
-              ? usageEvent.TimestampUtc
-              : lastUpdated;
-          exact = exact || string.Equals(
-            usageEvent.Accuracy,
-            UsageAccuracy.Exact,
-            StringComparison.Ordinal
+        eventActual = actualPrice is null
+          ? (usageEvent.ProviderId == ModelProviderIds.OllamaLocal ? 0m : null)
+          : _pricing.Calculate(
+            actualPrice,
+            usageEvent.InputTokens,
+            usageEvent.OutputTokens,
+            usageEvent.CachedInputTokens,
+            usageEvent.ReasoningTokens
           );
-          estimated = estimated || string.Equals(
-            usageEvent.Accuracy,
-            UsageAccuracy.Estimated,
-            StringComparison.Ordinal
+        eventEquivalent = comparison is null
+          ? 0m
+          : _pricing.Calculate(
+            comparison,
+            usageEvent.InputTokens,
+            usageEvent.OutputTokens,
+            usageEvent.CachedInputTokens,
+            usageEvent.ReasoningTokens
           );
-
-          switch (usageEvent.Status)
-          {
-            case UsageStatuses.Success:
-              successes++;
-              break;
-            case UsageStatuses.Cancellation:
-              cancellations++;
-              break;
-            default:
-              failures++;
-              break;
-          }
-
-          AddBreakdown(
-            modelBreakdown,
-            $"{usageEvent.ProviderId} · {usageEvent.ModelId}",
-            usageEvent,
-            eventActual,
-            eventEquivalent
-          );
-          AddBreakdown(
-            roleBreakdown,
-            usageEvent.ModelRole,
-            usageEvent,
-            eventActual,
-            eventEquivalent
-          );
-          AddBreakdown(
-            providerBreakdown,
-            usageEvent.ProviderId,
-            usageEvent,
-            eventActual,
-            eventEquivalent
-          );
-        }
       }
+
+      input += usageEvent.InputTokens;
+      output += usageEvent.OutputTokens;
+      requests++;
+      actualCost += eventActual.GetValueOrDefault();
+      if (eventActual is null) unpricedRequests++;
+      equivalentCost += eventEquivalent;
+      lastUpdated = lastUpdated is null
+        || usageEvent.TimestampUtc > lastUpdated
+          ? usageEvent.TimestampUtc
+          : lastUpdated;
+      exact = exact || string.Equals(
+        usageEvent.Accuracy,
+        UsageAccuracy.Exact,
+        StringComparison.Ordinal
+      );
+      estimated = estimated || string.Equals(
+        usageEvent.Accuracy,
+        UsageAccuracy.Estimated,
+        StringComparison.Ordinal
+      );
+
+      switch (usageEvent.Status)
+      {
+        case UsageStatuses.Success:
+          successes++;
+          break;
+        case UsageStatuses.Cancellation:
+          cancellations++;
+          break;
+        default:
+          failures++;
+          break;
+      }
+
+      AddBreakdown(
+        modelBreakdown,
+        $"{usageEvent.ProviderId} · {usageEvent.ModelId}",
+        usageEvent,
+        eventActual,
+        eventEquivalent
+      );
+      AddBreakdown(
+        roleBreakdown,
+        usageEvent.ModelRole,
+        usageEvent,
+        eventActual,
+        eventEquivalent
+      );
+      AddBreakdown(
+        providerBreakdown,
+        usageEvent.ProviderId,
+        usageEvent,
+        eventActual,
+        eventEquivalent
+      );
     }
 
     return new UsageAggregate(
@@ -370,6 +334,7 @@ public sealed class JsonlUsageLedger : IUsageLedger
             ? UsageAccuracy.Estimated
             : UsageAccuracy.Unavailable,
       actualCost,
+      unpricedRequests,
       equivalentCost,
       "USD",
       Top(
@@ -494,73 +459,51 @@ public sealed class JsonlUsageLedger : IUsageLedger
     }
   }
 
-  public async Task<IReadOnlyList<UsageEvent>> QueryAsync(
+  public async Task<CloudUsageWindow> ReadCloudWindowAsync(
     UsageWindow window,
-    UsageFilter filter,
-    int maximumEvents,
+    string providerId,
     CancellationToken cancellationToken
   )
   {
-    if (maximumEvents is < 1 or > 10_000)
+    var models = new Dictionary<string, MutableBreakdown>(StringComparer.Ordinal);
+    ProviderRateLimitSnapshot? lastRateLimit = null;
+    DateTimeOffset? lastUpdated = null;
+    var hasRateLimitWarning = false;
+    var filter = new UsageFilter(ProviderId: providerId);
+    await foreach (var entry in ReadWindowAsync(window, filter, cancellationToken))
     {
-      throw new UsageStorageException(
-        "usage-query-limit-invalid",
-        "usage-query",
-        "Usage query limit must be between 1 and 10000 events.",
-        false
-      );
-    }
-
-    var events = new List<UsageEvent>();
-
-    if (!Directory.Exists(
-      _usageDirectory
-    ))
-    {
-      return events;
-    }
-
-    foreach (var path in EnumerateWindowFiles(
-      window
-    ))
-    {
-      await foreach (var usageEvent in ReadEventsAsync(
-        path,
-        cancellationToken
-      ))
+      var model = AddBreakdown(models, entry.ModelId, entry, entry.EstimatedActualCost, entry.EquivalentCloudCost);
+      (model.Roles ??= new(StringComparer.Ordinal)).Add(entry.ModelRole);
+      if (entry.RateLimit is { } rate && (lastRateLimit is null || rate.ObservedAt > lastRateLimit.ObservedAt))
       {
-        var validation = UsageEventValidator.Validate(
-          usageEvent,
-          _pricing.Get().Version,
-          DateTimeOffset.UtcNow
-        );
+        lastRateLimit = rate;
+      }
+      if (lastUpdated is null || entry.TimestampUtc > lastUpdated) lastUpdated = entry.TimestampUtc;
+      hasRateLimitWarning |= entry.HttpStatus == 429 || entry.ErrorCode == "provider-rate-limited";
+    }
 
-        if (
-          validation.Accepted
-          &&
-          usageEvent.TimestampUtc >= window.StartUtc
-          && usageEvent.TimestampUtc < window.EndUtc
-          && Matches(
-            usageEvent,
-            filter
-          )
-        )
-        {
-          events.Add(
-            usageEvent
-          );
-        }
+    return new CloudUsageWindow(models.Values.ToDictionary(model => model.Key, model =>
+      new CloudUsageModelView(providerId, model.Key, model.InputTokens, model.OutputTokens,
+        model.TotalTokens, model.Requests, model.KnownCostSubtotal, model.UnpricedRequests,
+        model.Roles!.Order(StringComparer.Ordinal).ToArray(), []), StringComparer.Ordinal),
+      lastRateLimit, hasRateLimitWarning, lastUpdated);
+  }
+
+  private async IAsyncEnumerable<UsageEvent> ReadWindowAsync(UsageWindow window, UsageFilter filter,
+    [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+  {
+    if (!Directory.Exists(_usageDirectory)) yield break;
+    var catalogVersion = _pricing.Get().Version;
+    var now = DateTimeOffset.UtcNow;
+    foreach (var path in EnumerateWindowFiles(window))
+    {
+      await foreach (var entry in ReadEventsAsync(path, cancellationToken))
+      {
+        if (entry.TimestampUtc >= window.StartUtc && entry.TimestampUtc < window.EndUtc
+          && Matches(entry, filter) && UsageEventValidator.Validate(entry, catalogVersion, now).Accepted)
+          yield return entry;
       }
     }
-
-    return events
-      .OrderByDescending(
-        usageEvent => usageEvent.TimestampUtc
-      )
-      .Take(
-        maximumEvents
-      )
-      .ToArray();
   }
 
   public UsageWindow ResolveWindow(
@@ -714,7 +657,11 @@ public sealed class JsonlUsageLedger : IUsageLedger
 
       if (usageEvent is not null)
       {
-        yield return usageEvent;
+        // Older ledgers recorded zero for cloud calls missing a price snapshot.
+        yield return usageEvent is { EstimatedActualCost: 0m, ActualPriceSnapshot: null }
+          && usageEvent.ProviderId != ModelProviderIds.OllamaLocal
+          ? usageEvent with { EstimatedActualCost = null }
+          : usageEvent;
       }
     }
   }
@@ -980,11 +927,11 @@ public sealed class JsonlUsageLedger : IUsageLedger
     );
   }
 
-  private static void AddBreakdown(
+  private static MutableBreakdown AddBreakdown(
     IDictionary<string, MutableBreakdown> target,
     string key,
     UsageEvent usageEvent,
-    decimal actual,
+    decimal? actual,
     decimal equivalent
   )
   {
@@ -1004,9 +951,12 @@ public sealed class JsonlUsageLedger : IUsageLedger
 
     value.InputTokens += usageEvent.InputTokens;
     value.OutputTokens += usageEvent.OutputTokens;
+    value.TotalTokens += usageEvent.TotalTokens;
     value.Requests++;
-    value.EstimatedActualCost += actual;
+    value.KnownCostSubtotal += actual.GetValueOrDefault();
+    if (actual is null) value.UnpricedRequests++;
     value.EquivalentCloudCost += equivalent;
+    return value;
   }
 
   private static IReadOnlyList<UsageBreakdown> Top(
@@ -1031,7 +981,8 @@ public sealed class JsonlUsageLedger : IUsageLedger
           value.OutputTokens,
           value.InputTokens + value.OutputTokens,
           value.Requests,
-          value.EstimatedActualCost,
+          value.KnownCostSubtotal,
+          value.UnpricedRequests,
           value.EquivalentCloudCost
         )
       )
@@ -1174,9 +1125,14 @@ public sealed class JsonlUsageLedger : IUsageLedger
 
     public long OutputTokens { get; set; }
 
+    public long TotalTokens { get; set; }
+    public HashSet<string>? Roles { get; set; }
+
     public long Requests { get; set; }
 
-    public decimal EstimatedActualCost { get; set; }
+    public decimal KnownCostSubtotal { get; set; }
+
+    public long UnpricedRequests { get; set; }
 
     public decimal EquivalentCloudCost { get; set; }
   }

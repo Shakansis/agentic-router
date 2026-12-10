@@ -64,7 +64,6 @@ public sealed partial class ChatStreamService
   private readonly IUsageRecorder _usageRecorder;
   private readonly IMarkdownRenderer _markdownRenderer;
   private readonly IModelRequestTracker _requestTracker;
-  private readonly DirectModelResidency _directModelResidency;
   private readonly IIntentionRouter _intentionRouter;
   private readonly IModelResolver _modelResolver;
   private readonly IConversationContextBuilder _contextBuilder;
@@ -89,8 +88,11 @@ public sealed partial class ChatStreamService
   private readonly IWorkspaceProfileService _workspaceProfiles;
   private readonly IImageAttachmentValidator _imageValidator;
   private readonly ICloudImageApprovalStore _cloudImageApprovals;
+  private readonly StrataRuntime _strataRuntime;
+  private readonly SeppiaRuntime _seppiaRuntime;
   private readonly IHostWebSearchService _webSearch;
   private readonly IHarnessRegistry _harnesses;
+  private readonly ActiveTurnSteering _steering;
   private readonly IExecutionContextTurnRunner _contextTurns;
   private readonly IAutoModelHarnessRoutingService _autoModelHarnessRouter;
   private readonly IOllamaManagedServerManager _managedOllamaServers;
@@ -115,6 +117,7 @@ public sealed partial class ChatStreamService
   private string? _usageGpu;
   private string? _usageModelRoleOverride;
   private int? _usageRuntimeContextTokens;
+  private (string Model, int Tokens)? _contextWindowOverride;
   private int? _minimumKeepAliveSeconds;
   private IReadOnlyDictionary<string, string?> _usageModelRevisions =
     new Dictionary<string, string?>(
@@ -129,7 +132,6 @@ public sealed partial class ChatStreamService
     IUsageRecorder usageRecorder,
     IMarkdownRenderer markdownRenderer,
     IModelRequestTracker requestTracker,
-    DirectModelResidency directModelResidency,
     IIntentionRouter intentionRouter,
     IModelResolver modelResolver,
     IConversationContextBuilder contextBuilder,
@@ -154,8 +156,11 @@ public sealed partial class ChatStreamService
     IWorkspaceProfileService workspaceProfiles,
     IImageAttachmentValidator imageValidator,
     ICloudImageApprovalStore cloudImageApprovals,
+    StrataRuntime strataRuntime,
+    SeppiaRuntime seppiaRuntime,
     IHostWebSearchService webSearch,
     IHarnessRegistry harnesses,
+    ActiveTurnSteering steering,
     IExecutionContextTurnRunner contextTurns,
     IAutoModelHarnessRoutingService autoModelHarnessRouter,
     IOllamaManagedServerManager managedOllamaServers,
@@ -177,7 +182,6 @@ public sealed partial class ChatStreamService
     _usageRecorder = usageRecorder;
     _markdownRenderer = markdownRenderer;
     _requestTracker = requestTracker;
-    _directModelResidency = directModelResidency;
     _intentionRouter = intentionRouter;
     _modelResolver = modelResolver;
     _contextBuilder = contextBuilder;
@@ -202,8 +206,11 @@ public sealed partial class ChatStreamService
     _workspaceProfiles = workspaceProfiles;
     _imageValidator = imageValidator;
     _cloudImageApprovals = cloudImageApprovals;
+    _strataRuntime = strataRuntime;
+    _seppiaRuntime = seppiaRuntime;
     _webSearch = webSearch;
     _harnesses = harnesses;
+    _steering = steering;
     _contextTurns = contextTurns;
     _autoModelHarnessRouter = autoModelHarnessRouter;
     _managedOllamaServers = managedOllamaServers;
@@ -379,6 +386,7 @@ public sealed partial class ChatStreamService
         ? null
         : UsageModelRoles.Benchmark;
       _usageRuntimeContextTokens = benchmarkContext?.ContextTokens;
+      _contextWindowOverride = null;
       _minimumKeepAliveSeconds = request.MinimumKeepAliveSeconds;
       var isAuto = string.IsNullOrWhiteSpace(
         request.Model
@@ -713,7 +721,22 @@ public sealed partial class ChatStreamService
           ? intention
           : null
       );
-      var capabilityResolution = cachedPreflight is null
+      var localProvider = ProviderModelReference.Parse(selectedModel);
+      if (localProvider.UsesManagedLocalProvider)
+      {
+        if (localProvider.ProviderId == ModelProviderIds.Strata
+          && request.InteractionMode == "execute" && request.Harness != HarnessIds.Native)
+          throw new ChatStageException("harness-provider-unsupported",
+            $"{ModelProviderIds.DisplayName(localProvider.ProviderId)} currently uses the Native harness in Agentic Router.",
+            "The selected harness has no validated bridge for this provider.", selectedModel, intention, 409, true,
+            provider: localProvider.ProviderId);
+        if (localProvider.ProviderId == ModelProviderIds.Strata)
+        {
+          try { await _strataRuntime.PrepareCapabilitiesAsync(localProvider, cancellationToken); }
+          catch (OllamaProviderException failure) { throw ToChatException(failure, selectedModel, intention); }
+        }
+      }
+      var capabilityResolution = cachedPreflight is null || localProvider.UsesManagedLocalProvider
         ? await ResolveTurnCapabilitiesAsync(
           baseUri,
           selectedModel,
@@ -767,18 +790,29 @@ public sealed partial class ChatStreamService
         capabilities,
         images
       );
+      var requestedWindow = request.ContextWindowOverrideTokens;
+      var overrideLimits = capabilities.ContextOverrideLimits;
+      if (requestedWindow is int window)
+      {
+        if (overrideLimits is null || isAuto || request.AutoModelHarness || request.Model != selectedModel)
+          throw new ChatStageException("context-override-unavailable",
+            "Select a model and harness that support a context window override.", "The selected route cannot apply the requested window.",
+            selectedModel, intention, 400, true);
+        if (!overrideLimits.Includes(window) || window <= settings.Context.ReservedResponseTokens)
+          throw new ChatStageException("context-override-out-of-range",
+            $"Enter a context window between {overrideLimits.MinimumTokens} and {overrideLimits.MaximumTokens} tokens, above the {settings.Context.ReservedResponseTokens}-token response reserve.",
+            $"Requested window: {window} tokens.", selectedModel, intention, 400, true);
+        _contextWindowOverride = (selectedModel, window);
+      }
       var generationProfile = ProviderGenerationProfiles.Resolve(
         settings.InferenceProfiles,
         intention,
         request.InteractionMode,
         string.Equals(request.InteractionMode, "execute", StringComparison.Ordinal)
           && invocation.Role == ExecutionContextRole.Supervisor,
-        requestThinkingOverride: request.Thinking
+        requestThinkingOverride: request.Thinking,
+        requestSeedOverride: benchmarkContext?.Seed ?? request.Seed
       );
-      if (benchmarkContext?.Seed is int benchmarkSeed)
-      {
-        generationProfile = generationProfile with { Seed = benchmarkSeed };
-      }
       var webSource = WebSearchCapability.Source(capabilities, harnessNativeWebSearch);
       var chatOptions = new ProviderChatOptions(
         request.WebSearchEnabled && webSource == "provider-native",
@@ -886,7 +920,9 @@ public sealed partial class ChatStreamService
         );
       }
 
-      var contextSettings = settings;
+      var contextSettings = requestedWindow is int contextOverride
+        ? settings with { Context = settings.Context with { DefaultContextTokens = contextOverride, ProviderContextTokens = contextOverride } }
+        : settings;
       OllamaContextResolution? selectedRuntime = null;
       if (ProviderModelReference.Parse(selectedModel).ProviderId == ModelProviderIds.OllamaLocal)
       {
@@ -895,7 +931,8 @@ public sealed partial class ChatStreamService
           _usageModelRoleOverride ?? selectedModelRole, capabilities.ContextTokens, 0,
           settings.Context.ReservedResponseTokens,
           generationProfile.MaximumContextTokens, generationProfile.MaximumOutputTokens,
-          execution: request.InteractionMode == "execute");
+          execution: request.InteractionMode == "execute",
+          benchmarkContextOverride: _usageRuntimeContextTokens);
         contextSettings = settings with
         {
           Context = settings.Context with
@@ -910,8 +947,17 @@ public sealed partial class ChatStreamService
         contextSettings,
         intention,
         string.Join("\n\n", new[] { knowledge.Context, _toolWindow?.Instructions }.Where(value => !string.IsNullOrWhiteSpace(value))),
-        capabilities.ContextTokens
+        requestedWindow ?? capabilities.ContextTokens
       );
+      ContextUsageView UsageForRequest(ProviderTokenUsage? usage, OllamaContextResolution? runtime)
+      {
+        var view = requestedWindow is int overriddenWindow
+          ? CreateContextUsage(context, capabilities with { ContextTokens = overriddenWindow }, contextSettings, usage)
+          : CreateContextUsage(context, capabilities, settings, usage);
+        return requestedWindow is null
+          ? WithRuntimeContextUsage(view, runtime)
+          : view with { RequestedContextTokens = requestedWindow, ModelMaximumContextTokens = overrideLimits!.MaximumTokens };
+      }
       ContextUsageView? contextUsage = null;
       if (!string.Equals(
         request.InteractionMode,
@@ -919,13 +965,7 @@ public sealed partial class ChatStreamService
         StringComparison.Ordinal
       ))
       {
-        contextUsage = CreateContextUsage(
-          context,
-          capabilities,
-          settings,
-          null
-        );
-        contextUsage = WithRuntimeContextUsage(contextUsage, selectedRuntime);
+        contextUsage = UsageForRequest(null, selectedRuntime);
         yield return new ChatStreamEvent(
           requestId,
           "context.usage",
@@ -983,7 +1023,7 @@ public sealed partial class ChatStreamService
             _usageModelRoleOverride ?? selectedModelRole, capabilities.ContextTokens,
             context.EstimatedInputTokens, settings.Context.ReservedResponseTokens,
             execution ? null : generationProfile.MaximumContextTokens,
-            execution ? null : generationProfile.MaximumOutputTokens, execution);
+            execution ? null : generationProfile.MaximumOutputTokens, execution, _usageRuntimeContextTokens);
         }
         catch (OllamaRuntimeProfileException exception)
         {
@@ -1002,8 +1042,16 @@ public sealed partial class ChatStreamService
         if (invocation.Role == ExecutionContextRole.Direct)
           directSelection = new(target, selectedReference.ModelId, digest, managedContextTokens.Value, runtime.Performance);
       }
+      else if (selectedReference.UsesManagedLocalProvider && invocation.Role == ExecutionContextRole.Direct)
+      {
+        var endpoint = selectedReference.ProviderId == ModelProviderIds.Seppia
+          ? _seppiaRuntime.Endpoint
+          : await _strataRuntime.PlanEndpointAsync(selectedReference, cancellationToken);
+        directSelection = new(new(endpoint, null, false, null, null), selectedReference.ModelId,
+          _usageModelRevisions.GetValueOrDefault(selectedModel), requestedWindow ?? capabilities.ContextTokens ?? 0, null, selectedReference.ProviderId);
+      }
       // Auto cloud routes can take over a local model on fallback.
-      var exclusive = invocation.Role == ExecutionContextRole.Direct && isAuto && !selectedReference.IsLocal;
+      var exclusive = invocation.Role == ExecutionContextRole.Direct && isAuto && !selectedReference.IsLocalInference;
       if (admission.WouldWait(exclusive, directSelection))
         yield return Event(requestId, "runtime.model-switch-waiting",
           "Waiting for compatible model capacity.", stopwatch);
@@ -1012,23 +1060,18 @@ public sealed partial class ChatStreamService
       {
         if (prepareResidency)
         {
-          await foreach (var update in _directModelResidency.PrepareAsync(
-            _ollamaClient, target, selectedReference.ModelId, cancellationToken))
+          if ((!target.Managed || _managedOllamaServers.GetActiveServers().Any(server => server.Endpoint == target.Endpoint))
+            && (await _ollamaClient.GetRunningModelsAsync(target.Endpoint, cancellationToken))
+              .Any(model => model.Name == selectedReference.ModelId && model.ContextLength == managedContextTokens))
           {
-            var message = update.Stage switch
-            {
-              "runtime.model-resident" => $"{update.Model} is already resident at the selected endpoint.",
-              "runtime.model-unloading" => $"Unloading {update.Model} before loading {selectedModel} in Direct mode.",
-              _ => $"Verified that {update.Model} is no longer resident."
-            };
-            yield return Event(requestId, update.Stage, message, stopwatch, selectedModel, intention);
+            yield return Event(requestId, "runtime.model-resident",
+              $"{selectedReference.ModelId} is already resident at the selected endpoint.", stopwatch, selectedModel, intention);
           }
           admission.FinishPreparation();
         }
         else if (directSelection is not null)
           yield return Event(requestId, "runtime.model-shared",
             $"Sharing the active model selection for {selectedModel}.", stopwatch, selectedModel, intention);
-        else _directModelResidency.ObserveSelection(target, selectedReference.ModelId);
       }
 
       IReadOnlyList<ChatMessage> messages = context.Messages;
@@ -1141,6 +1184,8 @@ public sealed partial class ChatStreamService
           "resolving",
           settings.Execution
         );
+        if (invocation.RetainedSearchEvidence is { Count: > 0 } previousSearches)
+          _executionSession.RecordSearchEvidence(previousSearches);
         _executionSession.AuthorizeDiagnosticTrace(
           request.DiagnosticTraceId
         );
@@ -1168,7 +1213,8 @@ public sealed partial class ChatStreamService
               autoModelHarnessRoute.FallbackReason,
               routedCandidate.Evidence.Select(evidence => evidence.RunId)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray()
+                .ToArray(),
+              autoModelHarnessRoute.SelectionBasis
             )
           );
         }
@@ -1183,7 +1229,7 @@ public sealed partial class ChatStreamService
         );
         var executionToolScope = invocation.ToolScopeOverride
           ?? ExecutionTurnToolPolicy.Resolve(
-            request.Message,
+            invocation.ToolPolicyObjective ?? request.Message,
             activeValidationProfile is not null,
             request.WebSearchEnabled && capabilities.ApplicationWebSearch,
             !string.IsNullOrWhiteSpace(request.DiagnosticTraceId)
@@ -1385,6 +1431,7 @@ public sealed partial class ChatStreamService
             contextUsage,
             isAuto,
             invocation.Role,
+            invocation.AllowUserSteering,
             invocation.CaptureRoleResult,
             invocation.ActionJournal,
             requestedEffort,
@@ -1468,7 +1515,11 @@ public sealed partial class ChatStreamService
         yield return startupEvent;
       }
 
-      var progress = new GenerationProgress(contextUsage);
+      using var chatSteering = new NativeSteeringTurn(requestId);
+      using var chatSteeringRoute = (request.BrowserSessionId ?? request.ConversationSessionId) is { Length: > 0 } chatBrowser
+        ? _steering.Register(chatBrowser, requestId, HarnessIds.Native, () => chatSteering.IsReady, chatSteering.SendAsync)
+        : null;
+      var progress = new GenerationProgress(contextUsage) { Steering = chatSteering };
 
       var useHostReadOnlyTools = capabilities.ApplicationWebSearch || (_toolWindow is not null || HasBrowserTool && capabilities.NativeTools || images.Count == 0)
         && (!capabilities.ProviderNativeWebSearch || capabilities.NativeWebSearchWithHostTools);
@@ -1695,13 +1746,7 @@ public sealed partial class ChatStreamService
         : CreateAuthoritativeStatus(
           _executionSession.CreateSummary().CompletionStatus
         );
-      contextUsage = CreateContextUsage(
-        context,
-        capabilities,
-        settings,
-        progress.Usage
-      );
-      contextUsage = WithRuntimeContextUsage(contextUsage, progress.ContextResolution);
+      contextUsage = UsageForRequest(progress.Usage, progress.ContextResolution);
       yield return new ChatStreamEvent(
         requestId,
         "response.completed",
@@ -1805,16 +1850,18 @@ public sealed partial class ChatStreamService
     }
 
     _usageModelRevisions.TryGetValue(selectedModel, out var modelDigest);
-    var contextResolution = OllamaRuntimeProfileResolver.Resolve(
-      settings,
-      selectedModel,
-      modelDigest,
-      _usageModelRoleOverride ?? modelRole,
-      capabilities.ContextTokens,
-      context.EstimatedInputTokens,
-      settings.Context.ReservedResponseTokens,
-      execution: true
-    );
+    var contextResolution = harnessSelectedReference.ProviderId == ModelProviderIds.Seppia
+      ? ResolveSeppiaHarnessContext(selectedModel, capabilities, context.EstimatedInputTokens)
+      : OllamaRuntimeProfileResolver.Resolve(
+        settings,
+        selectedModel,
+        modelDigest,
+        _usageModelRoleOverride ?? modelRole,
+        capabilities.ContextTokens,
+        context.EstimatedInputTokens,
+        settings.Context.ReservedResponseTokens,
+        execution: true
+      );
     var contextUsage = CreateExternalHarnessContextUsage(
       context,
       capabilities,
@@ -1844,8 +1891,13 @@ public sealed partial class ChatStreamService
       {
         yield return startupEvent;
       }
-    var harnessEndpoint = harnessSelectedReference.IsLocal ? _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
-      ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel, modelDigest)).Endpoint : baseUri;
+    var harnessEndpoint = harnessSelectedReference.ProviderId switch
+    {
+      ModelProviderIds.Seppia => _seppiaRuntime.Endpoint,
+      ModelProviderIds.OllamaLocal => _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
+        ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel, modelDigest)).Endpoint,
+      _ => baseUri
+    };
     await foreach (var streamEvent in ExecuteExternalHarnessAsync(
       harness,
       harnessDefinition,
@@ -1895,6 +1947,7 @@ public sealed partial class ChatStreamService
     ContextUsageView? contextUsage,
     bool isAuto,
     ExecutionContextRole executionRole,
+    bool allowUserSteering,
     Action<string>? captureRoleResult,
     IExecutionActionJournal? actionJournal,
     string? requestedEffort,
@@ -2015,6 +2068,11 @@ public sealed partial class ChatStreamService
       requestedEffort: requestedEffort
     );
 
+    using var steering = new NativeSteeringTurn(session.Id);
+    using var steeringRoute = request.BrowserSessionId is { Length: > 0 } browserSessionId
+      ? _steering.Register(browserSessionId, requestId, HarnessIds.Native, () => steering.IsReady,
+        steering.SendAsync, allowUserSteering, steering.PauseAsync)
+      : null;
     await foreach (var streamEvent in ExecuteActionsAsync(
       baseUri,
       coordinatorModel,
@@ -2028,10 +2086,11 @@ public sealed partial class ChatStreamService
       settings,
       settings.Execution,
       settings.ProjectAwareness,
-      capabilities.ContextTokens,
+      request.ContextWindowOverrideTokens is null ? capabilities.ContextTokens : capabilities.ContextOverrideLimits?.MaximumTokens,
       executionRole,
       captureRoleResult,
       actionJournal,
+      steering,
       cancellationToken
     ))
     {
@@ -2047,13 +2106,13 @@ public sealed partial class ChatStreamService
       throw execution.Failure;
     }
 
-    if (execution.PartialContextExhausted)
+    if (execution.ContextExhaustionMessage is { } contextExhaustionMessage)
     {
       session.MarkPartialContextExhausted();
       session.Complete("completed-with-warnings");
       var partialSummary = session.CreateSummary();
-      var partialText = "Execution reached the configured coordinator context limit after one bounded deterministic compaction. "
-        + "Completed actions and artifacts were preserved; open the execution review before continuing.";
+      var partialText = contextExhaustionMessage
+        + " Completed actions and artifacts were preserved in this conversation.";
       var partialResponse = partialText
         + "\n\n"
         + CreateAuthoritativeStatus(partialSummary.CompletionStatus);
@@ -2224,6 +2283,8 @@ public sealed partial class ChatStreamService
     var approvedDeletionPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     var approvedNativeMutation = false;
     var nativeActions = new Dictionary<string, HarnessEvent>(StringComparer.Ordinal);
+    var nativeReadInputs = new Dictionary<string, HarnessEvent>(StringComparer.Ordinal);
+    var nativeReadResults = new HashSet<string>(StringComparer.Ordinal);
     var unidentifiedNativeAction = false;
     var contextRecoveryAttempted = false;
     var outputLimitRecoveryAttempted = false;
@@ -2313,14 +2374,48 @@ public sealed partial class ChatStreamService
       SessionGroupId: invocation.SupervisionRunId
     );
     var automaticContinuationAttempts = 0;
+    using var steering = new NativeSteeringTurn(session.Id, harnessDefinition.Id);
+    bool CanRedirectHarness()
+    {
+      var journal = (actionJournal as IExecutionActionJournalStateReader)?.GetState();
+      return !unidentifiedNativeAction
+        && !nativeActions.Values.Any(action => action.Type is "tool.started" or "tool.output"
+          && action.State is not ("completed" or "failed" or "cancelled"))
+        && session.CreateReview().Actions?.Any(action => action.State is not ("completed" or "failed" or "rejected" or "denied" or "cancelled")) != true
+        && journal is not ({ HasUnresolvedAction: true } or { HasUnresolvedApproval: true } or { HasPendingValidation: true })
+        && !_userInput.HasPendingForExecution(session.Id);
+    }
+
+    bool UseNativeSteer() => executionRole == ExecutionContextRole.Direct
+      && harness is IAgentHarnessSteeringTransport native && native.IsSteeringReady(harnessSessionId);
+
+    async Task<HarnessSteerResult> SteerHarnessAsync(HarnessSteerRequest message, CancellationToken token)
+    {
+      if (UseNativeSteer() && harness is IAgentHarnessSteeringTransport native)
+        return await native.SteerTurnAsync(message with { SessionId = harnessSessionId }, token);
+      return await steering.SendAsync(message, token);
+    }
+
+    using var steeringRoute = _steering.Register(conversationId, requestId, harnessDefinition.Id,
+      () => UseNativeSteer() || steering.IsReady, SteerHarnessAsync, invocation.AllowUserSteering, steering.PauseAsync);
   StartHarnessTurn:
     terminalFailure = null;
     var harnessUsageKey = Guid.NewGuid().ToString("N");
     session.RecordHarnessOutput(harnessUsageKey, null);
     _latency.MarkOnce("harness-turn-start");
-    await foreach (var harnessEvent in ObserveHarnessInferenceAsync(
-      harness, harnessTurnRequest, session, harnessUsageKey, contextResolution, contextRecoveryAttempted,
-      outputLimitRecoveryAttempted, cancellationToken))
+    await foreach (var harnessEvent in StreamSteerableAsync(steering,
+      (confirm, token) => ObserveHarnessInferenceAsync(harness, harnessTurnRequest, session, harnessUsageKey,
+        contextResolution, contextRecoveryAttempted, outputLimitRecoveryAttempted, token, confirm),
+      message =>
+      {
+        var effects = session.CreateReview().Files.Where(file => file.Verified).TakeLast(6).Select(file => file.RelativePath);
+        harnessTurnRequest = harnessTurnRequest with
+        {
+          Prompt = harnessTurnRequest.Prompt + "\n\n" + NativeSteeringTurn.MessagePrefix + message
+            + "\nContinue the current work item. Preserve completed actions and avoid replaying them. Verified files: "
+            + string.Join(", ", effects)
+        };
+      }, cancellationToken, CanRedirectHarness, item => item.IsTerminal))
     {
       session.RecordHarnessActivity();
       if (harnessEvent.Type == "usage.updated")
@@ -2501,7 +2596,18 @@ public sealed partial class ChatStreamService
         case "tool.failed":
           var nativeActionId = harnessEvent.ToolCallId ?? harnessEvent.ItemId;
           if (nativeActionId is not null)
+          {
             nativeActions[nativeActionId] = harnessEvent;
+            if (executionRole == ExecutionContextRole.Worker)
+            {
+              if (harnessEvent.Type == "tool.started" && IsNativeRead(harnessEvent))
+                nativeReadInputs[nativeActionId] = harnessEvent;
+              else if (harnessEvent.Type is "tool.completed" or "tool.failed"
+                && nativeReadInputs.Remove(nativeActionId, out var input)
+                && harnessEvent.Type == "tool.completed")
+                await ObserveNativeEquivalentReadAsync(session, input, harnessEvent.Output, nativeReadResults, cancellationToken);
+            }
+          }
           else if (harnessEvent.Type == "tool.started")
             unidentifiedNativeAction = true;
           var actionResponseHtml = responseSegment.Length == 0
@@ -3125,14 +3231,17 @@ public sealed partial class ChatStreamService
         ? fileReadOutputReserve : initialContextUsage.ReservedResponseTokens;
       var recoveryRequest = HarnessContextRecovery.Prepare(
         harnessTurnRequest, session.CreateReview(), recoveryReserve,
-        terminalFailure.Message, request.History, nativeActions.Values.ToArray(), out var recoveryInputTokens);
+        terminalFailure.Message, request.History, nativeActions.Values.ToArray(), out var recoveryInputTokens,
+        out var compactedEvidence);
       if (_contextRecoveryBudget is not null && !_contextRecoveryBudget.TryConsume())
         throw new HarnessException(HarnessContextRecovery.Exhausted, "The context recovery budget is exhausted.",
           "Another recovery already consumed this role's bounded attempt.", false, harnessId: harnessDefinition.Id);
       automaticContinuationAttempts++;
       contextRecoveryAttempted = true;
       yield return Event(requestId, "harness.context-recovery-started",
-        $"Host context recovery 1/1 for {harnessDefinition.DisplayName}: deterministic continuity; estimated base Host envelope {recoveryInputTokens} tokens, input budget {recoveryRequest.ContextRecoveryInputBudget}, output reserve {recoveryReserve}. Adapter notes are checked before replacement; native-only overhead remains unknown.",
+        $"Host context recovery 1/1 for {harnessDefinition.DisplayName}: "
+          + (compactedEvidence ? "using a compact index of Host evidence; " : "")
+          + $"estimated base Host envelope {recoveryInputTokens} tokens, input budget {recoveryRequest.ContextRecoveryInputBudget}, output reserve {recoveryReserve}. Adapter notes are checked before replacement; native-only overhead remains unknown.",
         stopwatch, model, intention);
       answer.Clear();
       responseSegment.Clear();
@@ -3380,8 +3489,11 @@ public sealed partial class ChatStreamService
 
   private async IAsyncEnumerable<HarnessEvent> ObserveHarnessInferenceAsync(
     IAgentHarnessTransport harness, HarnessTurnRequest request, ExecutionSession session, string turnKey, OllamaContextResolution runtime,
-    bool recovery, bool outputLimitRecovery, [EnumeratorCancellation] CancellationToken cancellationToken)
+    bool recovery, bool outputLimitRecovery, [EnumeratorCancellation] CancellationToken cancellationToken, Action? confirmSteering = null)
   {
+    await using var reservation = request.Provider == ModelProviderIds.OllamaLocal
+      ? await _ollamaClient.ReserveInferenceAsync(request.ProviderEndpoint!, request.Model, cancellationToken)
+      : null;
     if (request.Provider == ModelProviderIds.OllamaLocal && runtime.Performance?.HasRequestOptions == true)
       yield return new HarnessEvent("runtime.performance-configured",
         $"Host native Ollama translation preserves configured draft tokens={runtime.Performance.DraftTokens?.ToString() ?? "Auto"}, batch size={runtime.Performance.BatchSize?.ToString() ?? "Auto"}, context={runtime.EffectiveContextTokens}, keep_alive={runtime.KeepAlive}.",
@@ -3399,7 +3511,8 @@ public sealed partial class ChatStreamService
         ProviderAttemptId = Guid.NewGuid().ToString("N"),
         IncidentEventId = Guid.NewGuid().ToString("N"),
         IncidentSequence = _trace.NextSequence()
-      });
+      },
+      disableTools: request.HostCapabilities?.ToolScope.DisableInferenceTools == true);
     yield return new HarnessEvent("output-budget.applied",
       $"Host Execute output limit: 50% of context ({request.ContextWindowTokens / 2} tokens per generation).",
       harnessId: request.HarnessId);
@@ -3408,7 +3521,13 @@ public sealed partial class ChatStreamService
       ? RunContextRecoveryAsync(harness, request, cancellationToken,
         outputLimitRecovery ? ExecutionProgressPolicy.Exhausted : HarnessContextRecovery.Exhausted)
       : harness.StartTurnAsync(request, cancellationToken))
+    {
+      if ((item.Type is "assistant.delta" or "reasoning.delta") && !string.IsNullOrEmpty(item.Delta)
+        || item.Type is "tool.started" or "tool.requested"
+        || item.TerminalState == HarnessTerminalState.Completed)
+        confirmSteering?.Invoke();
       yield return ExecutionProgressPolicy.Normalize(item, observation.FinishReason);
+    }
   }
 
   private async IAsyncEnumerable<HarnessEvent> RunContextRecoveryAsync(
@@ -3590,6 +3709,36 @@ public sealed partial class ChatStreamService
       }
     }
     return resolved;
+  }
+
+  private static bool IsNativeRead(HarnessEvent action) => (action.HarnessId, action.Tool) is
+    (HarnessIds.ClaudeCode, "Read") or (HarnessIds.OpenCode, "read") or (HarnessIds.QwenCode, "read_file");
+
+  private async Task ObserveNativeEquivalentReadAsync(ExecutionSession session, HarnessEvent input, string? output,
+    HashSet<string> observations, CancellationToken cancellationToken)
+  {
+    if (string.IsNullOrEmpty(output) || input.Arguments is not { ValueKind: JsonValueKind.Object } args)
+      return;
+    var path = new[] { "file_path", "filePath", "path", "absolute_path" }
+      .Select(name => args.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null)
+      .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+    if (path is null) return;
+    try
+    {
+      var resolved = await _workspace.ResolvePathAsync(path, cancellationToken);
+      var info = new FileInfo(resolved);
+      if (!info.Exists) return;
+      var relative = Path.GetRelativePath(session.WorkspacePath, info.FullName);
+      var fingerprint = HostActionFingerprint.Action(input.Tool!, args) + $":{info.Length}:{info.LastWriteTimeUtc.Ticks}:"
+        + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(output)));
+      if (observations.Count >= 512 && !observations.Contains(fingerprint)) return;
+      if (!observations.Add(fingerprint))
+        session.ReportEquivalentRead($"{relative}, same native read arguments and output at an unchanged observed revision.");
+    }
+    catch (Exception exception) when (exception is LocalActionException or IOException or UnauthorizedAccessException)
+    {
+      _logger.LogDebug(exception, "A native read did not provide usable workspace evidence for comparison.");
+    }
   }
 
   private static bool WorkspaceReadOnlyPermissionRequiresPaths(string? tool)
@@ -4309,7 +4458,7 @@ public sealed partial class ChatStreamService
     if (execution.Result?.Succeeded == true)
     {
       var result = execution.Result;
-      session.RecordAction(action, "completed", result.Output);
+      session.RecordAction(action, "completed", result.Output, result.SearchEvidenceKeys);
       if (actionJournal is not null)
       {
         await actionJournal.RecordAsync(
@@ -4349,7 +4498,8 @@ public sealed partial class ChatStreamService
         outcome: result.Outcome,
         changed: result.Changed,
         postconditionSatisfied: result.PostconditionSatisfied,
-        nextActions: result.NextActions
+        nextActions: result.NextActions,
+        additionalFacts: result.AdditionalFacts
       ).Serialize();
       await harness.ResolveToolCallAsync(
         harnessEvent.ToolCallId,
@@ -4384,6 +4534,8 @@ public sealed partial class ChatStreamService
         requiresApproval,
         result.Output
       );
+      if (session.RecordSearchResult(result.SearchAddsEvidence, atBatchBoundary: true))
+        yield return Event(requestId, "tools.search-repeated", "Several successful searches returned the same evidence.", stopwatch, model, intention);
       yield break;
     }
 
@@ -4718,6 +4870,7 @@ public sealed partial class ChatStreamService
     ExecutionContextRole executionRole,
     Action<string>? captureRoleResult,
     IExecutionActionJournal? actionJournal,
+    NativeSteeringTurn? steering,
     [EnumeratorCancellation] CancellationToken cancellationToken
   )
   {
@@ -4743,6 +4896,7 @@ public sealed partial class ChatStreamService
 
     var noProgressAttempts = 0;
     var observedSuccessfulActions = new HashSet<string>(StringComparer.Ordinal);
+    NativeSteeringTurn.Delivery? steeringDelivery = null;
 
     await using var toolScheduler = new NativeToolScheduler(cancellationToken, _executionSession);
     if (!structuredCoordination)
@@ -4767,6 +4921,7 @@ public sealed partial class ChatStreamService
       if (noProgressAttempts >= settings.MaxToolCallsPerTurn)
       {
         var checkpoint = CreateRecoveryCheckpoint(
+          executionRole,
           requestId,
           stopwatch,
           model,
@@ -4859,7 +5014,8 @@ public sealed partial class ChatStreamService
             applicationSettings,
             model,
             providerMaximumTokens,
-            fileCreationOutputLimit
+            fileCreationOutputLimit,
+            progress.ContextRecoveryOutputLimit
           );
           if (structuredCoordination)
           {
@@ -5035,6 +5191,21 @@ public sealed partial class ChatStreamService
             progress.ManualCompactionPending = false;
           }
 
+          var contextTooLarge = preflightFit?.TooLarge == true || structuredPreflightFit?.TooLarge == true;
+          if (contextTooLarge && progress.ContextRecoveryOutputLimit is int previousRecoveryLimit
+            && ExecutionProgressPolicy.ContextRecoveryOutputLimit(
+              budget.MaximumContextTokens, budget.ReservedOutputTokens, specialistMeasurement.InputTokens
+            ) is int currentRecoveryLimit && currentRecoveryLimit < previousRecoveryLimit)
+          {
+            // Fit the next inference after retained tool evidence grows. This
+            // adjusts admission within the existing recovery limit and window.
+            progress.ContextRecoveryOutputLimit = currentRecoveryLimit;
+            budget = GetCoordinatorInputBudget(
+              applicationSettings, model, providerMaximumTokens, fileCreationOutputLimit, currentRecoveryLimit
+            );
+            contextTooLarge = false;
+          }
+
           progress.ContextInferenceSequence++;
           var contextSnapshot = CreateSpecialistContextUsage(
             specialistMeasurement,
@@ -5064,16 +5235,16 @@ public sealed partial class ChatStreamService
             ContextUsage: contextSnapshot
           );
 
-          if (preflightFit?.TooLarge == true || structuredPreflightFit?.TooLarge == true)
+          if (contextTooLarge)
           {
-            var beforeTokens = preflightFit?.BeforeTokens ?? structuredPreflightFit!.BeforeTokens;
+            var remainingInput = preflightFit?.AfterTokens ?? structuredPreflightFit!.AfterTokens;
             var coordinationUsageRole = CoordinationUsageRole(
               applicationSettings,
               model
             );
             planning = new PlanningAttempt(
               null,
-              ContextItemTooLarge(model, beforeTokens, budget, coordinationUsageRole)
+              ContextItemTooLarge(model, remainingInput, budget, coordinationUsageRole)
             );
           }
           else
@@ -5086,6 +5257,12 @@ public sealed partial class ChatStreamService
               }
             );
 
+            using var inferenceLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var steeringSignal = steering?.BeginInference();
+            var delivery = steeringDelivery;
+            var workerCheckIn = delivery?.Request.IsWorkerCheckIn == true;
+            Action? confirmSteering = delivery is null ? null : () => steering!.Confirm(delivery);
+            var previousGuidance = progress.Guidance;
             async Task<PlanningAttempt> RunPlanningAsync()
             {
               try
@@ -5097,8 +5274,10 @@ public sealed partial class ChatStreamService
                       model,
                       progress,
                       CoordinationUsageRole(applicationSettings, model),
-                      cancellationToken,
-                      fileCreationOutputLimit
+                      inferenceLifetime.Token,
+                      fileCreationOutputLimit,
+                      confirmSteering,
+                      workerCheckIn
                     )
                     : _actionPlanner.PlanAsync(
                       baseUri,
@@ -5108,13 +5287,17 @@ public sealed partial class ChatStreamService
                       progress.GrantedTools,
                       _executionSession?.Plan is null,
                       attempt,
-                      completionAllowed,
+                      completionAllowed || workerCheckIn,
                       UsageContext(
                         model,
                         CoordinationUsageRole(applicationSettings, model),
                         "local-action-planning"
-                      ),
-                      cancellationToken,
+                      ) with
+                      {
+                        ContextRecoveryOutputLimit = progress.ContextRecoveryOutputLimit,
+                        FirstInferenceTokenObserver = confirmSteering
+                      },
+                      inferenceLifetime.Token,
                       (
                         delta,
                         token
@@ -5138,63 +5321,119 @@ public sealed partial class ChatStreamService
             long liveOutputCharacters = 0;
             long lastLiveOutputTokens = 0;
             var lastLiveContextUpdate = TimeSpan.MinValue;
-            while (await reasoning.Reader.WaitToReadAsync(cancellationToken))
+            NativeSteeringTurn.Delivery? redirect;
+            try
             {
-              var presentation = new StringBuilder();
-              while (reasoning.Reader.TryRead(out var delta))
+              while (true)
               {
-                presentation.Append(delta);
-              }
-              if (presentation.Length == 0)
-              {
-                continue;
-              }
-              liveOutputCharacters += presentation.Length;
-              var liveOutputTokens = Math.Max(
-                1,
-                (liveOutputCharacters + 2) / 3
-              );
-              if (
-                lastLiveOutputTokens == 0
-                || liveOutputTokens - lastLiveOutputTokens >= 64
-                || stopwatch.Elapsed - lastLiveContextUpdate >= TimeSpan.FromMilliseconds(500)
-              )
-              {
-                var liveContext = WithEstimatedLiveContextUsage(
-                  contextSnapshot,
-                  liveOutputTokens
+                var ready = reasoning.Reader.WaitToReadAsync(cancellationToken).AsTask();
+                if (steeringSignal is not null && !ready.IsCompletedSuccessfully
+                  && await Task.WhenAny(ready, steeringSignal) == steeringSignal)
+                  break;
+                if (steeringSignal?.IsCompletedSuccessfully == true || !await ready)
+                  break;
+                var presentation = new StringBuilder();
+                while (reasoning.Reader.TryRead(out var delta))
+                {
+                  presentation.Append(delta);
+                }
+                if (presentation.Length == 0)
+                {
+                  continue;
+                }
+                liveOutputCharacters += presentation.Length;
+                var liveOutputTokens = Math.Max(
+                  1,
+                  (liveOutputCharacters + 2) / 3
                 );
-                progress.LatestContextUsage = liveContext;
-                lastLiveOutputTokens = liveOutputTokens;
-                lastLiveContextUpdate = stopwatch.Elapsed;
-                yield return new ChatStreamEvent(
+                if (
+                  lastLiveOutputTokens == 0
+                  || liveOutputTokens - lastLiveOutputTokens >= 64
+                  || stopwatch.Elapsed - lastLiveContextUpdate >= TimeSpan.FromMilliseconds(500)
+                )
+                {
+                  var liveContext = WithEstimatedLiveContextUsage(
+                    contextSnapshot,
+                    liveOutputTokens
+                  );
+                  progress.LatestContextUsage = liveContext;
+                  lastLiveOutputTokens = liveOutputTokens;
+                  lastLiveContextUpdate = stopwatch.Elapsed;
+                  yield return new ChatStreamEvent(
+                    requestId,
+                    "context.usage",
+                    DateTimeOffset.UtcNow,
+                    $"Specialist inference {progress.ContextInferenceSequence}: live estimated active context {liveContext.ActiveContextTokens} of {liveContext.EffectiveLimitTokens} tokens.",
+                    null,
+                    model,
+                    intention,
+                    stopwatch.ElapsedMilliseconds,
+                    null,
+                    null,
+                    ContextUsage: liveContext
+                  );
+                }
+                yield return Event(
                   requestId,
-                  "context.usage",
-                  DateTimeOffset.UtcNow,
-                  $"Specialist inference {progress.ContextInferenceSequence}: live estimated active context {liveContext.ActiveContextTokens} of {liveContext.EffectiveLimitTokens} tokens.",
+                  "reasoning.delta",
                   null,
+                  stopwatch,
                   model,
-                  intention,
-                  stopwatch.ElapsedMilliseconds,
-                  null,
-                  null,
-                  ContextUsage: liveContext
-                );
+                  intention
+                ) with
+                {
+                  ReasoningDelta = presentation.ToString()
+                };
               }
-              yield return Event(
-                requestId,
-                "reasoning.delta",
-                null,
-                stopwatch,
-                model,
-                intention
-              ) with
-              {
-                ReasoningDelta = presentation.ToString()
-              };
+
+              redirect = steering?.EndInference();
+              planning = redirect is null ? await planningTask : null!;
+            }
+            finally
+            {
+              steering?.EndInference();
+              await StopInferenceProducerAsync(planningTask, inferenceLifetime);
             }
 
-            planning = await planningTask;
+            cancellationToken.ThrowIfCancellationRequested();
+            if (redirect is not null)
+            {
+              progress.Guidance = previousGuidance;
+              if (redirect.Pause is { } pause)
+              {
+                await pause.WaitForResumeAsync(cancellationToken);
+                steeringDelivery = null;
+                proposalCycles--;
+                continue;
+              }
+              steeringDelivery = redirect;
+              var instruction = new ChatMessage("user", NativeSteeringTurn.MessagePrefix + redirect.Request.Message);
+              progress.Messages.Add(instruction);
+              progress.ToolMessages.Add(ToToolMessage(instruction));
+              yield return Event(requestId, "native.steering-replanning",
+                "Native is replanning the active turn with the steering message and previously confirmed tool results.",
+                stopwatch, model, intention);
+              proposalCycles--;
+              continue;
+            }
+
+            if (planning.Result is not null)
+            {
+              confirmSteering?.Invoke();
+              steeringDelivery = null;
+              if (workerCheckIn && (planning.Result.ExplicitNoAction || planning.Result is { Proposal: null, Batch: null }))
+              {
+                var reply = planning.Result.AssistantMessage.Content ?? "";
+                if (reply.Length > 700) reply = reply[..700];
+                var status = new ChatMessage("assistant", reply);
+                progress.Messages.Add(status);
+                progress.ToolMessages.Add(ToToolMessage(status));
+                yield return Event(requestId, "supervision.worker-check-in-reply", reply,
+                  stopwatch, model, intention);
+                proposalCycles--;
+                continue;
+              }
+            }
           }
 
           if (planning.Result?.Usage is not null)
@@ -5261,115 +5500,124 @@ public sealed partial class ChatStreamService
             planning.Failure
           );
 
-          if (
-            planningFailureCategory == CoordinatorFailureCategory.ContextFit
-            && planning.Failure is OllamaRuntimeProfileException contextFailure
-          )
+          if (planningFailureCategory == CoordinatorFailureCategory.ContextFit)
           {
-            var error = contextFailure.Error;
+            var runtimeError = (planning.Failure as OllamaRuntimeProfileException)?.Error;
+            var providerWindow = (planning.Failure as RoutedProviderException)?.ContextWindowTokens;
+            var providerRejectedContext = providerWindow.HasValue;
+            var configuredLimit = providerRejectedContext
+              ? GetCoordinatorInputBudget(applicationSettings, model, providerMaximumTokens).MaximumContextTokens
+              : applicationSettings.Context.ProviderContextTokens;
+            var maximum = runtimeError?.MaximumContextTokens ?? Math.Min(providerWindow ?? configuredLimit, configuredLimit);
+            var reserved = progress.ContextRecoveryOutputLimit ?? runtimeError?.ReservedOutputTokens ?? (providerRejectedContext
+              ? applicationSettings.Context.ReservedResponseTokens
+              : applicationSettings.Execution.MaxToolOutputTokens);
+            var actualLimit = runtimeError?.EffectiveContextTokens ?? providerWindow;
+            var remainingInput = runtimeError?.EstimatedInputTokens
+              ?? (progress.LatestContextUsage is { } usage ? (int?)Math.Min(int.MaxValue, usage.InputTokens) : null);
             if (!progress.ContextFailureCompactionAttempted)
             {
               progress.ContextFailureCompactionAttempted = true;
-              var maximum = error.MaximumContextTokens ?? applicationSettings.Context.ProviderContextTokens;
-              var reserved = error.ReservedOutputTokens ?? applicationSettings.Execution.MaxToolOutputTokens;
-              var recoveryBefore = 0L;
-              var recoveryAfter = 0L;
-              var recoveryCompacted = false;
-              var recoveryTooLarge = false;
-              var recoveryOutcome = string.Empty;
-              if (structuredCoordination)
+              var inputBudget = Math.Max(1, maximum - reserved);
+              var hostState = _executionSession?.CreateCoordinatorStateSummary() ?? "execution-session=unavailable";
+              var structuredFit = structuredCoordination
+                ? _expertGuidance.FitToBudget(progress.Messages, hostState, inputBudget, forceCompaction: true)
+                : null;
+              var toolFit = structuredCoordination ? null : _actionPlanner.FitToBudget(
+                progress.ToolMessages,
+                progress.ToolingProfile,
+                progress.GrantedTools,
+                hostState,
+                inputBudget,
+                _executionSession?.Plan is null,
+                attempt,
+                completionAllowed,
+                forceCompaction: true
+              );
+
+              var before = structuredFit?.BeforeTokens ?? toolFit!.BeforeTokens;
+              var after = structuredFit?.AfterTokens ?? toolFit!.AfterTokens;
+              var smallerInput = after < before;
+              remainingInput = checked((int)Math.Min(int.MaxValue, Math.Min(before, after)));
+              var retryOutput = ExecutionProgressPolicy.ContextRecoveryOutputLimit(maximum, reserved, remainingInput.Value);
+              var previousWireOutput = providerRejectedContext
+                ? ExecutionProgressPolicy.OutputTokenLimit(maximum)
+                : reserved;
+              if (retryOutput is int output && (smallerInput || output < previousWireOutput))
               {
-                var recoveryFit = _expertGuidance.FitToBudget(
-                  progress.Messages,
-                  _executionSession?.CreateCoordinatorStateSummary() ?? "execution-session=unavailable",
-                  Math.Max(1, maximum - reserved)
-                );
-                recoveryBefore = recoveryFit.BeforeTokens;
-                recoveryAfter = recoveryFit.AfterTokens;
-                recoveryCompacted = recoveryFit.Compacted;
-                recoveryTooLarge = recoveryFit.TooLarge;
-                recoveryOutcome = recoveryFit.Outcome;
-                if (recoveryCompacted && !recoveryTooLarge && recoveryOutcome == "compacted")
+                if (smallerInput && structuredFit is not null)
                 {
-                  ReplaceChatMessages(progress.Messages, recoveryFit.Messages);
+                  ReplaceChatMessages(progress.Messages, structuredFit.Messages);
                   ReplaceMessages(progress.ToolMessages, progress.Messages.Select(ToToolMessage).ToArray());
                 }
-              }
-              else
-              {
-                var recoveryFit = _actionPlanner.FitToBudget(
-                  progress.ToolMessages,
-                  progress.ToolingProfile,
-                  progress.GrantedTools,
-                  _executionSession?.CreateCoordinatorStateSummary() ?? "execution-session=unavailable",
-                  Math.Max(1, maximum - reserved),
-                  _executionSession?.Plan is null,
-                  attempt,
-                  completionAllowed
-                );
-                recoveryBefore = recoveryFit.BeforeTokens;
-                recoveryAfter = recoveryFit.AfterTokens;
-                recoveryCompacted = recoveryFit.Compacted;
-                recoveryTooLarge = recoveryFit.TooLarge;
-                recoveryOutcome = recoveryFit.Outcome;
-                if (recoveryCompacted && !recoveryTooLarge && recoveryOutcome == "compacted")
+                else if (smallerInput && toolFit is not null)
                 {
-                  ReplaceMessages(progress.ToolMessages, recoveryFit.Messages);
+                  ReplaceMessages(progress.ToolMessages, toolFit.Messages);
                 }
-              }
-              if (
-                recoveryCompacted
-                && !recoveryTooLarge
-                && recoveryAfter < recoveryBefore
-                && recoveryOutcome == "compacted"
-              )
-              {
+
+                progress.ContextRecoveryOutputLimit = output;
                 yield return Event(
                   requestId,
                   "request-context-compaction-retry",
-                  $"Context-fit failure triggered the single smaller retry: {recoveryBefore} -> {recoveryAfter} estimated input tokens.",
+                  $"Retrying once with {remainingInput} estimated input tokens and up to {output} response tokens (window {maximum}).",
                   stopwatch,
                   model,
                   intention
                 ) with
                 {
                   IncidentContextFit = new IncidentContextFitView(
-                    checked((int)Math.Min(int.MaxValue, recoveryAfter)),
-                    reserved,
-                    checked((int)Math.Min(int.MaxValue, recoveryAfter + reserved)),
+                    remainingInput,
+                    output,
+                    checked((int)Math.Min(int.MaxValue, (long)remainingInput.Value + output)),
                     maximum,
-                    error.EffectiveContextTokens
+                    actualLimit
                   )
                 };
                 continue;
               }
             }
 
+            var missing = remainingInput is int input
+              ? Math.Max(0, (long)input + Math.Min(ExecutionProgressPolicy.MinimumContextRecoveryOutput, reserved) - maximum)
+              : 0;
+            var recoveryMessage = missing > 0
+              ? $"The required context needs approximately {missing} more tokens. Continue with a larger window or split the input."
+              : "Context still exceeds the provider's window. Continue with a larger window or split the input.";
             yield return Event(
               requestId,
               "request-context-exhausted",
-              "The coordinator context remained too large after the single bounded compaction strategy.",
+              recoveryMessage,
               stopwatch,
               model,
               intention
             ) with
             {
               IncidentContextFit = new IncidentContextFitView(
-                error.EstimatedInputTokens,
-                error.ReservedOutputTokens,
-                error.RequiredContextTokens,
-                error.MaximumContextTokens,
-                error.EffectiveContextTokens
+                remainingInput,
+                reserved,
+                remainingInput is int estimated
+                  ? checked((int)Math.Min(int.MaxValue, (long)estimated + reserved))
+                  : runtimeError?.RequiredContextTokens,
+                maximum,
+                actualLimit
               )
             };
 
             if ((_executionSession?.CompletedActionCount ?? 0) > 0)
             {
-              progress.PartialContextExhausted = true;
+              progress.ContextExhaustionMessage = recoveryMessage;
             }
             else
             {
-              progress.Failure = ToChatException(contextFailure, model, intention);
+              progress.Failure = new ChatStageException(
+                "request-context-fit", recoveryMessage, planning.Failure.Message, model, intention,
+                413, false, planning.Failure, new Dictionary<string, string?>
+                {
+                  ["code"] = runtimeError?.Code ?? "request-context-does-not-fit",
+                  ["estimatedInputTokens"] = remainingInput?.ToString(),
+                  ["maximumContextTokens"] = maximum.ToString(),
+                  ["additionalContextTokens"] = missing > 0 ? missing.ToString() : null
+                }, ProviderModelReference.Parse(model).ProviderId);
             }
             yield break;
           }
@@ -5438,6 +5686,7 @@ public sealed partial class ChatStreamService
             }
 
             var checkpoint = CreateRecoveryCheckpoint(
+              executionRole,
               requestId,
               stopwatch,
               model,
@@ -5479,6 +5728,16 @@ public sealed partial class ChatStreamService
             && planning.Failure is OllamaProviderException providerFailure
           )
           {
+            if (steeringDelivery is { Request.IsWorkerCheckIn: false })
+            {
+              steering?.Reject(steeringDelivery, new HarnessException(
+                providerFailure is RoutedProviderException routed ? routed.Code : providerFailure.Stage,
+                $"Steering was not confirmed. {providerFailure.Message} The message remains queued.",
+                providerFailure.TechnicalMessage,
+                providerFailure.Recoverable,
+                providerFailure,
+                HarnessIds.Native));
+            }
             yield return Event(
               requestId,
               "action.provider-error",
@@ -5574,6 +5833,7 @@ public sealed partial class ChatStreamService
           if (recoveryLimitFailure is not null)
           {
             var checkpoint = CreateRecoveryCheckpoint(
+              executionRole,
               requestId,
               stopwatch,
               model,
@@ -5739,6 +5999,7 @@ public sealed partial class ChatStreamService
             if (recoveryLimitFailure is not null)
             {
               var checkpoint = CreateRecoveryCheckpoint(
+                executionRole,
                 requestId,
                 stopwatch,
                 model,
@@ -6244,7 +6505,8 @@ public sealed partial class ChatStreamService
             progress.Failure = CreatePlanningNoProgressFailure(
               model,
               intention,
-              $"The worker repeated the identical invalid {proposal.Tool} proposal after Host rejection."
+              $"The worker repeated the identical invalid {proposal.Tool} proposal after Host rejection. "
+                + repeatedFailure.PreviousResult.Cause?.Message
             );
             yield break;
           }
@@ -6256,6 +6518,7 @@ public sealed partial class ChatStreamService
             intention
           );
           var checkpoint = CreateRecoveryCheckpoint(
+            executionRole,
             requestId,
             stopwatch,
             model,
@@ -6702,6 +6965,7 @@ public sealed partial class ChatStreamService
           )
         )
         {
+          var rejectionStatus = exception.Stage == "target-conflict" ? "failed" : "policy-denied";
           _executionSession?.AddWarning(
             $"Action denied {proposal.Tool}: {exception.Message}"
           );
@@ -6732,7 +6996,7 @@ public sealed partial class ChatStreamService
             );
             var repeatedDenialResult = CreateHostActionResult(
               proposal.Tool,
-              "policy-denied",
+              rejectionStatus,
               $"{exception.Message} The repeated action was not executed. Choose a materially different safe alternative.",
               code: exception.Stage,
               effectVerified: false,
@@ -6744,7 +7008,7 @@ public sealed partial class ChatStreamService
               "user",
               HostActionResultAdapter.LegacyCompatibleMessage(
                 proposal.Tool,
-                "policy-denied",
+                rejectionStatus,
                 repeatedDenialResult
               )
             );
@@ -6755,7 +7019,7 @@ public sealed partial class ChatStreamService
               NativeToolResultMessage(
                 progress,
                 proposal.Tool,
-                "policy-denied",
+                rejectionStatus,
                 exception.Message,
                 false,
                 code: exception.Stage,
@@ -6765,6 +7029,7 @@ public sealed partial class ChatStreamService
               )
             );
             var checkpoint = CreateRecoveryCheckpoint(
+              executionRole,
               requestId,
               stopwatch,
               model,
@@ -6811,6 +7076,7 @@ public sealed partial class ChatStreamService
           if (recoveryLimitFailure is not null)
           {
             var checkpoint = CreateRecoveryCheckpoint(
+              executionRole,
               requestId,
               stopwatch,
               model,
@@ -6863,7 +7129,7 @@ public sealed partial class ChatStreamService
           );
           var deniedResult = CreateHostActionResult(
             proposal.Tool,
-            "policy-denied",
+            rejectionStatus,
             $"{exception.Message} The action was not executed. Do not repeat the denied proposal; choose a safe alternative inside the trusted workspace.",
             code: exception.Stage,
             effectVerified: false,
@@ -6876,7 +7142,7 @@ public sealed partial class ChatStreamService
               "user",
               HostActionResultAdapter.LegacyCompatibleMessage(
                 proposal.Tool,
-                "policy-denied",
+                rejectionStatus,
                 deniedResult
               )
             )
@@ -6885,7 +7151,7 @@ public sealed partial class ChatStreamService
             NativeToolResultMessage(
               progress,
               proposal.Tool,
-              "policy-denied",
+              rejectionStatus,
               exception.Message,
               false,
               code: exception.Stage,
@@ -7021,6 +7287,7 @@ public sealed partial class ChatStreamService
           intention
         );
         var checkpoint = CreateRecoveryCheckpoint(
+          executionRole,
           requestId,
           stopwatch,
           model,
@@ -7398,7 +7665,7 @@ public sealed partial class ChatStreamService
         var admittedAction = action;
         toolScheduler.Start(action, progress.ActiveToolCallId, progress.ActiveBatchId, progress.ActiveBatchPosition,
           lastRepeatArguments, token => _actionService.ExecuteAsync(admittedAction, _executionSession, token,
-            admittedAction.Tool == "read_file" ? readBudget : null));
+            admittedAction.Tool is "read_file" or "search_text" ? readBudget : null));
         yield return Event(requestId, "tools.parallel-running",
           $"Native read group: {toolScheduler.Count} admitted, peak active {toolScheduler.PeakConcurrency} (limit {settings.MaxConcurrentToolCalls}).",
           stopwatch, model, intention) with
@@ -7445,7 +7712,7 @@ public sealed partial class ChatStreamService
             action,
             _executionSession,
             cancellationToken,
-            action.Tool is "read_file" or "read_files"
+            action.Tool is "read_file" or "read_files" or "search_text"
               ? ExecutionFileReadBudget(progress, applicationSettings, model, providerMaximumTokens, structuredCoordination) : null
           )
         );
@@ -7470,7 +7737,7 @@ public sealed partial class ChatStreamService
           observedSuccessfulActions.Clear();
         }
         else if (result.Outcome == HostActionOutcomes.Succeeded
-          && result.EffectState == HostActionEffectStates.Complete)
+          && result.EffectState == HostActionEffectStates.Complete && result.SearchAddsEvidence != false)
         {
           var fingerprint = HostActionFingerprint.Action(action.Tool, action.Arguments);
           if (ToolEffectRegistry.ForTool(action.Tool) == ToolEffects.Inspected)
@@ -7552,7 +7819,8 @@ public sealed partial class ChatStreamService
             outcome: result.Outcome,
             changed: result.Changed,
             postconditionSatisfied: result.PostconditionSatisfied,
-            nextActions: result.NextActions
+            nextActions: result.NextActions,
+            additionalFacts: result.AdditionalFacts
           )
         );
         progress.ToolMessages.Add(
@@ -7569,13 +7837,15 @@ public sealed partial class ChatStreamService
             outcome: result.Outcome,
             changed: result.Changed,
             postconditionSatisfied: result.PostconditionSatisfied,
-            nextActions: result.NextActions
+            nextActions: result.NextActions,
+            additionalFacts: result.AdditionalFacts
           )
         );
         _executionSession?.RecordAction(
           action,
           "completed",
-          result.Output
+          result.Output,
+          result.SearchEvidenceKeys
         );
         if (actionJournal is not null)
         {
@@ -7592,6 +7862,9 @@ public sealed partial class ChatStreamService
         { ExecutionSession = _executionSession?.CreateSummary() };
         _executionSession?.RecordToolSuccess();
         progress.RecoveryAttemptCount = 0;
+        if (_executionSession?.RecordSearchResult(result.SearchAddsEvidence,
+          progress.PendingToolCalls.Count == 0 && toolScheduler.Count == 0) == true)
+          yield return Event(requestId, "tools.search-repeated", "Several successful searches returned the same evidence.", stopwatch, model, intention);
         if (_executionSession?.Plan is not null)
         {
           var planStepCompleted = _executionSession.RecordPlanActionResult(
@@ -7673,7 +7946,7 @@ public sealed partial class ChatStreamService
 
         if (
           exception is LocalActionException localFailure
-          && localFailure.Stage == "file-conflict"
+          && localFailure.Stage is "file-conflict" or "target-conflict"
         )
         {
           yield return Event(
@@ -7846,6 +8119,7 @@ public sealed partial class ChatStreamService
         if (recoveryLimitFailure is not null)
         {
           var checkpoint = CreateRecoveryCheckpoint(
+            executionRole,
             requestId,
             stopwatch,
             model,
@@ -7913,6 +8187,18 @@ public sealed partial class ChatStreamService
       }
     }
 
+  }
+
+  private async Task StopInferenceProducerAsync(Task producer, CancellationTokenSource lifetime)
+  {
+    if (producer.IsCompletedSuccessfully) return;
+    if (!producer.IsCompleted) await lifetime.CancelAsync();
+    try { await producer; }
+    catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+    catch (Exception failure)
+    {
+      _logger.LogDebug(failure, "Inference producer ended during stream cleanup.");
+    }
   }
 
   private async IAsyncEnumerable<ChatStreamEvent> AddSlowRequestWarningsAsync(
@@ -8278,6 +8564,7 @@ public sealed partial class ChatStreamService
     sessionId = string.Empty;
     if (
       executionRole != ExecutionContextRole.Direct
+      || harnessId == HarnessIds.Native
       || !string.Equals(request.InteractionMode, "execute", StringComparison.Ordinal)
       || request.ApprovalPolicy is not ("auto" or "autonomous")
     )
@@ -8543,10 +8830,11 @@ public sealed partial class ChatStreamService
 
     const int framingTokens = 256;
     var availableTokens = contextUsage.EffectiveLimitTokens
-      - contextUsage.RequiredContextTokens
+      - contextUsage.InputTokens
+      - contextUsage.ReservedResponseTokens
       - framingTokens;
     return checked((int)Math.Clamp(
-      availableTokens * 4L,
+      availableTokens * ConservativeTokenEstimator.CharactersPerToken,
       2_048L,
       96_000L
     ));
@@ -8646,7 +8934,7 @@ public sealed partial class ChatStreamService
         modelRole, capabilities.ContextTokens, 0, readSettings.Context.ReservedResponseTokens,
         options.EffectiveGenerationProfile.MaximumContextTokens,
         options.EffectiveGenerationProfile.MaximumOutputTokens) : null;
-    var readContextLimit = new[]
+    var readContextLimit = ContextWindowOverrideFor(model) ?? new[]
     {
       _usageRuntimeContextTokens ?? int.MaxValue,
       readRuntime?.MaximumContextTokens ?? int.MaxValue,
@@ -8726,6 +9014,7 @@ public sealed partial class ChatStreamService
     var failedWebQueries = new HashSet<string>(StringComparer.Ordinal);
     var retryingTransientWebFailure = false;
     var webSearchClosed = false;
+    NativeSteeringTurn.Delivery? steeringDelivery = null;
     for (var attempt = 1; ; attempt++)
     {
       cancellationToken.ThrowIfCancellationRequested();
@@ -8743,6 +9032,10 @@ public sealed partial class ChatStreamService
         }
       );
 
+      using var inferenceLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+      var steeringSignal = progress.Steering?.BeginInference();
+      var delivery = steeringDelivery;
+      Action? confirmSteering = delivery is null ? null : () => progress.Steering!.Confirm(delivery);
       async Task<ChatReadGenerationAttempt> RunGenerationAsync()
       {
         try
@@ -8759,9 +9052,10 @@ public sealed partial class ChatStreamService
               UsageContext(
                 model,
                 modelRole,
-                "target-response"
-              ),
-              cancellationToken,
+                 "target-response"
+               ) with
+              { FirstInferenceTokenObserver = confirmSteering },
+              inferenceLifetime.Token,
               (
                 delta,
                 token
@@ -8806,31 +9100,57 @@ public sealed partial class ChatStreamService
       }
 
       var generationTask = RunGenerationAsync();
-      await foreach (var delta in streamed.Reader.ReadAllAsync(
-        cancellationToken
-      ))
+      ChatReadGenerationAttempt generation;
+      NativeSteeringTurn.Delivery? redirected;
+      try
       {
-        if (delta.Reasoning)
+        while (true)
         {
-          yield return Event(
-            requestId,
-            "reasoning.delta",
-            null,
-            stopwatch,
-            model,
-            intention
-          ) with
+          var ready = streamed.Reader.WaitToReadAsync(cancellationToken).AsTask();
+          if (steeringSignal is not null && await Task.WhenAny(ready, steeringSignal) == steeringSignal) break;
+          if (steeringSignal?.IsCompletedSuccessfully == true || !await ready) break;
+          if (!streamed.Reader.TryRead(out var delta)) continue;
+          if (delta.Reasoning)
           {
-            ReasoningDelta = delta.Value
-          };
-          continue;
+            yield return Event(
+              requestId,
+              "reasoning.delta",
+              null,
+              stopwatch,
+              model,
+              intention
+            ) with
+            {
+              ReasoningDelta = delta.Value
+            };
+            continue;
+          }
+          bufferedContent.Append(
+            delta.Value
+          );
         }
-        bufferedContent.Append(
-          delta.Value
-        );
-      }
 
-      var generation = await generationTask;
+        redirected = progress.Steering?.EndInference();
+        generation = redirected is null ? await generationTask : null!;
+      }
+      finally
+      {
+        progress.Steering?.EndInference();
+        await StopInferenceProducerAsync(generationTask, inferenceLifetime);
+      }
+      cancellationToken.ThrowIfCancellationRequested();
+      if (redirected is not null)
+      {
+        steeringDelivery = redirected;
+        toolMessages.Add(new OllamaToolMessage("user", NativeSteeringTurn.MessagePrefix + redirected.Request.Message));
+        attempt--;
+        continue;
+      }
+      if (generation.Response is not null)
+      {
+        confirmSteering?.Invoke();
+        steeringDelivery = null;
+      }
       if (generation.Failure is not null)
       {
         if (attempt == 1 && generation.Failure is ToolProtocolException protocolFailure)
@@ -9446,6 +9766,111 @@ public sealed partial class ChatStreamService
     [EnumeratorCancellation] CancellationToken cancellationToken
   )
   {
+    var priorAnswerLength = 0;
+    await foreach (var item in StreamSteerableAsync(
+      progress.Steering,
+      (confirm, token) => StreamAttemptCoreAsync(baseUri, model, messages, requestId, intention,
+        stopwatch, progress, modelRole, options, confirm, token),
+      redirect =>
+      {
+        if (progress.Answer.Length > priorAnswerLength)
+        {
+          messages = messages.Append(new ChatMessage("assistant",
+            progress.Answer.ToString(priorAnswerLength, progress.Answer.Length - priorAnswerLength))).ToArray();
+          priorAnswerLength = progress.Answer.Length;
+        }
+        messages = messages.Append(new ChatMessage("user", NativeSteeringTurn.MessagePrefix + redirect)).ToArray();
+        progress.ResponseSegment.Clear();
+        progress.ResponseSegmentActive = false;
+        progress.Failure = null;
+      },
+      cancellationToken))
+    {
+      yield return item;
+    }
+  }
+
+  private static async IAsyncEnumerable<T> StreamSteerableAsync<T>(
+    NativeSteeringTurn? steering,
+    Func<Action?, CancellationToken, IAsyncEnumerable<T>> start,
+    Action<string> redirect,
+    [EnumeratorCancellation] CancellationToken cancellationToken,
+    Func<bool>? canRedirect = null,
+    Func<T, bool>? isTerminal = null)
+  {
+    NativeSteeringTurn.Delivery? delivery = null;
+    while (true)
+    {
+      using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+      var pending = delivery;
+      var signal = steering?.BeginInference();
+      await using (var stream = start(pending is null ? null : () => steering!.Confirm(pending), lifetime.Token)
+        .GetAsyncEnumerator(lifetime.Token))
+      {
+        try
+        {
+          while (true)
+          {
+            var next = stream.MoveNextAsync().AsTask();
+            while (signal is not null && await Task.WhenAny(next, signal) == signal)
+            {
+              if (canRedirect?.Invoke() == false)
+              {
+                steering!.Reject(steering.EndInference());
+                signal = steering.BeginInference();
+                continue;
+              }
+              await lifetime.CancelAsync();
+              try { await next; }
+              catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+              break;
+            }
+            if (lifetime.IsCancellationRequested) break;
+            if (!await next) break;
+            if (isTerminal?.Invoke(stream.Current) == true)
+            {
+              steering?.Reject(steering.EndInference());
+              signal = null;
+            }
+            yield return stream.Current;
+          }
+        }
+        finally
+        {
+          delivery = steering?.EndInference();
+        }
+      }
+      cancellationToken.ThrowIfCancellationRequested();
+      if (delivery is null) yield break;
+      if (canRedirect?.Invoke() == false)
+      {
+        steering?.Reject(delivery);
+        throw new HarnessException("steer-effect-unresolved", "Steering stopped because an action needs reconciliation.",
+          "A governed effect was unresolved after the previous harness transport stopped.", false);
+      }
+      if (delivery.Pause is { } pause)
+      {
+        await pause.WaitForResumeAsync(cancellationToken);
+        delivery = null;
+        continue;
+      }
+      redirect(delivery.Request.Message);
+    }
+  }
+
+  private async IAsyncEnumerable<ChatStreamEvent> StreamAttemptCoreAsync(
+    Uri baseUri,
+    string model,
+    IReadOnlyList<ChatMessage> messages,
+    string requestId,
+    string? intention,
+    Stopwatch stopwatch,
+    GenerationProgress progress,
+    string modelRole,
+    ProviderChatOptions options,
+    Action? confirmSteering,
+    [EnumeratorCancellation] CancellationToken cancellationToken)
+  {
     if (_chatResponseBudget?.ConclusionRequested == true)
     {
       messages = messages.Append(new ChatMessage("system", HostChatResponseBudget.ConclusionInstruction)).ToArray();
@@ -9462,7 +9887,8 @@ public sealed partial class ChatStreamService
         model,
         modelRole,
         "target-response"
-      ),
+      ) with
+      { FirstInferenceTokenObserver = confirmSteering },
       options,
       cancellationToken
     ).GetAsyncEnumerator(
@@ -9867,7 +10293,7 @@ public sealed partial class ChatStreamService
 
     if (
       images.Count > 0
-      && !reference.IsLocal
+      && !reference.IsLocalInference
       && (
         string.IsNullOrWhiteSpace(
           request.BrowserSessionId
@@ -10006,7 +10432,10 @@ public sealed partial class ChatStreamService
       TotalDurationNanoseconds = providerUsage?.TotalDurationNanoseconds,
       LoadDurationNanoseconds = providerUsage?.LoadDurationNanoseconds,
       PromptEvalDurationNanoseconds = providerUsage?.PromptEvalDurationNanoseconds,
-      EvalDurationNanoseconds = providerUsage?.EvalDurationNanoseconds
+      EvalDurationNanoseconds = providerUsage?.EvalDurationNanoseconds,
+      PrefillTokens = providerUsage?.PrefillTokens,
+      DraftTokens = providerUsage?.DraftTokens,
+      AcceptedDraftTokens = providerUsage?.AcceptedDraftTokens
     };
   }
 
@@ -10023,6 +10452,22 @@ public sealed partial class ChatStreamService
       _logger.LogWarning(exception, "Native mutation snapshot failed for {RequestId}; mutation was not approved.", requestId);
       return "snapshot-capture-failed: the original file bytes could not be persisted; mutation was declined. Try a different permitted action.";
     }
+  }
+
+  private OllamaContextResolution ResolveSeppiaHarnessContext(
+    string model, ProviderModelCapabilities capabilities, int estimatedInput)
+  {
+    var window = ContextWindowOverrideFor(model) ?? capabilities.ContextTokens
+      ?? throw new InvalidOperationException("The Seppia profile must have a context window.");
+    var output = ExecutionProgressPolicy.OutputTokenLimit(window, estimatedInput);
+    var maximum = capabilities.ContextOverrideLimits?.MaximumTokens;
+    return new OllamaContextResolution(
+      ModelProviderIds.Seppia, model, null, UsageModelRoles.Specialist,
+      capabilities.ContextOverrideLimits?.MinimumTokens ?? window, window, window, window,
+      (int)Math.Min(int.MaxValue, (long)estimatedInput + output), output, 0, maximum,
+      ContextWindowOverrideFor(model) is not null, false, false, false, null,
+      "The Seppia worker and harness use the same Host-selected window.", RequestedContextTokens: window
+    );
   }
 
   private static ContextUsageView CreateExternalHarnessContextUsage(
@@ -10214,7 +10659,10 @@ public sealed partial class ChatStreamService
       providerUsage?.PromptEvalDurationNanoseconds,
       providerUsage?.EvalDurationNanoseconds,
       RequestedContextTokens: budget.RequestedContextTokens,
-      ModelMaximumContextTokens: providerMaximumTokens
+      ModelMaximumContextTokens: providerMaximumTokens,
+      PrefillTokens: providerUsage?.PrefillTokens,
+      DraftTokens: providerUsage?.DraftTokens,
+      AcceptedDraftTokens: providerUsage?.AcceptedDraftTokens
     );
   }
 
@@ -10225,6 +10673,13 @@ public sealed partial class ChatStreamService
   )
   {
     var required = measurement.InputTokens + budget.ReservedOutputTokens;
+    if (progress.LatestContextUsage is { Accuracy: "exact" } previous
+      && (previous.Compacted ? previous.AfterCompactionTokens : previous.BeforeCompactionTokens) is { } previousEstimate
+      && measurement.InputTokens >= previousEstimate)
+    {
+      var newEstimatedTokens = measurement.InputTokens - previousEstimate;
+      required = Math.Max(required, previous.InputTokens + newEstimatedTokens + budget.ReservedOutputTokens);
+    }
     var percentage = required * 100d / Math.Max(
       1,
       budget.MaximumContextTokens
@@ -10293,7 +10748,9 @@ public sealed partial class ChatStreamService
     ExecutionProgress progress,
     string usageModelRole,
     CancellationToken cancellationToken,
-    int? maximumOutputTokens = null
+    int? maximumOutputTokens = null,
+    Action? firstInferenceTokenObserver = null,
+    bool workerCheckIn = false
   )
   {
     ProviderTokenUsage? providerUsage = null;
@@ -10305,7 +10762,11 @@ public sealed partial class ChatStreamService
         model,
         usageModelRole,
         "structured-action-coordination"
-      ),
+      ) with
+      {
+        ContextRecoveryOutputLimit = progress.ContextRecoveryOutputLimit,
+        FirstInferenceTokenObserver = firstInferenceTokenObserver
+      },
       cancellationToken,
       usage => providerUsage = usage,
       progress.ProviderOptions,
@@ -10324,7 +10785,7 @@ public sealed partial class ChatStreamService
     {
       return new LocalActionPlanningResult(
         null,
-        _toolWindow is null ? assistantMessage : assistantMessage with { Content = guidance.Objective },
+        _toolWindow is null && !workerCheckIn ? assistantMessage : assistantMessage with { Content = guidance.Objective },
         true,
         Usage: providerUsage
       );
@@ -10837,7 +11298,7 @@ public sealed partial class ChatStreamService
         },
       routed?.Provider
         ?? capability?.Provider
-        ?? ModelProviderIds.OllamaLocal
+        ?? (model is null ? ModelProviderIds.OllamaLocal : ProviderModelReference.Parse(model).ProviderId)
     );
   }
 
@@ -11682,7 +12143,8 @@ public sealed partial class ChatStreamService
     string? outcome = null,
     bool? changed = null,
     bool? postconditionSatisfied = null,
-    IReadOnlyList<HostActionNextAction>? nextActions = null
+    IReadOnlyList<HostActionNextAction>? nextActions = null,
+    IReadOnlyList<HostActionFact>? additionalFacts = null
   )
   {
     var result = CreateHostActionResult(
@@ -11699,7 +12161,8 @@ public sealed partial class ChatStreamService
       outcome: outcome,
       changed: changed,
       postconditionSatisfied: postconditionSatisfied,
-      nextActions: nextActions
+      nextActions: nextActions,
+      additionalFacts: additionalFacts
     );
 
     return new ChatMessage(
@@ -11728,7 +12191,8 @@ public sealed partial class ChatStreamService
     string? outcome = null,
     bool? changed = null,
     bool? postconditionSatisfied = null,
-    IReadOnlyList<HostActionNextAction>? nextActions = null
+    IReadOnlyList<HostActionNextAction>? nextActions = null,
+    IReadOnlyList<HostActionFact>? additionalFacts = null
   )
   {
     var succeeded = string.Equals(
@@ -11751,7 +12215,8 @@ public sealed partial class ChatStreamService
       outcome,
       changed,
       postconditionSatisfied,
-      nextActions
+      nextActions,
+      additionalFacts
     );
     _executionSession?.RecordNativeToolCall(progress.ActiveBatchId, progress.ActiveToolCallId,
       status, action?.ActionId, code, progress.ActiveToolDurationMilliseconds);
@@ -11790,7 +12255,8 @@ public sealed partial class ChatStreamService
     string? outcome = null,
     bool? changed = null,
     bool? postconditionSatisfied = null,
-    IReadOnlyList<HostActionNextAction>? nextActions = null
+    IReadOnlyList<HostActionNextAction>? nextActions = null,
+    IReadOnlyList<HostActionFact>? additionalFacts = null
   )
   {
     var succeeded = string.Equals(
@@ -11804,6 +12270,7 @@ public sealed partial class ChatStreamService
     );
     var effectiveOutcome = outcome ?? status switch
     {
+      "rejected" when code == "target-conflict" => HostActionOutcomes.Recoverable,
       "rejected" or "policy-denied" => HostActionOutcomes.Blocked,
       "cancelled" => HostActionOutcomes.Cancelled,
       "pending" => HostActionOutcomes.Pending,
@@ -11826,7 +12293,8 @@ public sealed partial class ChatStreamService
       evidenceId: evidenceId,
       effectState: effectState,
       changed: changed,
-      postconditionSatisfied: postconditionSatisfied
+      postconditionSatisfied: postconditionSatisfied,
+      additionalFacts: additionalFacts
     );
   }
 
@@ -11846,24 +12314,25 @@ public sealed partial class ChatStreamService
   private long ExecutionFileReadBudget(ExecutionProgress progress, ApplicationSettings settings,
     string model, int? providerMaximumTokens, bool structured)
   {
-    var budget = GetCoordinatorInputBudget(settings, model, providerMaximumTokens);
+    var budget = GetCoordinatorInputBudget(settings, model, providerMaximumTokens,
+      contextRecoveryOutputLimit: progress.ContextRecoveryOutputLimit);
     var used = structured ? _expertGuidance.MeasureRequest(progress.Messages).InputTokens
       : _actionPlanner.MeasureRequest(progress.ToolMessages, progress.ToolingProfile,
         progress.GrantedTools, progress.ToolScope.HasExecutionPlan, 1).InputTokens;
-    var available = _fileReads.AvailableTokens(budget.MaximumContextTokens, settings.Context.ReservedResponseTokens, used);
+    var available = _fileReads.AvailableTokens(budget.MaximumContextTokens, budget.ReservedOutputTokens, used);
     if (!structured && available < 1024)
     {
       var definitions = LocalActionPlanner.GetToolDefinitions(progress.GrantedTools);
       var plannerOverhead = Math.Max(0, used - _fileReads.MeasureRequest(progress.ToolMessages, definitions));
       var fit = _fileReads.FitContextForRead(progress.ToolMessages, definitions,
-        Math.Max(0, budget.MaximumContextTokens - plannerOverhead), settings.Context.ReservedResponseTokens);
+        Math.Max(0, budget.MaximumContextTokens - plannerOverhead), budget.ReservedOutputTokens);
       if (fit.Compacted)
       {
         progress.ToolMessages.Clear();
         progress.ToolMessages.AddRange(fit.Messages);
         used = _actionPlanner.MeasureRequest(progress.ToolMessages, progress.ToolingProfile,
           progress.GrantedTools, progress.ToolScope.HasExecutionPlan, 1).InputTokens;
-        available = _fileReads.AvailableTokens(budget.MaximumContextTokens, settings.Context.ReservedResponseTokens, used);
+        available = _fileReads.AvailableTokens(budget.MaximumContextTokens, budget.ReservedOutputTokens, used);
         _executionSession?.AddWarning($"Host compacted active file-read context from {fit.BeforeTokens} to {fit.AfterTokens} estimated tokens; original activity was retained.");
       }
     }
@@ -11874,7 +12343,8 @@ public sealed partial class ChatStreamService
     ApplicationSettings settings,
     string model,
     int? providerMaximumTokens,
-    int? outputTokenLimitOverride = null
+    int? outputTokenLimitOverride = null,
+    int? contextRecoveryOutputLimit = null
   )
   {
     _usageModelRevisions.TryGetValue(model, out var digest);
@@ -11890,24 +12360,26 @@ public sealed partial class ChatStreamService
       outputTokenLimitOverride: outputTokenLimitOverride,
       execution: true
     );
-    var effectiveLimit = _usageRuntimeContextTokens ?? new[]
+    var contextOverride = ContextWindowOverrideFor(model);
+    var effectiveLimit = contextOverride ?? _usageRuntimeContextTokens ?? new[]
     {
       resolution.MaximumContextTokens,
       ProviderModelReference.Parse(model).ProviderId == ModelProviderIds.OllamaLocal ? int.MaxValue : settings.Context.DefaultContextTokens,
       ProviderModelReference.Parse(model).ProviderId == ModelProviderIds.OllamaLocal ? int.MaxValue : settings.Context.ProviderContextTokens,
       providerMaximumTokens ?? int.MaxValue
     }.Min();
+    var reserved = Math.Min(settings.Context.ReservedResponseTokens, contextRecoveryOutputLimit ?? int.MaxValue);
     return new CoordinatorInputBudget(
-      Math.Max(1, effectiveLimit - settings.Context.ReservedResponseTokens),
+      Math.Max(1, effectiveLimit - reserved),
       effectiveLimit,
-      settings.Context.ReservedResponseTokens,
-      _usageRuntimeContextTokens is not null
+      reserved,
+      contextOverride is not null || _usageRuntimeContextTokens is not null
         ? effectiveLimit
         : Math.Min(
           resolution.EffectiveContextTokens,
           effectiveLimit
         ),
-      resolution.RequestedContextTokens
+      contextOverride ?? resolution.RequestedContextTokens
     );
   }
 
@@ -11935,7 +12407,7 @@ public sealed partial class ChatStreamService
 
   private static OllamaRuntimeProfileException ContextItemTooLarge(
     string model,
-    long beforeTokens,
+    long inputTokens,
     CoordinatorInputBudget budget,
     string usageModelRole
   )
@@ -11947,13 +12419,13 @@ public sealed partial class ChatStreamService
       model,
       null,
       usageModelRole,
-      checked((int)Math.Min(int.MaxValue, beforeTokens + budget.ReservedOutputTokens)),
+      checked((int)Math.Min(int.MaxValue, inputTokens + budget.ReservedOutputTokens)),
       null,
       false,
       "Required coordinator state remained larger than the maximum after deterministic compaction.",
-      estimatedInputTokens: checked((int)Math.Min(int.MaxValue, beforeTokens)),
+      estimatedInputTokens: checked((int)Math.Min(int.MaxValue, inputTokens)),
       reservedOutputTokens: budget.ReservedOutputTokens,
-      requiredContextTokens: checked((int)Math.Min(int.MaxValue, beforeTokens + budget.ReservedOutputTokens)),
+      requiredContextTokens: checked((int)Math.Min(int.MaxValue, inputTokens + budget.ReservedOutputTokens)),
       maximumContextTokens: budget.MaximumContextTokens,
       effectiveContextTokens: budget.MaximumContextTokens
     );
@@ -12332,6 +12804,7 @@ public sealed partial class ChatStreamService
   }
 
   private RecoveryCheckpoint CreateRecoveryCheckpoint(
+    ExecutionContextRole executionRole,
     string requestId,
     Stopwatch stopwatch,
     string model,
@@ -12344,15 +12817,12 @@ public sealed partial class ChatStreamService
       ?? throw new InvalidOperationException(
         "A recovery checkpoint requires an active execution session."
       );
-    if (string.Equals(
-      executionSession.ApprovalPolicy,
-      "autonomous",
-      StringComparison.Ordinal
-    ))
+    var autonomous = executionSession.ApprovalPolicy == "autonomous";
+    if (executionRole is ExecutionContextRole.Worker or ExecutionContextRole.Supervisor || autonomous)
     {
       var failure = new ChatStageException(
-        "autonomous-recovery",
-        "The autonomous worker reached a bounded recovery boundary and returned control to the supervisor.",
+        autonomous ? "autonomous-recovery" : SupervisionExecutionEngine.RoleRecoveryRequired,
+        autonomous ? "The autonomous worker reached a bounded recovery boundary and returned control to the supervisor." : reason,
         reason,
         model,
         intention,
@@ -12362,8 +12832,8 @@ public sealed partial class ChatStreamService
       return new RecoveryCheckpoint(
         Event(
           requestId,
-          "action.autonomous-recovery-escalated",
-          "The autonomous worker returned a typed recovery failure to the supervisor instead of waiting for user input.",
+          autonomous ? "action.autonomous-recovery-escalated" : "action.supervised-recovery-escalated",
+          $"The Host returned a recoverable action error to Supervision: {reason}",
           stopwatch,
           model,
           intention
@@ -12937,8 +13407,14 @@ public sealed partial class ChatStreamService
       ProgressObserver: _inferenceProgressObserver,
       MinimumKeepAliveSeconds: requestPurpose == "target-response" ? _minimumKeepAliveSeconds : null
     )
-    { RequestProviderRetry = _requestProviderRetry };
+    {
+      RequestProviderRetry = _requestProviderRetry,
+      ContextWindowOverrideTokens = ContextWindowOverrideFor(model)
+    };
   }
+
+  private int? ContextWindowOverrideFor(string model) =>
+    _contextWindowOverride is { } window && window.Model == model ? window.Tokens : null;
 
   private ChatStreamEvent InferenceProfileEvent(
     string requestId,
@@ -13280,7 +13756,14 @@ public sealed partial class ChatStreamService
         !warning.StartsWith("Download kept existing:", StringComparison.Ordinal)).Take(10);
       foreach (var warning in downloadNotices.Concat(otherWarnings))
       {
-        builder.AppendLine($"- {warning}");
+        var lines = warning.Split('\n');
+        builder.Append("- ").AppendLine(lines[0].TrimEnd('\r'));
+        if (lines.Length == 1) continue;
+
+        // Keep diagnostic text literal and inside the warning's list item.
+        builder.AppendLine();
+        foreach (var line in lines.Skip(1))
+          builder.Append("      ").AppendLine(line.TrimEnd('\r'));
       }
     }
 
@@ -13355,6 +13838,7 @@ public sealed partial class ChatStreamService
 
   private sealed class GenerationProgress
   {
+    public NativeSteeringTurn? Steering { get; init; }
     public GenerationProgress(ContextUsageView? contextUsage)
     {
       ContextUsage = contextUsage;
@@ -13594,7 +14078,9 @@ public sealed partial class ChatStreamService
 
     public bool ContextFailureCompactionAttempted { get; set; }
 
-    public bool PartialContextExhausted { get; set; }
+    public int? ContextRecoveryOutputLimit { get; set; }
+
+    public string? ContextExhaustionMessage { get; set; }
 
     public string? SpecialistCompletion { get; set; }
 

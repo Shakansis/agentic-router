@@ -298,11 +298,11 @@ public sealed class ModelDiagnosticService : IModelDiagnosticService
     var profile = settings.OllamaRuntime.ModelOverrides.FirstOrDefault(item =>
       item.Provider == ModelProviderIds.OllamaLocal && item.Model == error.Model && item.Digest == error.Digest);
     if (profile?.Overrides.TryGetValue(error.Role, out var exact) == true)
-      return exact.MaximumContextTokens < required && exact.MaximumContextTokens == error.MaximumContextTokens
+      return exact.ContextTokens < required && exact.ContextTokens == error.MaximumContextTokens
         ? "ollamaRuntime.modelOverrides" : null;
     return settings.OllamaRuntime.RoleDefaults.TryGetValue(error.Role, out var role)
-      && role.MaximumContextTokens < required && role.MaximumContextTokens == error.MaximumContextTokens
-        ? $"ollamaRuntime.roleDefaults.{error.Role}.maximumContextTokens" : null;
+      && role.ContextTokens < required && role.ContextTokens == error.MaximumContextTokens
+        ? $"ollamaRuntime.roleDefaults.{error.Role}.contextTokens" : null;
   }
 
   private static ModelDiagnostic ToDiagnostic(

@@ -49,7 +49,7 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
       SupportsUserInput: true,
       SupportsImages: true
     ),
-    ["ollama-local"]
+    [ModelProviderIds.OllamaLocal, ModelProviderIds.Seppia]
   );
 
   private readonly OpenCodeHarnessOptions _options;
@@ -184,7 +184,8 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
         bridgeTools,
         cancellationToken
       );
-      await EnsureStartedAsync(endpoint, request.Model, bridge, cancellationToken, request.InferenceEndpoint);
+      var contextWindow = request.Provider == ModelProviderIds.Seppia ? request.ContextWindowTokens : null;
+      await EnsureStartedAsync(endpoint, request.Model, bridge, cancellationToken, request.InferenceEndpoint, contextWindow);
       var turnPrompt = HarnessConversationPromptBuilder.Create(
         request,
         request.ContextRecoveryInputBudget.HasValue ? null
@@ -501,7 +502,8 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
                       state: status,
                       itemId: callId,
                       native: payload
-                    );
+                    ) with
+                    { Arguments = toolState.TryGetProperty("input", out var toolInput) ? toolInput.Clone() : null };
                     break;
                   case "completed":
                     yield return Event(
@@ -1043,20 +1045,21 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
     string model,
     HarnessMcpClientConfiguration bridge,
     CancellationToken cancellationToken,
-    Uri? inferenceEndpoint = null
+    Uri? inferenceEndpoint = null,
+    int? contextWindow = null
   )
   {
     await _lifecycleGate.WaitAsync(cancellationToken);
     try
     {
-      var key = $"{ollamaEndpoint.GetLeftPart(UriPartial.Authority)}|{model}";
+      var key = $"{ollamaEndpoint.GetLeftPart(UriPartial.Authority)}|{model}|{contextWindow}";
       if (_process is { HasExited: false } && string.Equals(key, _configurationKey, StringComparison.Ordinal))
       {
         return;
       }
       await StopOwnedProcessAsync();
       Directory.CreateDirectory(_options.RuntimeDirectory);
-      await WriteConfigurationAsync(inferenceEndpoint ?? ollamaEndpoint, model, bridge, cancellationToken);
+      await WriteConfigurationAsync(inferenceEndpoint ?? ollamaEndpoint, model, bridge, contextWindow, cancellationToken);
       var port = ReservePort();
       var executable = ResolveExecutable();
       _password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
@@ -1259,12 +1262,27 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
     Uri endpoint,
     string model,
     HarnessMcpClientConfiguration bridge,
+    int? contextWindow,
     CancellationToken cancellationToken
   )
   {
     var configDirectory = Path.Combine(_options.RuntimeDirectory, "config", "opencode");
     Directory.CreateDirectory(configDirectory);
     var path = Path.Combine(configDirectory, "opencode.json");
+    var modelSettings = new Dictionary<string, object>
+    {
+      ["name"] = model,
+      ["variants"] = ModelEffortLevels.All.ToDictionary(
+        effort => effort,
+        effort => (object)new
+        {
+          body = new Dictionary<string, string> { ["reasoning_effort"] = effort }
+        },
+        StringComparer.Ordinal
+      )
+    };
+    if (contextWindow is int window)
+      modelSettings["limit"] = new { context = window, output = ExecutionProgressPolicy.OutputTokenLimit(window) };
     var config = new Dictionary<string, object?>
     {
       ["$schema"] = "https://opencode.ai/config.json",
@@ -1278,25 +1296,11 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
         [ProviderId] = new
         {
           npm = "@ai-sdk/openai-compatible",
-          name = "Agentic Router Ollama",
+          name = contextWindow is not null ? "Agentic Router Seppia" : "Agentic Router Ollama",
           options = new { baseURL = HarnessInferenceObserver.V1Endpoint(endpoint) },
           models = new Dictionary<string, object>
           {
-            [model] = new
-            {
-              name = model,
-              variants = ModelEffortLevels.All.ToDictionary(
-                effort => effort,
-                effort => (object)new
-                {
-                  body = new Dictionary<string, string>
-                  {
-                    ["reasoning_effort"] = effort
-                  }
-                },
-                StringComparer.Ordinal
-              )
-            }
+            [model] = modelSettings
           }
         }
       },
@@ -1540,9 +1544,9 @@ public sealed class OpenCodeHarnessAdapter : IAgentHarness, IAgentHarnessTranspo
     {
       throw Failure("opencode-request-invalid", "The OpenCode adapter received another harness id.");
     }
-    if (!string.Equals(request.Provider, "ollama-local", StringComparison.OrdinalIgnoreCase))
+    if (request.Provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.Seppia))
     {
-      throw Failure("opencode-provider-unsupported", "OpenCode supports Ollama Local models only.");
+      throw Failure("opencode-provider-unsupported", "OpenCode requires an integrated local provider (Ollama or Seppia).");
     }
     if (request.ProviderEndpoint is null || string.IsNullOrWhiteSpace(request.Model))
     {

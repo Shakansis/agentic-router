@@ -30,7 +30,7 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
     HarnessIds.ClaudeCode,
     "Claude Code",
     true,
-    "Claude Code Agent SDK stream protocol with exact Ollama routing and Host-observed effects.",
+    "Claude Code Agent SDK stream protocol with exact local model routing and Host-observed effects.",
     new HarnessCapabilities(
       SupportsStreaming: true,
       SupportsThinking: true,
@@ -44,13 +44,13 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
       SupportsSandbox: false,
       SupportsSessionDiff: false,
       SupportsNativePermissions: true,
-      SupportsSteering: false,
+      SupportsSteering: true,
       SupportsNativeWebSearch: true,
       SupportsHostWebSearch: true,
       SupportsUserInput: true,
       SupportsImages: true
     ),
-    ["ollama-local"]
+    [ModelProviderIds.OllamaLocal, ModelProviderIds.Seppia]
   );
 
   private readonly ClaudeCodeHarnessOptions _options;
@@ -611,7 +611,14 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
       "--permission-prompt-tool", "stdio",
       "--model", request.Model,
       "--bare",
-      "--settings", "{\"enabledPlugins\":{\"cc-plugin-agents-md@builtin\":false,\"cc-plugin-plugin-authoring@builtin\":false}}",
+      "--settings", """
+        {"enabledPlugins":{
+          "cc-plugin-agents-md@builtin":false,
+          "cc-plugin-plugin-authoring@builtin":false,
+          "cc-plugin-privacy@builtin":false,
+          "cc-plugin-verbs@builtin":false
+        }}
+        """,
       "--disable-slash-commands",
       "--no-chrome",
       "--strict-mcp-config",
@@ -670,6 +677,8 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
     info.Environment["ANTHROPIC_API_KEY"] = string.Empty;
     info.Environment["ANTHROPIC_BASE_URL"] = (request.InferenceEndpoint ?? request.ProviderEndpoint!).AbsoluteUri.TrimEnd('/');
     info.Environment["ANTHROPIC_MODEL"] = request.Model;
+    if (request.Provider == ModelProviderIds.Seppia && request.ContextWindowTokens is >= 100_000)
+      info.Environment["CLAUDE_CODE_AUTO_COMPACT_WINDOW"] = request.ContextWindowTokens.Value.ToString(CultureInfo.InvariantCulture);
     info.Environment["CLAUDE_CONFIG_DIR"] = _options.RuntimeDirectory;
     info.Environment["CLAUDE_CODE_ENTRYPOINT"] = "agentic-router";
     info.Environment["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1";
@@ -1123,7 +1132,8 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
             tool: String(block, "name"),
             state: "running",
             native: payload
-          );
+          ) with
+          { Arguments = block.TryGetProperty("input", out var toolInput) ? toolInput.Clone() : null };
         }
       }
       else if (!assistant && blockType == "tool_result")
@@ -1635,11 +1645,11 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
         "The Claude Code adapter received another harness id."
       );
     }
-    if (!string.Equals(request.Provider, "ollama-local", StringComparison.OrdinalIgnoreCase))
+    if (request.Provider is not (ModelProviderIds.OllamaLocal or ModelProviderIds.Seppia))
     {
       throw Failure(
         "claude-code-provider-unsupported",
-        "Claude Code supports Ollama Local models only."
+        "Claude Code requires an integrated local provider (Ollama or Seppia)."
       );
     }
     if (
@@ -1650,7 +1660,7 @@ public sealed class ClaudeCodeHarnessAdapter : IAgentHarness, IAgentHarnessTrans
     {
       throw Failure(
         "claude-code-request-invalid",
-        "Claude Code requires an exact model and loopback Ollama endpoint."
+        "Claude Code requires an exact model and a loopback provider endpoint."
       );
     }
     if (!Directory.Exists(Path.GetFullPath(request.WorkingDirectory)))
