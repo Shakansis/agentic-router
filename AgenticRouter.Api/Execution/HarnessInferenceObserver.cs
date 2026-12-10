@@ -25,7 +25,8 @@ public sealed class HarnessInferenceObserver(
   ICloudProviderRegistry cloudProviders,
   IUsageRecorder usageRecorder,
   ISettingsStore settingsStore,
-  SeppiaRuntime seppia
+  SeppiaConnection seppia,
+  SeppiaRuntime seppiaRuntime
 ) : IAsyncDisposable
 {
   public const string HttpClientName = nameof(HarnessInferenceObserver);
@@ -424,6 +425,7 @@ public sealed class HarnessInferenceObserver(
       return;
     }
 
+    var sentToProvider = false;
     try
     {
       if (await JsonNode.ParseAsync(context.Request.InputStream, cancellationToken: token) is not JsonObject body
@@ -462,17 +464,22 @@ public sealed class HarnessInferenceObserver(
       }
 
       using var progress = new InferenceObservation(turn.ProgressObserver);
-      await using var lease = await seppia.AcquireAsync(
-        new ProviderModelReference(ModelProviderIds.Seppia, turn.Model!), runtime.EffectiveContextTokens, token);
+      var target = await seppia.ResolveAsync(new ProviderModelReference(ModelProviderIds.Seppia, turn.Model!), token);
+      if (target.Endpoint != turn.Upstream)
+        throw SeppiaHttp.Error("endpoint-changed", "The configured Seppia connection changed during execution.", 409);
+      var requestedWindow = target.Managed && target.Model.Capabilities?.ContextTokens != runtime.EffectiveContextTokens
+        ? runtime.EffectiveContextTokens : (int?)null;
+      await using var lease = await SeppiaProvider.AcquireAsync(seppiaRuntime, target, requestedWindow, token);
       payload["model"] = lease.WireModel;
-      using var http = clients.CreateClient(SeppiaRuntime.InferenceHttpClientName);
-      using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(seppia.Endpoint, "v1/chat/completions"))
+      using var http = clients.CreateClient(SeppiaHttp.InferenceClientName);
+      using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(target.Endpoint, "v1/chat/completions"))
       {
         Content = new StringContent(payload.ToJsonString(), Encoding.UTF8, "application/json")
       };
 
       lease.BeginInference(token);
       progress.Dispatch();
+      sentToProvider = true;
       using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
       if (!response.IsSuccessStatusCode)
       {
@@ -493,15 +500,27 @@ public sealed class HarnessInferenceObserver(
       }, () => observation.ElapsedMilliseconds, lease.CompleteInference, token);
       progress.CompleteRequest();
     }
-    catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException or OllamaProviderException)
+    catch (OllamaProviderException exception)
+    {
+      logger.LogDebug(exception, "Seppia harness inference could not reach the selected model.");
+      await WriteSeppiaErrorAsync(context.Response, exception.HttpStatus ?? 502, exception.Message, token, exception.Stage);
+    }
+    catch (HttpRequestException exception)
+    {
+      logger.LogDebug(exception, "Seppia harness inference transport failed.");
+      await WriteSeppiaErrorAsync(context.Response, 502, "The configured Seppia server could not be reached.", token,
+        "seppia-provider-disconnected");
+    }
+    catch (Exception exception) when (exception is JsonException or InvalidOperationException or FormatException)
     {
       logger.LogWarning("Seppia harness inference rejected a request or ended with {FailureType}.", exception.GetType().Name);
-      await WriteSeppiaErrorAsync(context.Response, 400,
+      await WriteSeppiaErrorAsync(context.Response, sentToProvider ? 502 : 400,
         "The Seppia request or response did not match the supported harness protocol.", token);
     }
   }
 
-  private static async Task WriteSeppiaErrorAsync(HttpListenerResponse response, int status, string message, CancellationToken token)
+  private static async Task WriteSeppiaErrorAsync(HttpListenerResponse response, int status, string message, CancellationToken token,
+    string code = "harness-seppia-inference-error")
   {
     try
     {
@@ -510,7 +529,7 @@ public sealed class HarnessInferenceObserver(
       await response.OutputStream.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(new
       {
         type = "error",
-        error = new { type = "invalid_request_error", code = "harness-seppia-inference-error", message }
+        error = new { type = status >= 500 ? "api_error" : "invalid_request_error", code, message }
       }), token);
     }
     catch (Exception failure) when (failure is InvalidOperationException or IOException or HttpListenerException)

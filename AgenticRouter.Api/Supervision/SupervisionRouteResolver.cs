@@ -43,7 +43,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
   private readonly IOllamaManagedServerManager _managedOllamaServers;
   private readonly IModelGpuAffinityResolver _modelGpuAffinities;
   private readonly StrataRuntime _strata;
-  private readonly SeppiaRuntime _seppia;
+  private readonly SeppiaConnection _seppia;
   private readonly ILogger<SupervisionRouteResolver> _logger;
 
   public SupervisionRouteResolver(
@@ -58,7 +58,7 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     IOllamaManagedServerManager managedOllamaServers,
     IModelGpuAffinityResolver modelGpuAffinities,
     StrataRuntime strata,
-    SeppiaRuntime seppia,
+    SeppiaConnection seppia,
     ILogger<SupervisionRouteResolver> logger
   )
   {
@@ -270,13 +270,23 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
     );
     if (request.ContextWindowOverrideTokens is int window)
     {
-      if (useAutoModel || request.AutoModelHarness
-        || model.Capabilities?.ContextOverrideLimits is not { } limits)
-        throw new SupervisionException("context-override-unavailable", "supervision-route",
-          "Select a model and harness that support a context window override.", true, 400);
-      if (!limits.Includes(window) || window <= settings.Context.ReservedResponseTokens)
-        throw new SupervisionException("context-override-out-of-range", "supervision-route",
-          $"Enter a context window between {limits.MinimumTokens} and {limits.MaximumTokens} tokens, above the {settings.Context.ReservedResponseTokens}-token response reserve.", true, 400);
+      if (model.Capabilities?.Source == "seppia-http-catalog")
+      {
+        if (window != model.Capabilities.ContextTokens || useAutoModel || request.AutoModelHarness)
+          throw new SupervisionException("context-override-unavailable", "supervision-route",
+            "The Seppia server controls its context window. Remove the saved override or use the server's fixed window.", true, 400);
+        request = request with { ContextWindowOverrideTokens = null };
+      }
+      else
+      {
+        if (useAutoModel || request.AutoModelHarness
+          || model.Capabilities?.ContextOverrideLimits is not { } limits)
+          throw new SupervisionException("context-override-unavailable", "supervision-route",
+            "Select a model and harness that support a context window override.", true, 400);
+        if (!limits.Includes(window) || window <= settings.Context.ReservedResponseTokens)
+          throw new SupervisionException("context-override-out-of-range", "supervision-route",
+            $"Enter a context window between {limits.MinimumTokens} and {limits.MaximumTokens} tokens, above the {settings.Context.ReservedResponseTokens}-token response reserve.", true, 400);
+      }
     }
     if (model.Provider == ModelProviderIds.OllamaLocal && string.IsNullOrWhiteSpace(
       model.Digest
@@ -735,7 +745,8 @@ public sealed class SupervisionRouteResolver : ISupervisionRouteResolver
         ModelRuntimePerformance.ResolveKvCacheType(settings, model.Name, model.Digest)).Endpoint;
     if (model.Provider == ModelProviderIds.Strata)
       return await _strata.PlanEndpointAsync(ProviderModelReference.Parse(model.Name), cancellationToken);
-    if (model.Provider == ModelProviderIds.Seppia) return _seppia.Endpoint;
+    if (model.Provider == ModelProviderIds.Seppia)
+      return (await _seppia.ResolveAsync(ProviderModelReference.Parse(model.Name), cancellationToken)).Endpoint;
     try
     {
       var provider = await _cloudProviders.OpenAsync(model.Provider, cancellationToken);

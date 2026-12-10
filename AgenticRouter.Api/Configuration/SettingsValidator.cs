@@ -38,11 +38,28 @@ public sealed class SettingsValidator : ISettingsValidator
       );
     }
 
-    if (settings.StrataUrl != "" && (!Uri.TryCreate(settings.StrataUrl, UriKind.Absolute, out var strataUri)
-      || strataUri.Scheme is not ("http" or "https") || !strataUri.IsLoopback
-      || strataUri.AbsolutePath != "/" || strataUri.UserInfo != "" || strataUri.Query != "" || strataUri.Fragment != ""))
+    if (settings.StrataUrl != "" && !EngineConnectionSettings.TryParseEndpoint(settings.StrataUrl, out _))
     {
-      AddError(errors, "strataUrl", "Strata URL must be a loopback HTTP or HTTPS server address, without /v1.");
+      AddError(errors, "strataUrl", "Enter a Strata HTTP or HTTPS server address without /v1.");
+    }
+    if (settings.SeppiaUrl != "" && !EngineConnectionSettings.TryParseEndpoint(settings.SeppiaUrl, out _))
+    {
+      AddError(errors, "seppiaUrl", "Enter a Seppia HTTP or HTTPS server address without /v1.");
+    }
+    if (settings.SeppiaContextTokens is <= 0)
+    {
+      AddError(errors, "seppiaContextTokens", "Enter a positive fallback context window in tokens.");
+    }
+    if (settings.SeppiaManaged is { } seppia)
+    {
+      if (seppia.Executable != "" && !EngineConnectionSettings.IsAbsolutePath(seppia.Executable))
+        AddError(errors, "seppiaManaged.executable", "Enter an absolute path to the Seppia executable.");
+      if ((seppia.Model != "" || seppia.Drafter != "" || seppia.Vision != "")
+        && !new[] { seppia.Model, seppia.Drafter, seppia.Vision }.All(EngineConnectionSettings.IsAbsolutePath))
+        AddError(errors, "seppiaManaged.model", "Enter absolute paths to the model, drafter directory, and vision model.");
+      if (seppia.ContextTokens is < 4096 or > 1048576 || seppia.GpuIndex < 0 || seppia.MinimumVramMib < 0
+        || seppia.IdleTimeoutSeconds <= 0)
+        AddError(errors, "seppiaManaged.contextTokens", "Check the managed Seppia context, GPU, VRAM, and idle timeout.");
     }
     if (settings.StrataCliPath != "" && (settings.StrataCliPath is null || !Path.IsPathFullyQualified(settings.StrataCliPath)
       || settings.StrataCliPath.IndexOf('\0') >= 0))

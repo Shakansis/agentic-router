@@ -34,7 +34,7 @@ public sealed class StrataRuntime(
 
   internal sealed record Profile(InstalledModel Model, string WireModel, Uri? ExternalEndpoint,
     string? ConfigPath = null, string? Backend = null, int? Gpu = null, long? MinimumVramBytes = null,
-    string? Key = null, string? ReservedInstance = null, bool Lazy = false, string? DeviceName = null);
+    string? Key = null, bool Lazy = false);
 
   internal sealed record Target(Profile Profile, Uri Endpoint, DirectModelResidency.ResidentEndpoint? Owned, string? Instance = null);
 
@@ -64,7 +64,7 @@ public sealed class StrataRuntime(
   internal async Task<IReadOnlyList<Profile>> GetProfilesAsync(CancellationToken cancellationToken)
   {
     var configured = await settings.GetAsync(cancellationToken);
-    var cliPath = ResolveCliPath(configured);
+    var cliPath = configured.StrataUrl.Length == 0 ? ResolveCliPath(configured) : null;
     if (configured.StrataUrl.Length == 0 && cliPath is null) return [];
     await _discovery.WaitAsync(cancellationToken);
     try
@@ -102,12 +102,7 @@ public sealed class StrataRuntime(
 
   private async Task ObserveProfileAsync(Profile profile, CancellationToken cancellationToken)
   {
-    if (profile.ExternalEndpoint is { } external)
-    {
-      if (profile.ReservedInstance is { } reserved)
-        await residency.ObserveEndpointAsync(ResidentEndpoint(profile, external, reserved), cancellationToken);
-      return;
-    }
+    if (profile.ExternalEndpoint is not null) return;
 
     var identity = ManagedIdentity(profile);
     if (_servers.ContainsKey(identity)) return;
@@ -179,7 +174,7 @@ public sealed class StrataRuntime(
         catch (OllamaProviderException) { state = "unavailable"; }
       }
       statuses.Add(new(profile.Model.Name, ModelProviderIds.Strata, version, state, context,
-        profile.ExternalEndpoint is null || profile.ReservedInstance is not null));
+        profile.ExternalEndpoint is null));
     }
     return statuses;
   }
@@ -188,8 +183,7 @@ public sealed class StrataRuntime(
   {
     var profile = await FindAsync(reference, cancellationToken);
     if (profile.ExternalEndpoint is { } external)
-      return new(profile, external, profile.ReservedInstance is null ? null : ResidentEndpoint(profile, external, profile.ReservedInstance),
-        profile.ReservedInstance);
+      return new(profile, external, null);
 
     await _startup.WaitAsync(cancellationToken);
     try
@@ -223,11 +217,11 @@ public sealed class StrataRuntime(
       long? loadNanoseconds = null;
       using var status = await GetJsonAsync(target.Endpoint, "/v1/status", profile.Key, cancellationToken);
       EnsureStatus(status.RootElement, profile.WireModel);
+      var loadedBefore = ReadBool(status.RootElement, "loaded");
       if (target.Owned is { } owned)
       {
         if (target.Instance is null || !await MatchesInstanceAsync(target.Endpoint, profile, target.Instance, cancellationToken))
           throw Error("strata-instance-changed", "The managed Strata instance changed before inference.", 409);
-        var loadedBefore = ReadBool(status.RootElement, "loaded");
         if (loadedBefore) loadNanoseconds = 0;
         else
         {
@@ -260,6 +254,24 @@ public sealed class StrataRuntime(
             }
           }
         }
+      }
+      else if (!loadedBefore && !ReadBool(status.RootElement, "auto_load"))
+      {
+        var started = Stopwatch.GetTimestamp();
+        try
+        {
+          using var loaded = await ControlAsync(target.Endpoint, "/v1/load", profile, cancellationToken);
+          EnsureStatus(loaded.RootElement, profile.WireModel);
+          if (!ReadBool(loaded.RootElement, "loaded"))
+            throw Error("strata-load-unverified", "Strata did not confirm that the selected model loaded.", 409);
+        }
+        catch (OllamaProviderException failure) when (failure.HttpStatus == 409)
+        {
+          using var live = await GetJsonAsync(target.Endpoint, "/v1/status", profile.Key, cancellationToken);
+          EnsureStatus(live.RootElement, profile.WireModel);
+          if (!ReadBool(live.RootElement, "loaded")) throw;
+        }
+        loadNanoseconds = Stopwatch.GetElapsedTime(started).Ticks * 100;
       }
       return new(reservation, loadNanoseconds);
     }
@@ -352,28 +364,17 @@ public sealed class StrataRuntime(
     }
   }
 
-  private async Task<IReadOnlyList<Profile>> DiscoverEndpointAsync(Uri endpoint, CancellationToken cancellationToken)
+  internal async Task<IReadOnlyList<Profile>> DiscoverEndpointAsync(Uri endpoint, CancellationToken cancellationToken)
   {
     var key = Environment.GetEnvironmentVariable("AGENTIC_ROUTER_STRATA_API_KEY");
     using var status = await GetJsonAsync(endpoint, "/v1/status", key, cancellationToken);
     var wireModel = ReadString(status.RootElement, "model");
-    if (wireModel is null || ReadString(status.RootElement, "service") != "strata") return [];
+    if (string.IsNullOrWhiteSpace(wireModel) || ReadString(status.RootElement, "service") != "strata")
+      throw Error("strata-protocol-invalid", "The endpoint did not identify itself as a Strata server with a model.", 502);
     var caps = await ReadCapabilitiesAsync(endpoint, key, ReadInt(status.RootElement, "cache_max_tokens"), cancellationToken);
     var reference = new ProviderModelReference(ModelProviderIds.Strata, wireModel);
-    string? instance = null;
-    string? deviceName = null;
-    if (endpoint.Port is >= FirstManagedPort and < FirstManagedPort + ManagedPorts)
-    {
-      using var telemetry = await GetJsonAsync(endpoint, "/v1/telemetry", key, cancellationToken);
-      instance = ReadString(Child(telemetry.RootElement, "instance"), "id");
-      var selected = Child(Child(telemetry.RootElement, "topology"), "selected_devices");
-      if (selected.ValueKind == JsonValueKind.Array && selected.GetArrayLength() == 1)
-      {
-        deviceName = ReadString(Child(Child(status.RootElement, "machine"), "gpu"), "name");
-      }
-    }
     return [new(new InstalledModel(reference.Qualified, null, null, null, ModelProviderIds.Strata,
-      $"{wireModel} (Strata)", caps), wireModel, endpoint, Key: key, ReservedInstance: instance, DeviceName: deviceName)];
+      $"{wireModel} (Strata)", caps), wireModel, endpoint, Key: key)];
   }
 
   private async Task<ProviderModelCapabilities> ReadCapabilitiesAsync(
@@ -493,7 +494,7 @@ public sealed class StrataRuntime(
       if (instance is null || !await MatchesInstanceAsync(endpoint, profile, instance, cancellationToken))
         throw Error("strata-instance-changed", "The managed Strata instance changed before unload.", 409);
       using var unloaded = await ControlAsync(endpoint, "/v1/unload", profile, cancellationToken);
-    }, profile.DeviceName);
+    });
 
   private async Task<bool> MatchesInstanceAsync(Uri endpoint, Profile profile, string instance, CancellationToken cancellationToken)
   {
@@ -560,8 +561,16 @@ public sealed class StrataRuntime(
     { throw Error("strata-runtime-unavailable", "The Strata runtime is unreachable or returned an invalid response.", 502, failure); }
   }
 
-  private static ProcessStartInfo Command(string path, params string[] args)
+  internal static ProcessStartInfo Command(string path, params string[] args)
   {
+    if (OperatingSystem.IsWindows() && Path.GetExtension(path).Equals(".cmd", StringComparison.OrdinalIgnoreCase))
+    {
+      // The Terminal distribution installs a PATH launcher next to or one level below strata.py.
+      var directory = Path.GetDirectoryName(path)!;
+      path = new[] { Path.Combine(directory, "strata.py"), Path.GetFullPath(Path.Combine(directory, "..", "strata.py")) }
+        .FirstOrDefault(File.Exists) ?? throw Error("strata-launcher-unsupported",
+          "Select the packaged Strata launcher, its strata.py entry point, or a native executable.", 400);
+    }
     var start = new ProcessStartInfo(path)
     {
       UseShellExecute = false,

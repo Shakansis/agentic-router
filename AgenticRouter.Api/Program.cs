@@ -370,6 +370,7 @@ builder.Services.AddSingleton<
   DurableSupervisionRunCoordinator
 >();
 builder.Services.AddSingleton<ILocalSetupService, LocalSetupService>();
+builder.Services.AddSingleton<EngineSetupService>();
 var configuredBenchmarkDirectory = builder.Configuration[
   "AgenticRouter:Benchmarking:RootDirectory"
 ];
@@ -483,14 +484,31 @@ builder.Services.AddSingleton(services => new StrataRuntime(services.GetRequired
   services.GetRequiredService<IHttpClientFactory>(), services.GetRequiredService<DirectModelResidency>(),
   services.GetRequiredService<ILogger<StrataRuntime>>(), Path.Combine(dataDirectory, "strata-runtime")));
 builder.Services.AddHostedService(services => services.GetRequiredService<StrataRuntime>());
-builder.Services.AddHttpClient(SeppiaRuntime.HttpClientName, client => client.Timeout = TimeSpan.FromSeconds(3))
-  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
-builder.Services.AddHttpClient(SeppiaRuntime.StartupHttpClientName, client => client.Timeout = TimeSpan.FromSeconds(3))
-  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false })
+builder.Services.AddHttpClient(SeppiaHttp.CatalogClientName, client =>
+{
+  client.Timeout = TimeSpan.FromSeconds(3);
+  client.MaxResponseContentBufferSize = 1024 * 1024;
+})
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false });
+builder.Services.AddHttpClient(SeppiaHttp.StartupClientName, client =>
+{
+  client.Timeout = TimeSpan.FromSeconds(3);
+  client.MaxResponseContentBufferSize = 1024 * 1024;
+})
+  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false })
   .RemoveAllLoggers();
-builder.Services.AddHttpClient(SeppiaRuntime.InferenceHttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
-  .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseProxy = false });
-builder.Services.AddSingleton(services => new SeppiaRuntime(services.GetRequiredService<IHttpClientFactory>(),
+builder.Services.AddHttpClient(SeppiaHttp.InferenceClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+  .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+  {
+    AllowAutoRedirect = false,
+    UseProxy = false,
+    UseCookies = false,
+    MaxResponseDrainSize = 0
+  });
+builder.Services.AddSingleton<SeppiaHttp>();
+builder.Services.AddSingleton<SeppiaConnection>();
+builder.Services.AddSingleton(services => new SeppiaRuntime(services.GetRequiredService<SeppiaHttp>(),
+  services.GetRequiredService<ISettingsStore>(),
   services.GetRequiredService<DirectModelResidency>(), services.GetRequiredService<ILogger<SeppiaRuntime>>(),
   Path.Combine(dataDirectory, "seppia-runtime", "profile.json"),
   builder.Configuration.GetValue("AgenticRouter:Seppia:LoopbackPort", 38_003)));
@@ -564,8 +582,6 @@ await app.Services
   .InitializeAsync(
     CancellationToken.None
   );
-// Recovery reads the installed model catalog before hosted services start.
-await app.Services.GetRequiredService<SeppiaRuntime>().InitializeAsync(CancellationToken.None);
 if (!safeModeState.Enabled)
 {
   await app.Services

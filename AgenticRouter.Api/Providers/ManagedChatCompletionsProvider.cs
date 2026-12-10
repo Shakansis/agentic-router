@@ -168,7 +168,7 @@ internal abstract class ManagedChatCompletionsProvider(IHttpClientFactory http, 
     };
 }
 
-internal sealed record LocalInferenceLease(IAsyncDisposable Reservation, string WireModel, long? LoadNanoseconds,
+internal sealed record LocalInferenceLease(IAsyncDisposable? Reservation, string WireModel, long? LoadNanoseconds,
   Func<ValueTask>? OnCancelled = null)
   : IAsyncDisposable
 {
@@ -188,6 +188,6 @@ internal sealed record LocalInferenceLease(IAsyncDisposable Reservation, string 
     {
       if (_inFlight.IsCancellationRequested && OnCancelled is not null) await OnCancelled();
     }
-    finally { await Reservation.DisposeAsync(); }
+    finally { if (Reservation is not null) await Reservation.DisposeAsync(); }
   }
 }

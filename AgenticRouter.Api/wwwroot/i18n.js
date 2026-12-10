@@ -47,6 +47,7 @@
       "context.window_runtime": "Runtime context window",
       "context.window_not_reported": "Provider did not report a limit for this model.",
       "context.window_unavailable": "Select a Seppia model with an adjustable context window.",
+      "context.window_fixed_seppia": "Fixed by the Seppia server.",
       "context.window_reserve": "The response reserve exceeds the adjustable context range.",
       "context.active": "Active context",
       "context.generated_output": "Generated output",

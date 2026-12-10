@@ -89,7 +89,7 @@ public sealed partial class ChatStreamService
   private readonly IImageAttachmentValidator _imageValidator;
   private readonly ICloudImageApprovalStore _cloudImageApprovals;
   private readonly StrataRuntime _strataRuntime;
-  private readonly SeppiaRuntime _seppiaRuntime;
+  private readonly SeppiaConnection _seppia;
   private readonly IHostWebSearchService _webSearch;
   private readonly IHarnessRegistry _harnesses;
   private readonly ActiveTurnSteering _steering;
@@ -157,7 +157,7 @@ public sealed partial class ChatStreamService
     IImageAttachmentValidator imageValidator,
     ICloudImageApprovalStore cloudImageApprovals,
     StrataRuntime strataRuntime,
-    SeppiaRuntime seppiaRuntime,
+    SeppiaConnection seppia,
     IHostWebSearchService webSearch,
     IHarnessRegistry harnesses,
     ActiveTurnSteering steering,
@@ -207,7 +207,7 @@ public sealed partial class ChatStreamService
     _imageValidator = imageValidator;
     _cloudImageApprovals = cloudImageApprovals;
     _strataRuntime = strataRuntime;
-    _seppiaRuntime = seppiaRuntime;
+    _seppia = seppia;
     _webSearch = webSearch;
     _harnesses = harnesses;
     _steering = steering;
@@ -792,6 +792,15 @@ public sealed partial class ChatStreamService
       );
       var requestedWindow = request.ContextWindowOverrideTokens;
       var overrideLimits = capabilities.ContextOverrideLimits;
+      if (requestedWindow is int fixedOverride && capabilities.Source == "seppia-http-catalog")
+      {
+        if (fixedOverride != capabilities.ContextTokens || isAuto || request.AutoModelHarness || request.Model != selectedModel)
+          throw new ChatStageException("context-override-unavailable",
+            "The Seppia server controls its context window.", "Remove the saved override or use the server's fixed window.",
+            selectedModel, intention, 400, true);
+        request = request with { ContextWindowOverrideTokens = null };
+        requestedWindow = null;
+      }
       if (requestedWindow is int window)
       {
         if (overrideLimits is null || isAuto || request.AutoModelHarness || request.Model != selectedModel)
@@ -1045,7 +1054,7 @@ public sealed partial class ChatStreamService
       else if (selectedReference.UsesManagedLocalProvider && invocation.Role == ExecutionContextRole.Direct)
       {
         var endpoint = selectedReference.ProviderId == ModelProviderIds.Seppia
-          ? _seppiaRuntime.Endpoint
+          ? (await _seppia.ResolveAsync(selectedReference, cancellationToken)).Endpoint
           : await _strataRuntime.PlanEndpointAsync(selectedReference, cancellationToken);
         directSelection = new(new(endpoint, null, false, null, null), selectedReference.ModelId,
           _usageModelRevisions.GetValueOrDefault(selectedModel), requestedWindow ?? capabilities.ContextTokens ?? 0, null, selectedReference.ProviderId);
@@ -1851,7 +1860,7 @@ public sealed partial class ChatStreamService
 
     _usageModelRevisions.TryGetValue(selectedModel, out var modelDigest);
     var contextResolution = harnessSelectedReference.ProviderId == ModelProviderIds.Seppia
-      ? ResolveSeppiaHarnessContext(selectedModel, capabilities, context.EstimatedInputTokens)
+      ? ResolveSeppiaHarnessContext(selectedModel, capabilities, settings.Context, context.EstimatedInputTokens)
       : OllamaRuntimeProfileResolver.Resolve(
         settings,
         selectedModel,
@@ -1893,7 +1902,7 @@ public sealed partial class ChatStreamService
       }
     var harnessEndpoint = harnessSelectedReference.ProviderId switch
     {
-      ModelProviderIds.Seppia => _seppiaRuntime.Endpoint,
+      ModelProviderIds.Seppia => (await _seppia.ResolveAsync(harnessSelectedReference, cancellationToken)).Endpoint,
       ModelProviderIds.OllamaLocal => _managedOllamaServers.Plan(baseUri, _usageGpu, settings.DefaultGpu,
         ModelRuntimePerformance.ResolveKvCacheType(settings, selectedModel, modelDigest)).Endpoint,
       _ => baseUri
@@ -10455,18 +10464,21 @@ public sealed partial class ChatStreamService
   }
 
   private OllamaContextResolution ResolveSeppiaHarnessContext(
-    string model, ProviderModelCapabilities capabilities, int estimatedInput)
+    string model, ProviderModelCapabilities capabilities, ContextSettings context, int estimatedInput)
   {
     var window = ContextWindowOverrideFor(model) ?? capabilities.ContextTokens
-      ?? throw new InvalidOperationException("The Seppia profile must have a context window.");
+      ?? Math.Min(context.DefaultContextTokens, context.ProviderContextTokens);
+    var externallyServed = capabilities.Source == "seppia-http-catalog";
     var output = ExecutionProgressPolicy.OutputTokenLimit(window, estimatedInput);
-    var maximum = capabilities.ContextOverrideLimits?.MaximumTokens;
+    var maximum = externallyServed ? capabilities.ContextTokens : capabilities.ContextOverrideLimits?.MaximumTokens;
     return new OllamaContextResolution(
       ModelProviderIds.Seppia, model, null, UsageModelRoles.Specialist,
       capabilities.ContextOverrideLimits?.MinimumTokens ?? window, window, window, window,
       (int)Math.Min(int.MaxValue, (long)estimatedInput + output), output, 0, maximum,
       ContextWindowOverrideFor(model) is not null, false, false, false, null,
-      "The Seppia worker and harness use the same Host-selected window.", RequestedContextTokens: window
+      externallyServed ? "The harness budget follows the configured Seppia connection."
+        : "The Seppia worker and harness use the same Host-selected window.",
+      RequestedContextTokens: externallyServed ? null : window
     );
   }
 

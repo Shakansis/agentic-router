@@ -15,12 +15,116 @@ namespace AgenticRouter.EndToEndTests;
 public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTests>
 {
   private const string ContextRecoveryPrompt = "Create context-recovery.txt containing CONTEXT_RECOVERY_OK.";
+  private const string SeppiaWireModel = "qwen4-35b-a3b-dflash2-hybrid";
+  private const string SeppiaModel = "seppia::" + SeppiaWireModel;
 
   [TestMethod]
   [Timeout(60_000, CooperativeCancellation = true)]
-  public async Task SelectsStrataWithoutChangingTheOllamaModelAndStreamsItsAnswer()
+  public async Task SetupVerifiesAnExecutableAndTestsBothServersWithoutInferenceOrPathChanges()
   {
     await using var strata = new StrataServer();
+    await using var seppia = new StrataServer(seppia: true);
+    await using var environment = await TestEnvironment.StartAsync(prepareDataDirectory: async data =>
+    {
+      await PrepareSeppiaAsync(data, seppia.BaseUrl);
+      var fixtureDir = Path.Combine(data, "seppia-runtime");
+      var suffix = OperatingSystem.IsWindows() ? ".exe" : "";
+      File.Copy(Path.Combine(fixtureDir, "FakeOllamaCli" + suffix), Path.Combine(fixtureDir, "seppia" + suffix));
+    });
+    await Page.GotoAsync(environment.BaseUri.ToString());
+    await OpenSettingsAsync();
+    var seppiaSection = Page.Locator("#settings-seppia");
+    await seppiaSection.GetByText("Managed Seppia profile", new() { Exact = true }).ClickAsync();
+    var executable = Path.Combine(environment.DataDirectory, "seppia-runtime",
+      OperatingSystem.IsWindows() ? "seppia.exe" : "seppia");
+    await seppiaSection.GetByLabel("Seppia executable").FillAsync(executable);
+    await seppiaSection.GetByRole(AriaRole.Button, new() { Name = "Verify Seppia executable" }).ClickAsync();
+    await Expect(seppiaSection.Locator("[data-engine-result='executable']")).ToHaveTextAsync(
+      "Version 0.5.0. Directory is outside the user PATH.");
+    if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+    {
+      await seppiaSection.GetByRole(AriaRole.Button, new() { Name = "Add to user PATH" }).ClickAsync();
+      await Expect(Page.Locator("#app-modal")).ToBeVisibleAsync();
+      await Page.Locator("#app-modal-cancel").ClickAsync();
+      await Expect(seppiaSection.Locator("[data-engine-result='executable']")).ToContainTextAsync("outside the user PATH");
+      using var denied = await environment.HttpClient.PostAsJsonAsync("api/setup/engines/seppia/user-path",
+        new { path = executable, confirmed = false });
+      Assert.AreEqual(HttpStatusCode.BadRequest, denied.StatusCode);
+    }
+
+    await seppiaSection.GetByLabel("Seppia connection").SelectOptionAsync("external");
+    await seppiaSection.GetByLabel("Seppia URL").FillAsync(seppia.BaseUrl);
+    await seppiaSection.GetByLabel("Fallback context tokens").FillAsync("131072");
+    await seppiaSection.GetByRole(AriaRole.Button, new() { Name = "Test Seppia server" }).ClickAsync();
+    await Expect(seppiaSection.Locator("[data-engine-result='test']")).ToContainTextAsync(SeppiaModel + " · 500,000 tokens");
+    var strataSection = Page.Locator("#settings-strata");
+    await strataSection.GetByLabel("Strata connection").SelectOptionAsync("external");
+    await strataSection.GetByLabel("Strata URL").FillAsync(strata.BaseUrl);
+    await strataSection.GetByRole(AriaRole.Button, new() { Name = "Test Strata server" }).ClickAsync();
+    await Expect(strataSection.Locator("[data-engine-result='test']")).ToContainTextAsync("strata::alpha:latest · 16,384 tokens");
+    await Page.RunAndWaitForResponseAsync(() => Page.Locator("#save-settings").ClickAsync(),
+      response => response.Request.Method == "PUT" && response.Url.EndsWith("/api/settings", StringComparison.Ordinal));
+    var saved = (await environment.HttpClient.GetFromJsonAsync<JsonObject>("api/settings"))!;
+    Assert.AreEqual(seppia.BaseUrl, saved["seppiaUrl"]!.GetValue<string>());
+    Assert.AreEqual(strata.BaseUrl, saved["strataUrl"]!.GetValue<string>());
+    Assert.AreEqual(0, strata.GenerationCalls);
+    Assert.AreEqual(0, seppia.GenerationCalls);
+    Assert.AreEqual(0, strata.ResidencyMutations);
+  }
+
+  [TestMethod]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task ExternalSeppiaRejectsOnlyIncompatibleContextOverridesAndKeepsTheWireModel()
+  {
+    await using var seppia = new StrataServer(seppia: true);
+    var settings = await GetSettingsJsonAsync();
+    settings["seppiaUrl"] = seppia.BaseUrl;
+    settings["seppiaContextTokens"] = 131_072;
+    using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
+    await Page.GotoAsync("/");
+    await Page.Locator("#model-selector").SelectOptionAsync(SeppiaModel);
+    await Page.Locator("#composer-options-toggle").ClickAsync();
+    await Expect(Page.Locator("#context-window-slider")).ToBeDisabledAsync();
+    await Expect(Page.Locator("#context-window-value")).ToHaveTextAsync("500,000 tokens");
+    await Expect(Page.Locator("#context-window-default")).ToHaveTextAsync("Fixed by the Seppia server.");
+    var workspace = (await _environment.HttpClient.GetFromJsonAsync<JsonObject>("api/workspaces"))!;
+    async Task<JsonObject[]> Turn(int window, string message)
+    {
+      using var response = await _environment.HttpClient.PostAsJsonAsync("api/chat/stream", new
+      {
+        workspaceId = workspace["activeWorkspaceId"]!.GetValue<string>(),
+        model = SeppiaModel,
+        message,
+        harness = "native",
+        interactionMode = "chat",
+        contextWindowOverrideTokens = window
+      });
+      response.EnsureSuccessStatusCode();
+      return ParseSseEvents(await response.Content.ReadAsStringAsync());
+    }
+    var rejected = await Turn(131_072, "Say ready.");
+    Assert.AreEqual("error", rejected.Last()["type"]!.GetValue<string>());
+    StringAssert.Contains(rejected.Last().ToJsonString(), "context-override-unavailable");
+    Assert.AreEqual(0, seppia.GenerationCalls);
+    var streamed = await Turn(500_000, "Say ready.");
+    Assert.AreEqual("response.completed", streamed.Last()["type"]!.GetValue<string>());
+    Assert.AreEqual(SeppiaWireModel, seppia.ModelOnWire);
+    Assert.IsTrue(seppia.StreamOnWire);
+    Assert.AreEqual(1, seppia.GenerationCalls);
+    Assert.AreEqual(0, seppia.ResidencyMutations);
+
+    var interrupted = await Turn(500_000, "SEPPIA_TRUNCATED_STREAM_FIXTURE");
+    Assert.AreEqual("error", interrupted.Last()["type"]!.GetValue<string>());
+    Assert.AreEqual("seppia-stream-incomplete", interrupted.Last()["error"]!["code"]!.GetValue<string>());
+  }
+
+  [TestMethod]
+  [DataRow(true)]
+  [DataRow(false)]
+  [Timeout(60_000, CooperativeCancellation = true)]
+  public async Task SelectsStrataWithoutChangingTheOllamaModelAndStreamsItsAnswer(bool loaded)
+  {
+    await using var strata = new StrataServer(loaded: loaded);
     var settings = await GetSettingsJsonAsync();
     settings["strataUrl"] = strata.BaseUrl;
     using (var saved = await PutSettingsJsonAsync(settings)) saved.EnsureSuccessStatusCode();
@@ -40,7 +144,8 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
     Assert.AreEqual("alpha:latest", strata.ModelOnWire);
     Assert.IsTrue(strata.StreamOnWire);
     Assert.AreEqual(1, strata.GenerationCalls);
-    Assert.AreEqual(0, strata.ResidencyMutations, "The configured external endpoint is outside the managed port domain.");
+    Assert.AreEqual(loaded ? 0 : 1, strata.ResidencyMutations,
+      "An unloaded external model may be loaded through the provider API.");
     Assert.IsFalse(_environment.FakeOllama.Requests.Any(request => request.Messages.Any(message =>
       message.Content.Contains("Report the selected runtime.", StringComparison.Ordinal))));
   }
@@ -154,7 +259,7 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
     var strataUrl = Page.GetByLabel("Strata URL");
     await Expect(strataUrl).ToBeVisibleAsync();
     await Expect(strataUrl).ToHaveValueAsync(strata.BaseUrl);
-    await Expect(Page.Locator("#settings-strata .settings-grid + .provider-health-heading"))
+    await Expect(Page.Locator("#settings-strata > .settings-grid + .provider-health-heading"))
       .ToContainTextAsync("Models");
     await Expect(Page.Locator("#settings-strata summary")).ToHaveTextAsync("Installation paths");
     var strataDefault = Page.Locator("#strata-model-list .model-diagnostic-row", new() { HasText = "Default" });
@@ -237,27 +342,42 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
   }
 
   [TestMethod]
-  [DataRow("qwen-code")]
-  [DataRow("codex")]
-  [DataRow("claude-code")]
-  [DataRow("opencode")]
+  [DataRow("qwen-code", false)]
+  [DataRow("codex", false)]
+  [DataRow("claude-code", false)]
+  [DataRow("opencode", false)]
+  [DataRow("qwen-code", true)]
+  [DataRow("codex", true)]
+  [DataRow("claude-code", true)]
+  [DataRow("opencode", true)]
   [Timeout(90_000, CooperativeCancellation = true)]
-  public async Task SeppiaUsesTheComposerWindowThroughExternalHarness(string harness)
+  public async Task SeppiaUsesTheSelectedConnectionAndWindowThroughExternalHarness(string harness, bool externalServer)
   {
-    const string model = "seppia::qwen4-35b-a3b-dflash2-hybrid";
-    const int window = 196_608;
-    await using var provider = new StrataServer();
+    var window = externalServer ? 500_000 : 196_608;
+    await using var provider = new StrataServer(seppia: externalServer);
     await using var environment = await TestEnvironment.StartAsync(
-      prepareDataDirectory: data => PrepareSeppiaAsync(data, provider.BaseUrl));
+      prepareDataDirectory: data => PrepareSeppiaAsync(data, provider.BaseUrl),
+      seppiaLoopbackPort: externalServer ? new Uri(provider.BaseUrl).Port : null);
+    if (externalServer)
+    {
+      var settings = (await environment.HttpClient.GetFromJsonAsync<JsonObject>("api/settings"))!;
+      settings["seppiaUrl"] = provider.BaseUrl;
+      using var saved = await environment.HttpClient.PutAsJsonAsync("api/settings", settings);
+      saved.EnsureSuccessStatusCode();
+    }
     await Page.GotoAsync(environment.BaseUri.ToString());
-    await Page.Locator("#model-selector").SelectOptionAsync(model);
+    await Page.Locator("#model-selector").SelectOptionAsync(SeppiaModel);
     await SetExecuteModeAsync("auto");
     await Page.Locator("#composer-options-toggle").ClickAsync();
     await Page.Locator("#harness-selector").SelectOptionAsync(harness);
     var slider = Page.Locator("#context-window-slider");
-    await Expect(slider).ToBeEnabledAsync();
-    await slider.FillAsync(window.ToString());
-    await Expect(slider).ToHaveAttributeAsync("aria-valuetext", "196,608 tokens");
+    if (externalServer) await Expect(slider).ToBeDisabledAsync();
+    else
+    {
+      await Expect(slider).ToBeEnabledAsync();
+      await slider.FillAsync(window.ToString());
+      await Expect(slider).ToHaveAttributeAsync("aria-valuetext", "196,608 tokens");
+    }
     await Page.Locator("#composer-options-toggle").ClickAsync();
     await Page.Locator("#send-strategy-toggle").ClickAsync();
     await Page.Locator("[data-send-strategy='direct']").ClickAsync();
@@ -275,10 +395,18 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
     Assert.IsTrue(events.Any(item => item["type"]?.GetValue<string>() == "context.usage"
       && item["contextUsage"]?["effectiveLimitTokens"]?.GetValue<int>() == window));
     Assert.AreEqual(1, provider.GenerationCalls);
-    StringAssert.StartsWith(provider.ModelOnWire!, "seppia-");
-    var worker = JsonNode.Parse(await File.ReadAllTextAsync(
-      Path.Combine(environment.DataDirectory, "seppia-runtime", "seppia-window.json")))!;
-    Assert.AreEqual(window, worker["tokens"]!.GetValue<int>());
+    var marker = Path.Combine(environment.DataDirectory, "seppia-runtime", "seppia-window.json");
+    if (externalServer)
+    {
+      Assert.AreEqual(SeppiaWireModel, provider.ModelOnWire);
+      Assert.IsFalse(File.Exists(marker), "An existing server must bypass the managed process path.");
+    }
+    else
+    {
+      StringAssert.StartsWith(provider.ModelOnWire!, "seppia-");
+      var worker = JsonNode.Parse(await File.ReadAllTextAsync(marker))!;
+      Assert.AreEqual(window, worker["tokens"]!.GetValue<int>());
+    }
   }
 
   [TestMethod]
@@ -1065,11 +1193,13 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
     private int _residencyMutations;
     private bool _loaded;
     private readonly ContextScenario? _scenario;
+    private readonly bool _seppia;
 
-    public StrataServer(bool loaded = true, ContextScenario? scenario = null)
+    public StrataServer(bool loaded = true, ContextScenario? scenario = null, bool seppia = false)
     {
       _loaded = loaded;
       _scenario = scenario;
+      _seppia = seppia;
       using var socket = new TcpListener(IPAddress.Loopback, 0);
       socket.Start();
       BaseUrl = $"http://127.0.0.1:{((IPEndPoint)socket.LocalEndpoint).Port}";
@@ -1102,6 +1232,12 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
         string content;
         switch (context.Request.Url?.AbsolutePath)
         {
+          case "/v1/models" when _seppia:
+            content = JsonSerializer.Serialize(new
+            {
+              data = new[] { new { id = SeppiaWireModel, max_model_len = 500_000, input_modalities = new[] { "text", "image" } } }
+            });
+            break;
           case "/v1/status":
             content = JsonSerializer.Serialize(new
             {
@@ -1150,6 +1286,11 @@ public sealed class StrataEndToEndTests : ChatEndToEndTestBase<StrataEndToEndTes
               {
                 (response.StatusCode, content) = _scenario.Respond(body.RootElement);
                 if (response.StatusCode == 200) response.ContentType = "text/event-stream";
+              }
+              else if (StreamOnWire && payload.Contains("SEPPIA_TRUNCATED_STREAM_FIXTURE", StringComparison.Ordinal))
+              {
+                response.ContentType = "text/event-stream";
+                content = "data: {\"choices\":[{\"delta\":{\"content\":\"Interrupted\"}}]}\n\n";
               }
               else if (StreamOnWire)
               {

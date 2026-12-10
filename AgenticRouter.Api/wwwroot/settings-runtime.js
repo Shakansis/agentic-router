@@ -1825,6 +1825,7 @@ function renderSettings() {
   elements.strataUrl.value = state.settings.strataUrl ?? "";
   elements.strataCliPath.value = state.settings.strataCliPath ?? "";
   elements.strataInstallDirectory.value = state.settings.strataInstallDirectory ?? "";
+  renderEngineSetup(state.settings);
   replaceOptions(elements.routerModel, modelOptions(), state.settings.routerModel);
   replaceOptions(
     elements.routerGpu,
@@ -4267,7 +4268,7 @@ function collectSelectedSettings() {
   const nextSettings = {
     schemaVersion: state.settings.schemaVersion,
     ollamaUrl: elements.ollamaUrl.value.trim(),
-    strataUrl: elements.strataUrl.value.trim(),
+    ...collectEngineSettings(),
     strataCliPath: elements.strataCliPath.value.trim(),
     strataInstallDirectory: elements.strataInstallDirectory.value.trim(),
     routerModel: elements.routerModel.value,
@@ -4360,6 +4361,7 @@ function collectSelectedSettings() {
 async function saveSettings(event) {
   event.preventDefault();
   resetSettingsValidation();
+  if (!validateEngineSettings()) return;
   if (!await validateRuntimePerformanceDrafts()) return;
   elements.saveStatus.textContent = "Saving…";
   updateSettingsDirtyState();
@@ -4367,7 +4369,10 @@ async function saveSettings(event) {
   const refreshLocalSetup = nextSettings.ollamaUrl !== state.settings.ollamaUrl
     || !state.setup?.coreReady;
   const strataConnectionChanged = ["strataUrl", "strataCliPath", "strataInstallDirectory"]
-    .some(field => nextSettings[field] !== (state.settings[field] ?? ""));
+    .some(field => nextSettings[field] !== (state.settings[field] ?? ""))
+    || nextSettings.seppiaUrl !== (state.settings.seppiaUrl ?? "")
+    || nextSettings.seppiaContextTokens !== (state.settings.seppiaContextTokens ?? null)
+    || JSON.stringify(nextSettings.seppiaManaged) !== JSON.stringify(state.settings.seppiaManaged ?? null);
   try {
     state.settings = await fetchJson(
       "/api/settings",
@@ -5059,7 +5064,7 @@ function navigateToSettingsError(field) {
       ? "general"
     : field.startsWith("ollamaRuntime")
       ? "ollama-context"
-    : field.startsWith("ollama") || field.startsWith("strata")
+    : field.startsWith("ollama") || field.startsWith("strata") || field.startsWith("seppia")
       ? "general"
     : field.startsWith("inferenceProfiles")
       ? "inference"

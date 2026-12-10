@@ -439,6 +439,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
     );
     ProviderTokenUsage? finalUsage = null;
     var accepted = false;
+    var finished = false;
     var citations = new Dictionary<string, ProviderCitation>(
       StringComparer.Ordinal
     );
@@ -446,9 +447,13 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
     while (true)
     {
-      var line = await reader.ReadLineAsync(
-        cancellationToken
-      );
+      string? line;
+      try { line = await reader.ReadLineAsync(cancellationToken); }
+      catch (IOException failure) when (RequireCompleteStream && !cancellationToken.IsCancellationRequested)
+      {
+        throw Error("provider-stream-invalid", "generation", modelId, "The provider connection ended during streaming.",
+          response.StatusCode, false, response, failure);
+      }
 
       if (line is null)
       {
@@ -471,6 +476,9 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         StringComparison.Ordinal
       ))
       {
+        if (RequireCompleteStream && !finished)
+          throw Error("provider-stream-incomplete", "generation", modelId, "The provider did not confirm a finish reason.",
+            response.StatusCode, false, response);
         yield return new OllamaChatUpdate(
           false,
           null,
@@ -518,7 +526,8 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
       using (document)
       {
-        if (RequireCompleteStream && document.RootElement.TryGetProperty("error", out _))
+        if (RequireCompleteStream && (document.RootElement.ValueKind != JsonValueKind.Object
+          || document.RootElement.TryGetProperty("error", out _)))
         {
           throw Error("provider-stream-invalid", "generation", modelId,
             "The runtime reported a failure during streaming.", response.StatusCode, false, response);
@@ -535,6 +544,9 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
         searchQueries += ReadSearchQueryCount(
           document.RootElement
         );
+        if (RequireCompleteStream && document.RootElement.TryGetProperty("choices", out var frames)
+          && frames.ValueKind == JsonValueKind.Array && frames.GetArrayLength() > 0 && frames[0].ValueKind == JsonValueKind.Object)
+          finished |= !string.IsNullOrEmpty(ReadString(frames[0], "finish_reason"));
         var delta = ReadDeltaContent(
           document.RootElement
         );
@@ -912,6 +924,7 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
 
     if (!response.IsSuccessStatusCode)
     {
+      using var rejected = response;
       var error = await ReadSanitizedErrorAsync(
         response,
         request.Headers.Authorization?.Parameter,
@@ -937,7 +950,6 @@ public abstract class OpenAiCompatibleCloudProvider : ICloudProviderAdapter
           : response.StatusCode == HttpStatusCode.NotFound
             ? "provider-model-unavailable"
             : "provider-request-failed";
-      response.Dispose();
       throw new CloudProviderException(
         code,
         stage,

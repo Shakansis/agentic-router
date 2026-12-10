@@ -1,21 +1,18 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
-using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using AgenticRouter.Api.Configuration;
 using AgenticRouter.Api.Contracts;
 using AgenticRouter.Api.Providers;
 using AgenticRouter.Api.Providers.Ollama;
 
 namespace AgenticRouter.Api.Runtime;
 
-public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelResidency residency,
+public sealed partial class SeppiaRuntime(SeppiaHttp http, ISettingsStore settings, DirectModelResidency residency,
   ILogger<SeppiaRuntime> logger, string profilePath, int loopbackPort) : BackgroundService
 {
-  internal const string HttpClientName = "seppia-local";
-  internal const string StartupHttpClientName = "seppia-local-startup";
-  internal const string InferenceHttpClientName = "seppia-local-inference";
   internal const string ModelId = "qwen4-35b-a3b-dflash2-hybrid";
   internal Uri Endpoint { get; } = new UriBuilder(Uri.UriSchemeHttp, "127.0.0.1", loopbackPort).Uri;
   private const int MinimumContextTokens = 4096;
@@ -23,19 +20,20 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
   private static readonly ProviderModelReference Reference = new(ModelProviderIds.Seppia, ModelId);
   private readonly SemaphoreSlim _lifecycle = new(1, 1);
   private readonly SemaphoreSlim _inference = new(1, 1);
+  private readonly SemaphoreSlim _profiles = new(1, 1);
   private readonly object _timingGate = new();
   private readonly Dictionary<string, Timing> _timings = new(StringComparer.Ordinal);
   private readonly Queue<string> _timingOrder = new();
-  private Profile? _profile;
-  private InstalledModel? _model;
+  private ProfileState? _profileState;
+  private SeppiaManagedSettings? _legacy;
+  private bool _legacyRead;
   private volatile bool _loaded;
   private Server? _server;
   private WindowsProcessJob? _processJob;
   private long _lastInferenceEnded;
 
-  internal sealed record Profile(string Executable, string Model, string Drafter, string Vision, int ContextTokens,
-    int GpuIndex, int MinimumVramMib, string? EngineVersion = null, int IdleTimeoutSeconds = 900);
-  private sealed record Server(Process Process, string WireModel, int ContextTokens)
+  private sealed record ProfileState(SeppiaManagedSettings? Configured, SeppiaManagedSettings? Profile, InstalledModel? Model);
+  private sealed record Server(Process Process, string WireModel, int ContextTokens, SeppiaManagedSettings Profile)
   {
     public bool StopRequired { get; set; }
   }
@@ -43,16 +41,15 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
 
   protected override async Task ExecuteAsync(CancellationToken stoppingToken)
   {
-    if (_profile is not { } profile) return;
-    var idleTimeout = TimeSpan.FromSeconds(profile.IdleTimeoutSeconds);
-    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(Math.Min(profile.IdleTimeoutSeconds, 5)));
+    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
     while (await timer.WaitForNextTickAsync(stoppingToken))
     {
       if (Volatile.Read(ref _server) is not { } idleCandidate || !await _inference.WaitAsync(0, stoppingToken))
         continue;
       try
       {
-        if (Stopwatch.GetElapsedTime(_lastInferenceEnded) < idleTimeout) continue;
+        var idleSeconds = idleCandidate.Profile.IdleTimeoutSeconds;
+        if (Stopwatch.GetElapsedTime(_lastInferenceEnded) < TimeSpan.FromSeconds(idleSeconds)) continue;
         await _lifecycle.WaitAsync(stoppingToken);
         try
         {
@@ -61,7 +58,7 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
           idleCandidate.StopRequired = true;
           await StopServerAsync();
           logger.LogInformation("Stopped owned Seppia process {ProcessId} after {IdleTimeoutSeconds} seconds of inactivity.",
-            processId, profile.IdleTimeoutSeconds);
+            processId, idleSeconds);
         }
         finally { _lifecycle.Release(); }
       }
@@ -74,14 +71,54 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
     }
   }
 
-  internal async Task InitializeAsync(CancellationToken cancellationToken)
+  internal async Task<InstalledModel?> GetModelAsync(SeppiaManagedSettings? configured, CancellationToken cancellationToken) =>
+    (await GetProfileAsync(configured, cancellationToken)).Model;
+
+  private async Task<ProfileState> GetProfileAsync(SeppiaManagedSettings? configured, CancellationToken cancellationToken)
   {
-    if (!File.Exists(profilePath)) return;
+    await _profiles.WaitAsync(cancellationToken);
     try
     {
+      if (_profileState is { } state && state.Configured == configured) return state;
+      if (!_legacyRead && string.IsNullOrEmpty(configured?.Model))
+      {
+        _legacy = await ReadLegacyProfileAsync(cancellationToken);
+        _legacyRead = true;
+      }
+      var profile = string.IsNullOrEmpty(configured?.Model) ? _legacy : configured;
+      if (profile is not null && !string.IsNullOrEmpty(configured?.Executable))
+        profile = profile with { Executable = configured.Executable };
+      else if (profile is not null && string.IsNullOrEmpty(profile.Executable))
+        profile = profile with { Executable = Setup.EngineExecutables.Find(ModelProviderIds.Seppia).FirstOrDefault() ?? "" };
+      var validated = await ValidateProfileAsync(configured, profile, cancellationToken);
+      Volatile.Write(ref _profileState, validated);
+      return validated;
+    }
+    finally { _profiles.Release(); }
+  }
+
+  private async Task<SeppiaManagedSettings?> ReadLegacyProfileAsync(CancellationToken cancellationToken)
+  {
+    try
+    {
+      if (!File.Exists(profilePath)) return null;
       await using var stream = File.OpenRead(profilePath);
-      var profile = await JsonSerializer.DeserializeAsync<Profile>(stream, JsonSerializerOptions.Web, cancellationToken);
-      if (profile is null || !ValidFile(profile.Executable) || !ValidFile(profile.Model) || !ValidFile(profile.Vision)
+      return await JsonSerializer.DeserializeAsync<SeppiaManagedSettings>(stream, JsonSerializerOptions.Web, cancellationToken);
+    }
+    catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException)
+    {
+      logger.LogWarning(failure, "Seppia profile could not be read.");
+      return null;
+    }
+  }
+
+  private async Task<ProfileState> ValidateProfileAsync(SeppiaManagedSettings? configured,
+    SeppiaManagedSettings? profile, CancellationToken cancellationToken)
+  {
+    if (profile is null) return new(configured, null, null);
+    try
+    {
+      if (!ValidFile(profile.Executable) || !ValidFile(profile.Model) || !ValidFile(profile.Vision)
         || !ValidFile(Path.Combine(profile.Drafter ?? "", "config.json"))
         || !ValidFile(Path.Combine(profile.Drafter ?? "", "model.safetensors"))
         || profile.ContextTokens is < MinimumContextTokens or > MaximumRuntimeContextTokens || profile.GpuIndex < 0 || profile.MinimumVramMib < 0)
@@ -104,48 +141,39 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
           profile.ContextTokens, limits.MaximumTokens);
         profile = profile with { ContextTokens = limits.MaximumTokens };
       }
-      _profile = profile;
-      var capabilities = new ProviderModelCapabilities(true, true, true, true, false, profile.ContextTokens,
-        "seppia-installed-profile", true, Reasoning: true, MaximumImageCount: 16, MaximumImageBytes: 20 * 1024 * 1024,
-        SupportedImageMimeTypes: ["image/png", "image/jpeg", "image/webp"], ToolProtocolConfirmed: true,
-        AdapterGenerationParameters: ["temperature", "top_p", "top_k", "min_p", "seed"],
-        ThinkingModes: ["disabled", "low", "medium", "high"], ContextOverrideLimits: limits,
-        ContextLimit: declaredContext is int tokens ? new(tokens, ProviderContextLimit.ModelWindow, "gguf-context-length") : null);
-      _model = new(Reference.Qualified, null, null, Provider: ModelProviderIds.Seppia,
+      var capabilities = SeppiaConnection.Capabilities(profile.ContextTokens, "seppia-installed-profile", true) with
+      {
+        ContextOverrideLimits = limits,
+        ContextLimit = declaredContext is int tokens ? new(tokens, ProviderContextLimit.ModelWindow, "gguf-context-length") : null
+      };
+      var model = new InstalledModel(Reference.Qualified, null, null, Provider: ModelProviderIds.Seppia,
         DisplayName: "Qwen4-35B-A3B · Seppia DFlash2 Hybrid", Capabilities: capabilities);
+      return new(configured, profile, model);
     }
     catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException
       or ArgumentException or InvalidDataException)
     {
       logger.LogWarning(failure, "Seppia profile could not be read.");
+      return new(configured, null, null);
     }
   }
 
-  internal InstalledModel? Model => _model;
+  internal string? EngineVersion => Volatile.Read(ref _profileState)?.Profile?.EngineVersion;
 
-  internal ProviderModelCapabilities GetCapabilities(ProviderModelReference reference)
-  {
-    if (_model is null || reference != Reference)
-      throw Error("model-unavailable", "The Seppia model profile is unavailable.", 404);
-    return _model.Capabilities!;
-  }
-
-  internal string? GetVersion(ProviderModelReference reference)
-  {
-    GetCapabilities(reference);
-    return _profile!.EngineVersion;
-  }
-
-  internal LocalRuntimeModelStatus? Status => _model is { } model
-    ? new(model.Name, ModelProviderIds.Seppia, _profile?.EngineVersion, _loaded ? "loaded" : "installed",
+  internal LocalRuntimeModelStatus? Status => Volatile.Read(ref _profileState) is { Model: { } model } state
+    ? new(model.Name, ModelProviderIds.Seppia, state.Profile?.EngineVersion, _loaded ? "loaded" : "installed",
       (_loaded ? Volatile.Read(ref _server)?.ContextTokens : null) ?? model.Capabilities!.ContextTokens, true)
     : null;
 
   internal async ValueTask<LocalInferenceLease> AcquireAsync(ProviderModelReference reference,
     int? contextWindowOverrideTokens, CancellationToken cancellationToken)
   {
-    var capabilities = GetCapabilities(reference);
-    var profile = _profile!;
+    var configured = await settings.GetAsync(cancellationToken);
+    if (configured.SeppiaUrl.Length != 0)
+      throw Error("endpoint-changed", "The configured Seppia connection changed before inference.", 409);
+    var managed = await GetProfileAsync(configured.SeppiaManaged, cancellationToken);
+    if (reference != Reference || managed.Profile is not { } profile || managed.Model?.Capabilities is not { } capabilities)
+      throw Error("model-unavailable", "The Seppia model profile is unavailable.", 404);
     var contextTokens = contextWindowOverrideTokens ?? profile.ContextTokens;
     if (contextWindowOverrideTokens is not null && capabilities.ContextOverrideLimits?.Includes(contextTokens) != true)
       throw Error("context-override-out-of-range", "The requested Seppia context window is out of range.", 400);
@@ -159,7 +187,8 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
     try
     {
       reservation = await residency.ReserveAsync(Endpoint, ModelId, owned, cancellationToken);
-      if (Volatile.Read(ref _server) is { } existing && (existing.StopRequired || existing.ContextTokens != contextTokens))
+      if (Volatile.Read(ref _server) is { } existing
+        && (existing.StopRequired || existing.ContextTokens != contextTokens || existing.Profile != profile))
       {
         logger.LogInformation("Recycling owned Seppia process {ProcessId}: context {OldContextTokens} -> {NewContextTokens}, pending stop {StopRequired}.",
           existing.Process.Id, existing.ContextTokens, contextTokens, existing.StopRequired);
@@ -246,7 +275,7 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
     finally { _lifecycle.Release(); }
   }
 
-  private async Task<Server> StartServerAsync(Profile profile, int contextTokens, CancellationToken cancellationToken)
+  private async Task<Server> StartServerAsync(SeppiaManagedSettings profile, int contextTokens, CancellationToken cancellationToken)
   {
     var wireModel = $"seppia-{Guid.NewGuid():N}";
     var info = new ProcessStartInfo(profile.Executable)
@@ -294,10 +323,10 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
       {
         if (OperatingSystem.IsWindows() && WindowsTcpOwner.TryGetOwnerProcessId(Endpoint.Port, out var owner) && owner != process.Id)
           throw Error("port-occupied", $"Another process took managed Seppia port {Endpoint.Port} during startup.", 409);
-        if (await HasIdentityAsync(wireModel, deadline.Token, StartupHttpClientName))
+        if (await HasIdentityAsync(wireModel, deadline.Token, SeppiaHttp.StartupClientName))
         {
           ready = true;
-          return new(process, wireModel, contextTokens);
+          return new(process, wireModel, contextTokens, profile);
         }
         await Task.Delay(400, deadline.Token);
       }
@@ -324,21 +353,15 @@ public sealed partial class SeppiaRuntime(IHttpClientFactory http, DirectModelRe
   }
 
   private async Task<bool> HasIdentityAsync(string wireModel, CancellationToken cancellationToken,
-    string clientName = HttpClientName)
+    string clientName = SeppiaHttp.CatalogClientName)
   {
-    using var client = http.CreateClient(clientName);
     try
     {
-      var catalog = await client.GetFromJsonAsync<ModelList>(new Uri(Endpoint, "/v1/models"), cancellationToken);
-      return catalog?.Data?.Any(model => model.Id == wireModel) == true;
+      var models = await http.ReadModelsAsync(Endpoint, cancellationToken, clientName);
+      return models.Any(model => model.Id == wireModel);
     }
-    catch (Exception failure) when (failure is HttpRequestException or JsonException
-      || failure is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-    { return false; }
+    catch (OllamaProviderException) { return false; }
   }
-
-  private sealed record ModelList(WireModel[]? Data);
-  private sealed record WireModel(string Id);
 
   internal async ValueTask<Timing?> ReadTimingAsync(string? requestId, CancellationToken cancellationToken)
   {

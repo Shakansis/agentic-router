@@ -39,6 +39,14 @@ if (args.Take(3).SequenceEqual(["models", "list", "--installed"], StringComparer
   return;
 }
 
+if (args.SequenceEqual(["--version"], StringComparer.Ordinal)
+  && Path.GetFileNameWithoutExtension(Environment.ProcessPath) is var engine
+  && engine is "seppia" or "strata")
+{
+  Console.WriteLine($"{engine} v0.5.0");
+  return;
+}
+
 var strataServe = args.Length > 1 && args[0] == "serve" && args.Contains("--offline", StringComparer.Ordinal);
 var seppiaServe = args.Length > 1 && args[0] == "serve" && args.Contains("--model-id", StringComparer.Ordinal);
 if (!strataServe && !seppiaServe && !args.SequenceEqual(["serve"], StringComparer.Ordinal))

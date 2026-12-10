@@ -361,7 +361,9 @@ function renderComposerOptions() {
     elements.contextWindowValue.value = reportedLimit
       ? t("context.window_tokens", { count: formatInteger(reportedLimit.tokens) }) : "";
     elements.contextWindowReset.disabled = true;
-    elements.contextWindowDefault.textContent = cloud
+    elements.contextWindowDefault.textContent = capabilities?.source === "seppia-http-catalog"
+      ? t(reportedLimit ? "context.window_fixed_seppia" : "context.window_not_reported")
+      : cloud
       ? reportedLimit ? "" : t("context.window_not_reported")
       : (state.interactionMode === "execute" && harnessProviderIssue(state.harness, model))
         || t(limits && minimum > limits.maximumTokens ? "context.window_reserve" : "context.window_unavailable");

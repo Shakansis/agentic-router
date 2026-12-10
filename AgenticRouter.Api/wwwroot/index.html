@@ -1470,8 +1470,15 @@
             </div>
             <div class="settings-grid">
               <label>
+                <span>Strata connection</span>
+                <select data-engine-mode="strata">
+                  <option value="managed">Managed locally</option>
+                  <option value="external">Existing server</option>
+                </select>
+              </label>
+              <label>
                 <span>Strata URL</span>
-                <input id="strata-url" name="strataUrl" type="url">
+                <input id="strata-url" name="strataUrl" type="url" data-engine-url placeholder="http://127.0.0.1:8080">
               </label>
             </div>
             <div class="provider-health-heading">
@@ -1480,20 +1487,30 @@
             </div>
             <p id="strata-model-status" class="runtime-note" role="status"></p>
             <ul id="strata-model-list" class="model-diagnostics-list runtime-model-list" aria-label="Strata models" role="list"></ul>
-            <details class="model-organization-panel">
+            <button class="secondary-button" type="button" data-engine-action="test">Test Strata server</button>
+            <p class="runtime-note" data-engine-result="test" role="status"></p>
+            <details class="model-organization-panel" data-engine-managed>
               <summary>Installation paths</summary>
               <div class="model-organization-body">
                 <p class="runtime-note">Agentic Router detects the standard Strata Terminal installation on Windows. Set these paths for a custom installation.</p>
                 <div class="settings-grid">
                   <label>
                     <span>Strata Terminal entry point</span>
-                    <input id="strata-cli-path" name="strataCliPath" type="text" placeholder="Absolute path to strata.py or executable">
+                    <input id="strata-cli-path" name="strataCliPath" type="text" data-engine-executable list="strata-executables"
+                      placeholder="Absolute path to strata.cmd, strata.py or executable">
+                    <datalist id="strata-executables"></datalist>
                   </label>
                   <label>
                     <span>Strata profile directory</span>
                     <input id="strata-install-directory" name="strataInstallDirectory" type="text" placeholder="Directory containing installed profiles">
                   </label>
                 </div>
+                <div class="provider-health-heading">
+                  <button type="button" class="secondary-button" data-engine-action="find">Find Strata Terminal</button>
+                  <button type="button" class="secondary-button" data-engine-action="verify">Verify Strata executable</button>
+                  <button type="button" class="secondary-button" data-engine-action="path" hidden>Add to user PATH</button>
+                </div>
+                <p class="runtime-note" data-engine-result="executable" role="status"></p>
               </div>
             </details>
           </section>
@@ -1502,7 +1519,52 @@
             <div class="section-heading">
               <h3>Seppia</h3>
             </div>
-            <p class="runtime-note">Local connection managed by Agentic Router.</p>
+            <div class="settings-grid">
+              <label>
+                <span>Seppia connection</span>
+                <select data-engine-mode="seppia">
+                  <option value="managed">Managed locally</option>
+                  <option value="external">Existing server</option>
+                </select>
+              </label>
+              <label>
+                <span>Seppia URL</span>
+                <input id="seppia-url" name="seppiaUrl" type="url" data-engine-url placeholder="http://127.0.0.1:8003">
+              </label>
+              <label>
+                <span>Fallback context tokens</span>
+                <input name="seppiaContextTokens" type="number" min="1" step="1" data-engine-context placeholder="Use server metadata">
+              </label>
+            </div>
+            <button class="secondary-button" type="button" data-engine-action="test">Test Seppia server</button>
+            <p class="runtime-note" data-engine-result="test" role="status"></p>
+            <details class="model-organization-panel" data-engine-managed>
+              <summary>Managed Seppia profile</summary>
+              <div class="model-organization-body">
+                <p class="runtime-note">Leave the model paths blank to use the existing seppia-runtime/profile.json in the AR data directory.</p>
+                <div class="settings-grid">
+                  <label>
+                    <span>Seppia executable</span>
+                    <input type="text" data-engine-executable data-seppia-profile="executable" list="seppia-executables"
+                      placeholder="Absolute executable path">
+                    <datalist id="seppia-executables"></datalist>
+                  </label>
+                  <label><span>Model GGUF</span><input type="text" data-seppia-profile="model"></label>
+                  <label><span>Drafter directory</span><input type="text" data-seppia-profile="drafter"></label>
+                  <label><span>Vision GGUF</span><input type="text" data-seppia-profile="vision"></label>
+                  <label><span>Context tokens</span><input type="number" data-seppia-profile="contextTokens" min="4096" max="1048576"></label>
+                  <label><span>GPU index</span><input type="number" data-seppia-profile="gpuIndex" min="0"></label>
+                  <label><span>Minimum VRAM (MiB)</span><input type="number" data-seppia-profile="minimumVramMib" min="0"></label>
+                  <label><span>Idle timeout (seconds)</span><input type="number" data-seppia-profile="idleTimeoutSeconds" min="1"></label>
+                </div>
+                <div class="provider-health-heading">
+                  <button type="button" class="secondary-button" data-engine-action="find">Find Seppia</button>
+                  <button type="button" class="secondary-button" data-engine-action="verify">Verify Seppia executable</button>
+                  <button type="button" class="secondary-button" data-engine-action="path" hidden>Add to user PATH</button>
+                </div>
+                <p class="runtime-note" data-engine-result="executable" role="status"></p>
+              </div>
+            </details>
             <div class="provider-health-heading">
               <h4>Models</h4>
             </div>
@@ -2859,6 +2921,7 @@
   <script defer src="/git.js?v=0.20.0_alpha&amp;rev=20261111.1"></script>
   <script defer src="/projects-sessions.js?v=0.20.0_alpha&amp;rev=20261206.5"></script>
   <script defer src="/settings-runtime.js?v=0.20.0_alpha&amp;rev=20261207.1"></script>
+  <script defer src="/engine-setup.js"></script>
   <script defer src="/conversation.js?v=0.20.0_alpha&amp;rev=20261207.2"></script>
   <script defer src="/conversation-stream.js?v=0.20.0_alpha&amp;rev=20261208.1"></script>
   <script defer src="/conversation-review.js?v=0.20.0_alpha&amp;rev=20261206.5"></script>

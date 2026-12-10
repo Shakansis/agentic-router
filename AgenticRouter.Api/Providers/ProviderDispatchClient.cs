@@ -23,7 +23,8 @@ public sealed class ProviderDispatchClient : IOllamaClient
   private readonly IProviderHealthMonitor _health;
   private readonly ISettingsStore _settingsStore;
   private readonly StrataRuntime _strata;
-  private readonly SeppiaRuntime _seppia;
+  private readonly SeppiaConnection _seppia;
+  private readonly SeppiaRuntime _seppiaRuntime;
   private readonly IHttpClientFactory _http;
 
   public ProviderDispatchClient(
@@ -36,7 +37,8 @@ public sealed class ProviderDispatchClient : IOllamaClient
     IProviderHealthMonitor health,
     ISettingsStore settingsStore,
     StrataRuntime strata,
-    SeppiaRuntime seppia,
+    SeppiaConnection seppia,
+    SeppiaRuntime seppiaRuntime,
     IHttpClientFactory http
   )
   {
@@ -50,6 +52,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
     _settingsStore = settingsStore;
     _strata = strata;
     _seppia = seppia;
+    _seppiaRuntime = seppiaRuntime;
     _http = http;
   }
 
@@ -62,7 +65,7 @@ public sealed class ProviderDispatchClient : IOllamaClient
       cancellationToken
     );
     var strata = await _strata.GetProfilesAsync(cancellationToken);
-    var seppia = _seppia.Model;
+    var seppia = await _seppia.GetModelsAsync(cancellationToken);
     IReadOnlyList<InstalledModel> local;
 
     try
@@ -88,15 +91,14 @@ public sealed class ProviderDispatchClient : IOllamaClient
         exception.HttpStatus,
         exception.Stage
       );
-      if (cloud.Count == 0 && strata.Count == 0 && seppia is null)
+      if (cloud.Count == 0 && strata.Count == 0 && seppia.Count == 0)
       {
         throw;
       }
       local = [];
     }
 
-    var installed = local.Concat(strata.Select(profile => profile.Model));
-    if (seppia is not null) installed = installed.Append(seppia);
+    var installed = local.Concat(strata.Select(profile => profile.Model)).Concat(seppia);
     return installed.Concat(cloud).ToArray();
   }
 
@@ -105,8 +107,8 @@ public sealed class ProviderDispatchClient : IOllamaClient
   {
     if (reference.ProviderId == ModelProviderIds.Seppia)
     {
-      _seppia.GetCapabilities(reference);
-      return new(new SeppiaProvider(_http, _seppia, reference, usageContext.ContextWindowOverrideTokens), "");
+      var seppia = await _seppia.ResolveAsync(reference, cancellationToken);
+      return new(new SeppiaProvider(_http, _seppiaRuntime, seppia, usageContext.ContextWindowOverrideTokens), "");
     }
     if (reference.ProviderId != ModelProviderIds.Strata)
       return await _cloudProviders.OpenAsync(reference.ProviderId, cancellationToken);
@@ -685,7 +687,10 @@ public sealed class ProviderDispatchClient : IOllamaClient
     );
 
     if (reference.ProviderId == ModelProviderIds.Seppia)
-      return _seppia.GetVersion(reference) ?? "seppia-version-unavailable";
+    {
+      var seppia = await _seppia.ResolveAsync(reference, cancellationToken);
+      return seppia.Managed ? _seppiaRuntime.EngineVersion ?? "seppia-version-unavailable" : "seppia-chat-completions-v1";
+    }
     if (reference.ProviderId == ModelProviderIds.Strata)
       return await _strata.GetVersionAsync(reference, cancellationToken) ?? "strata-version-unavailable";
 
@@ -1090,10 +1095,10 @@ public sealed class ProviderDispatchClient : IOllamaClient
     }
   }
 
-  private Task<ProviderModelCapabilities> ManagedCapabilitiesAsync(ProviderModelReference reference, CancellationToken cancellationToken) =>
+  private async Task<ProviderModelCapabilities> ManagedCapabilitiesAsync(ProviderModelReference reference, CancellationToken cancellationToken) =>
     reference.ProviderId == ModelProviderIds.Seppia
-      ? Task.FromResult(_seppia.GetCapabilities(reference))
-      : _strata.GetCapabilitiesAsync(reference, cancellationToken);
+      ? (await _seppia.ResolveAsync(reference, cancellationToken)).Model.Capabilities!
+      : await _strata.GetCapabilitiesAsync(reference, cancellationToken);
 
   private async Task<ProviderGenerationProfile> ApplyExecutionOutputBudgetAsync(
     ProviderModelReference reference, ProviderCallContext usageContext,

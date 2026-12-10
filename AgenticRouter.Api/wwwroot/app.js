@@ -1189,6 +1189,7 @@ function bindEvents() {
     event => setSettingsSection(event.target.value, true)
   );
   elements.refreshStrataModels.addEventListener("click", refreshStrataModels);
+  bindEngineSetup();
   elements.inferenceProfileSelector.addEventListener("change", renderSelectedInferenceProfile);
   elements.inferencePhaseEffortLink.addEventListener("click", openSupervisorPhaseEffort);
   elements.settingsForm.addEventListener("input", handleSettingsInput);

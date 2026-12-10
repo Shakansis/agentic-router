@@ -75,6 +75,9 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
       settings.OllamaUrl
     );
     if (settings.StrataUrl.Length != 0) Scalar(yaml, 1, "strata_url", settings.StrataUrl);
+    if (settings.SeppiaUrl.Length != 0) Scalar(yaml, 1, "seppia_url", settings.SeppiaUrl);
+    if (settings.SeppiaContextTokens is int seppiaContext)
+      Scalar(yaml, 1, "seppia_context_tokens", seppiaContext);
     yaml.AppendLine(
       "models:"
     );
@@ -784,7 +787,9 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
       [
         "type",
         "url",
-        "strata_url"
+        "strata_url",
+        "seppia_url",
+        "seppia_context_tokens"
       ],
       "provider",
       errors
@@ -819,7 +824,11 @@ public sealed class PortableYamlSettingsService : IPortableYamlSettingsService
         "provider.url",
         errors
       ),
-      StrataUrl = ReadString(provider, "strata_url", settings.StrataUrl, "provider.strata_url", errors)
+      StrataUrl = ReadString(provider, "strata_url", settings.StrataUrl, "provider.strata_url", errors),
+      SeppiaUrl = ReadString(provider, "seppia_url", settings.SeppiaUrl, "provider.seppia_url", errors),
+      SeppiaContextTokens = provider.Children?.ContainsKey("seppia_context_tokens") == true
+        ? ReadInt(provider, "seppia_context_tokens", settings.SeppiaContextTokens ?? 0, "provider.seppia_context_tokens", errors)
+        : settings.SeppiaContextTokens
     };
   }
 

@@ -4,11 +4,12 @@ The Storytelling Editor recovers drafts and review decisions in the same tab
 after a reload or Host restart. It can review spelling and contextual repetition
 before you decide which changes to apply.
 
-Strata Terminal profiles support local Chat and Native Execute. A configured
-Seppia profile supports Native and the external harnesses through the Host
-inference bridge. The composer shows reported model context limits and lets
-you select the context window for Seppia. Runtime integrations use separately
-installed engines and models. [Local runtime configuration](docs/model-gpu-residency.md)
+Strata and Seppia can use a managed local profile or an existing HTTP server.
+Settings can discover and verify local executables and test a server before
+you save its address. Strata supports Chat and Native Execute. Seppia also
+supports the external harnesses through the Host inference bridge. The composer
+shows the server's context limit and offers a slider for managed Seppia profiles.
+[Local runtime configuration](docs/model-gpu-residency.md)
 
 Auto Model × Harness reports whether it used rankings for the selected model,
 rankings from other models, or the Native default. Benchmark Lab retains each

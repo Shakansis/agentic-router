@@ -12,6 +12,12 @@ public sealed record ApplicationSettings
 
   public string StrataInstallDirectory { get; init; } = "";
 
+  public string SeppiaUrl { get; init; } = "";
+
+  public int? SeppiaContextTokens { get; init; }
+
+  public SeppiaManagedSettings? SeppiaManaged { get; init; }
+
   public string RouterModel { get; init; } = "none";
 
   public string RouterGpu { get; init; } = "default";
